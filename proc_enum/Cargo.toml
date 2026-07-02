@@ -1,0 +1,42 @@
+[package]
+name                   = "proc_enum"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+description            = "Headless Windows process enumeration with delta-update support, powered by direct NT syscalls (rsc-runtime). UI-agnostic."
+
+# Headless process-enumeration domain.
+#
+# Extracted from `dear_imgui_custom_mod::proc_mon` (Layer A only — the core
+# `ProcessEnumerator` + the data types it produces). The widget that
+# RENDERS this data still lives in `dear-imgui-custom-mod` and depends on
+# this crate for its types — single source of truth, no duplicate definitions.
+#
+# # Goals
+#
+# * Headless reuse: CLI tools, daemons, alternate UIs can all consume the
+#   same `ProcessDelta` stream.
+# * Zero UI deps: no `dear-imgui-rs`, no `wgpu`, no windowing primitives.
+# * Performance preserved: `Arc<str>` name caching, `foldhash` u32 maps,
+#   reusable syscall buffer, delta detection — all carried over verbatim.
+# * Cross-platform stub: `#[cfg(not(windows))]` paths return `Error::NotSupported`
+#   so downstream code can feature-gate Windows specifics without `cfg` clutter.
+#
+# # API surface
+#
+# Re-exported at the crate root:
+# * [`ProcessEnumerator`] — the main entry point (`enumerate` / `enumerate_delta`).
+# * [`ProcessInfo`] / [`ProcessDelta`] / [`ProcStatus`] — data shapes.
+# * [`Error`] — `SyscallFailed` / `BufferTooLarge` / `NotSupported`.
+
+[dependencies]
+foldhash = { workspace = true }
+serde    = { workspace = true }
+
+# rsc-runtime is gated to Windows because it provides direct NT syscalls
+# (no analogue on other platforms). On non-Windows the `core` module's
+# `enumerate*` methods fall through to a `NotSupported` stub.
+[target.'cfg(windows)'.dependencies]
+rsc-runtime = { workspace = true }

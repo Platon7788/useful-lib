@@ -1,0 +1,38 @@
+[package]
+name                   = "drv_enum"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+description            = "Headless Windows kernel-driver enumeration with delta-update support and SCM service join. UI-agnostic."
+
+# Headless driver-enumeration domain.
+#
+# Mirrors the `proc_enum` sibling crate pattern exactly:
+# * `NtQuerySystemInformation(11)` for the loaded-module list.
+# * Win32 SCM (`EnumServicesStatusExW`) for service-state enrichment.
+# * `Arc<str>` name dedup, `foldhash` maps, reusable syscall buffer,
+#   delta detection via `Option<prev>`.
+# * Cross-platform stub: non-Windows returns `Error::NotSupported`.
+#
+# API surface re-exported at the crate root:
+# * [`DriverEnumerator`] — main entry point.
+# * [`DriverInfo`] / [`DriverDelta`] / [`DriverState`] — data shapes.
+# * [`Error`] — failure variants.
+
+[dependencies]
+foldhash = { workspace = true }
+serde    = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+rsc-runtime = { workspace = true }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Services",
+    # SeDebugPrivilege adjustment — Windows ≥ 8.1 zeroes
+    # `RTL_PROCESS_MODULE_INFORMATION.ImageBase` unless the calling
+    # token has SE_DEBUG enabled.  See `privilege.rs`.
+    "Win32_Security",
+    "Win32_System_Threading",
+] }

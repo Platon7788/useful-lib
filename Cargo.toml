@@ -1,0 +1,43 @@
+# useful-lib — collection of headless, UI-agnostic libraries reusable across
+# projects. Anything in here MUST NOT depend on `dear-imgui-rs`, `wgpu`,
+# `winit`, or any other UI / windowing primitive — that boundary is the whole
+# point of the workspace.
+#
+# Members extracted from larger crates so domain logic can be reused
+# (CLI tools, daemons, alternative UIs) without dragging in the UI stack.
+
+[workspace]
+resolver = "2"
+members = ["proc_enum", "drv_enum", "disasm-knowledge"]
+
+[workspace.package]
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.95"
+license      = "MIT OR Apache-2.0"
+authors      = ["Platon"]
+
+[workspace.dependencies]
+foldhash = "0.2"
+
+[workspace.dependencies.serde]
+version  = "1"
+features = ["derive"]
+
+# RSC (SysCalls) runtime — direct NT syscall library. Sibling repo.
+[workspace.dependencies.rsc-runtime]
+path = "../SysCalls/crates/rsc-runtime"
+
+# ── Build profiles ──────────────────────────────────────────────────────────
+# Keep dependency optimisation high in dev so consumers aren't slowed by
+# debug-built foldhash / rsc-runtime; our own crates stay at opt-level=0
+# for fast iteration with debug_assertions.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level     = 3
+lto           = "fat"
+codegen-units = 1
+strip         = "symbols"
+panic         = "abort"

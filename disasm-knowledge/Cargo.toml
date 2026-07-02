@@ -1,0 +1,46 @@
+[package]
+name                   = "disasm-knowledge"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+description            = "Headless x86/x86-64 disassembly knowledge: mnemonic explanations, idiom/boundary/anti-disasm/compiler-pattern detectors, ABI register roles, operand parser. EN/RU locales with three verbosity tiers. UI-agnostic."
+
+# Headless x86 disassembly knowledge layer.
+#
+# Extracted from `dear_imgui_custom_mod::disasm_view` (the catalogue
+# half — `mnemonic`, `idiom`, `boundary`, `antidisasm`, `compiler`,
+# `abi`, `operand`, `branch`, `hint_verbosity`). The widget that
+# RENDERS this data still lives in `dear-imgui-custom-mod` and depends
+# on this crate for its types — single source of truth, no duplicate
+# definitions.
+#
+# # Goals
+#
+# * Headless reuse: CLI tools, terminal viewers, IDA/Ghidra plugins,
+#   AI/MCP servers ("explain this instruction") can all consume the
+#   same catalogues without dragging in `dear-imgui-rs` / `wgpu` /
+#   `winit`.
+# * Zero UI deps: no rendering, no event loops, no GPU.
+# * Bi-locale (EN/RU) and tier-aware (Compact / Standard / Educational)
+#   text descriptions out of the box.
+# * Pairs with any decoder (iced-x86, capstone, …) — the decoder
+#   produces the instruction stream, this crate adds semantic
+#   classification + human-readable explanations.
+#
+# # Public API surface (re-exported at crate root)
+#
+# * [`Locale`] / [`HintVerbosity`] / [`HintTiers`] — text-presentation knobs.
+# * Modules: [`abi`], [`antidisasm`], [`boundary`], [`branch`],
+#   [`compiler`], [`hint_verbosity`], [`idiom`], [`mnemonic`], [`operand`].
+
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+# `ron` is used only by the `#[cfg(test)]` round-trip tests on
+# `Locale` / `Abi` / `HintVerbosity` serde. Production callers can use
+# any serde format they like — bincode, JSON, postcard — and pay
+# nothing for `ron` in their build graph.
+ron = "0.11"
