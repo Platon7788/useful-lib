@@ -619,8 +619,8 @@ fn query_process_bits(pid: u32) -> Option<u8> {
     }
     // SAFETY: Standard NtOpenProcess + NtQueryInformationProcess +
     // NtClose pattern. Every successful open path closes the handle on
-    // the way out (success or error). All `as PVOID` casts are
-    // documented in the canonical RSC signature.
+    // the way out (success or error). Pointer/type casts match the
+    // canonical NT signatures as exposed by `syscalls-rust`.
     unsafe {
         let mut handle: HANDLE = core::ptr::null_mut();
         let mut client_id = CLIENT_ID {
@@ -705,7 +705,7 @@ mod windows_tests {
     use super::*;
 
     // NOTE: live-syscall tests run under `cargo test -- --ignored` only
-    // — the regular harness can't always link the rsc-runtime stubs,
+    // — the regular harness can't always link the `syscalls` stubs,
     // and these tests poke the live OS state which is non-deterministic.
 
     #[test]

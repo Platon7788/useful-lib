@@ -51,7 +51,7 @@ pub const THREAD_STATE_WAITING: u32 = 5;
 /// `KWAIT_REASON::Suspended` — wait was triggered by `NtSuspendThread`.
 pub const THREAD_WAIT_REASON_SUSPENDED: u32 = 5;
 
-// ─── NT structures (not exposed by `rsc-runtime::types`) ─────────────────────
+// ─── NT structures (not exposed by `syscalls`) ────────────────────────────────
 
 /// `SYSTEM_PROCESS_INFORMATION` — header for one process record returned
 /// by `NtQuerySystemInformation(SystemProcessInformation)`.

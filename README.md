@@ -1,0 +1,59 @@
+# useful-lib
+
+Collection of headless, UI-agnostic Rust libraries reusable across
+projects (CLI tools, daemons, alternative UIs). Nothing here depends on
+`dear-imgui-rs`, `wgpu`, `winit`, or any windowing primitive — that
+boundary is the whole point of the workspace.
+
+## Workspace members
+
+| Crate | Purpose |
+|---|---|
+| [`proc_enum`](proc_enum/) | Windows process enumeration with delta updates. Wraps `NtQuerySystemInformation(SystemProcessInformation)` behind an `Arc<str>`-caching, single-allocation-per-tick API. |
+| [`drv_enum`](drv_enum/) | Windows kernel-driver enumeration. Same pattern as `proc_enum`, backed by `NtQuerySystemInformation(SystemModuleInformation)` + Win32 SCM enrichment. |
+| [`disasm-knowledge`](disasm-knowledge/) | Static reference data for x86/x64 disassembly (mnemonics, operand shapes, ABI info, anti-disasm patterns). No runtime disassembly — just canonicalised metadata. |
+
+## Quick start
+
+```rust
+use proc_enum::ProcessEnumerator;
+
+let mut enumerator = ProcessEnumerator::new();
+loop {
+    let delta = enumerator.enumerate_delta()?;
+    for pid in delta.added   { /* new process */ }
+    for pid in delta.removed { /* exited process */ }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+}
+```
+
+## Runtime dependencies
+
+* **[`syscalls`](https://github.com/Platon7788/syscalls_rust)** (path
+  dep `../syscalls-rust`) — direct NT syscall stubs on Windows,
+  compile-time-hashed by name to bypass user-mode ntdll hooks.
+* **`foldhash`** — non-cryptographic u32 hasher, ~5× faster than the
+  stdlib SipHash on integer keys.
+* **`serde`** (derive) — optional serialisation of enumeration payloads.
+* **`windows-sys`** — SCM bindings for `drv_enum`'s service enrichment.
+
+## Build
+
+```bash
+cargo build --release
+cargo test --workspace
+```
+
+Requires **Rust 1.96+** (edition 2024).
+
+## Non-Windows targets
+
+`proc_enum` and `drv_enum` compile on non-Windows (the API surface is
+there), but every enumeration call returns `Error::NotSupported`. This
+lets downstream code avoid `#[cfg]` clutter while still being honest
+about the platform.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) OR
+[Apache-2.0](LICENSE-APACHE), at your option.

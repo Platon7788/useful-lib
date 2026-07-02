@@ -2,7 +2,7 @@
 //!
 //! Headless, UI-agnostic. Single-allocation steady-state hot path,
 //! `Arc<str>` per-module name caching, and direct NT syscalls through
-//! `rsc-runtime`. Designed to drive GUIs (`dear-imgui-custom-mod`),
+//! `syscalls` (syscalls-rust). Designed to drive GUIs (`dear-imgui-custom-mod`),
 //! CLI tools, daemons, and alternative-UI implementations off of one
 //! shared enumeration core.
 //!
