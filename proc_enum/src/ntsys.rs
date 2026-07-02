@@ -1,7 +1,7 @@
 //! Windows NT kernel structure layouts + syscall constants.
 //!
 //! Isolates every Win32-specific type so [`crate::core`] can stay focused
-//! on enumeration logic. Re-exports `rsc-runtime` syscall stubs and the
+//! on enumeration logic. Re-exports `syscalls` (syscalls-rust) stubs and the
 //! struct definitions consumed by the linked-list walk.
 //!
 //! # Why an internal module instead of inlined `#[cfg(windows)]` blocks
@@ -10,16 +10,23 @@
 //! noise interleaved with enumeration logic. Pulling those out into a
 //! dedicated `#[cfg(windows)]` module makes the orchestrator readable
 //! and the FFI surface auditable in one place.
+//!
+//! # Naming
+//!
+//! `syscalls-rust` exposes syscall stubs in snake_case (`nt_close`), so we
+//! alias them to the conventional PascalCase (`NtClose`) on re-export.
+//! Callers in `core.rs` remain unchanged.
 
 #![cfg(windows)]
 #![allow(non_snake_case, non_camel_case_types)]
 
-pub use rsc_runtime::constants::PROCESS_QUERY_LIMITED_INFORMATION;
-pub use rsc_runtime::error::STATUS_INFO_LENGTH_MISMATCH;
-pub use rsc_runtime::syscalls::{
-    NtClose, NtOpenProcess, NtQueryInformationProcess, NtQuerySystemInformation,
+pub use syscalls::{PROCESS_QUERY_LIMITED_INFORMATION, STATUS_INFO_LENGTH_MISMATCH};
+pub use syscalls::{
+    nt_close as NtClose, nt_open_process as NtOpenProcess,
+    nt_query_information_process as NtQueryInformationProcess,
+    nt_query_system_information as NtQuerySystemInformation,
 };
-pub use rsc_runtime::types::{CLIENT_ID, HANDLE, OBJECT_ATTRIBUTES, PVOID, ULONG, UNICODE_STRING};
+pub use syscalls::{CLIENT_ID, HANDLE, OBJECT_ATTRIBUTES, PVOID, ULONG, UNICODE_STRING};
 
 // ─── Syscall classes ──────────────────────────────────────────────────────────
 

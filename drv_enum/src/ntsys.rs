@@ -2,7 +2,7 @@
 //! enumeration.
 //!
 //! Isolates every Win32-specific type so [`crate::core`] can stay focused
-//! on enumeration logic. Re-exports `rsc-runtime` syscall stubs and the
+//! on enumeration logic. Re-exports `syscalls` (syscalls-rust) stubs and the
 //! struct definitions consumed by the module-array walk.
 //!
 //! # Why an internal module instead of inlined `#[cfg(windows)]` blocks
@@ -14,9 +14,9 @@
 #![cfg(windows)]
 #![allow(non_snake_case, non_camel_case_types)]
 
-pub use rsc_runtime::error::STATUS_INFO_LENGTH_MISMATCH;
-pub use rsc_runtime::syscalls::NtQuerySystemInformation;
-pub use rsc_runtime::types::{PVOID, ULONG};
+pub use syscalls::STATUS_INFO_LENGTH_MISMATCH;
+pub use syscalls::nt_query_system_information as NtQuerySystemInformation;
+pub use syscalls::{PVOID, ULONG};
 
 // ─── Syscall class ────────────────────────────────────────────────────────────
 

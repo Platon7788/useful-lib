@@ -24,13 +24,13 @@ foldhash = "0.2"
 version  = "1"
 features = ["derive"]
 
-# RSC (SysCalls) runtime — direct NT syscall library. Sibling repo.
-[workspace.dependencies.rsc-runtime]
-path = "../SysCalls/crates/rsc-runtime"
+# Direct NT syscall library. Sibling repo.
+[workspace.dependencies.syscalls]
+path = "../syscalls-rust"
 
 # ── Build profiles ──────────────────────────────────────────────────────────
 # Keep dependency optimisation high in dev so consumers aren't slowed by
-# debug-built foldhash / rsc-runtime; our own crates stay at opt-level=0
+# debug-built foldhash / syscalls; our own crates stay at opt-level=0
 # for fast iteration with debug_assertions.
 [profile.dev.package."*"]
 opt-level = 2

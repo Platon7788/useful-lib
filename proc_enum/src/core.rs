@@ -400,7 +400,7 @@ impl ProcessEnumerator {
         };
         // NTSTATUS sign bit = error, with the documented exception of
         // STATUS_INFO_LENGTH_MISMATCH which we expect on the size probe.
-        if status != STATUS_INFO_LENGTH_MISMATCH.code() && status < 0 {
+        if status != STATUS_INFO_LENGTH_MISMATCH && status < 0 {
             return Err(Error::SyscallFailed(status));
         }
         // Add a 64 KiB pad so a process spawning between probe and fill
@@ -633,7 +633,7 @@ fn query_process_bits(pid: u32) -> Option<u8> {
         let status = NtOpenProcess(
             &mut handle,
             PROCESS_QUERY_LIMITED_INFORMATION,
-            &mut oa as *mut OBJECT_ATTRIBUTES as PVOID,
+            &mut oa,
             &mut client_id,
         );
         if status < 0 || handle.is_null() {
@@ -644,7 +644,7 @@ fn query_process_bits(pid: u32) -> Option<u8> {
         let mut ret_len: ULONG = 0;
         let status = NtQueryInformationProcess(
             handle,
-            PROCESS_WOW64_INFORMATION as usize as PVOID,
+            PROCESS_WOW64_INFORMATION,
             &mut is_wow64 as *mut _ as PVOID,
             core::mem::size_of::<usize>() as ULONG,
             &mut ret_len,

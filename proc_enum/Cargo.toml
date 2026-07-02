@@ -5,7 +5,7 @@ edition.workspace      = true
 rust-version.workspace = true
 license.workspace      = true
 authors.workspace      = true
-description            = "Headless Windows process enumeration with delta-update support, powered by direct NT syscalls (rsc-runtime). UI-agnostic."
+description            = "Headless Windows process enumeration with delta-update support, powered by direct NT syscalls (syscalls-rust). UI-agnostic."
 
 # Headless process-enumeration domain.
 #
@@ -35,8 +35,8 @@ description            = "Headless Windows process enumeration with delta-update
 foldhash = { workspace = true }
 serde    = { workspace = true }
 
-# rsc-runtime is gated to Windows because it provides direct NT syscalls
+# syscalls is gated to Windows because it provides direct NT syscalls
 # (no analogue on other platforms). On non-Windows the `core` module's
 # `enumerate*` methods fall through to a `NotSupported` stub.
 [target.'cfg(windows)'.dependencies]
-rsc-runtime = { workspace = true }
+syscalls = { workspace = true }

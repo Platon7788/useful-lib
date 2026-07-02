@@ -342,7 +342,7 @@ impl DriverEnumerator {
                 &mut return_length,
             )
         };
-        if status != STATUS_INFO_LENGTH_MISMATCH.code() && status < 0 {
+        if status != STATUS_INFO_LENGTH_MISMATCH && status < 0 {
             return Err(Error::SyscallFailed {
                 syscall: "NtQuerySystemInformation",
                 status,
