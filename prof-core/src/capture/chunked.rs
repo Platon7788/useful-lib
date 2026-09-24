@@ -7,9 +7,18 @@
 //! выброс целых кусков (`O(k / CHUNK)`), запас — не больше одного куска.
 //! Цена — индекс через деление на степень двойки и вид [`ChunkSlice`]
 //! вместо `&[T]`.
+//!
+//! Полные куски неизменны и лежат в `Arc<[T]>`: клон хранилища — копия
+//! указателей на куски (плюс заполняемый кусок), поэтому
+//! [`super::Capture`] клонируется за микросекунды и тяжёлый анализ идёт
+//! в фоновом потоке на снимке, пока UI и приём работают с живой историей.
+//! Редкие изменения полного куска (закрытие последней зоны, уплотнение
+//! текста) — через `Arc::make_mut`: копия куска, только если его держит
+//! снимок.
 
 use std::collections::VecDeque;
 use std::ops::{Index, Range};
+use std::sync::Arc;
 
 /// Элементов в куске (степень двойки).
 const CHUNK_BITS: u32 = 12;
@@ -18,12 +27,13 @@ const MASK: usize = CHUNK - 1;
 
 /// Кусочный вектор: `push`, изменение последнего, срез начала.
 ///
-/// Полные куски — в очереди, заполняемый — отдельным `Vec` (`tail`):
-/// `push` и `last_mut` на горячем пути приёма стоят как у обычного `Vec`.
+/// Полные куски — в очереди (`Arc<[T]>`, разделяемые снимками),
+/// заполняемый — отдельным `Vec` (`tail`): `push` и `last_mut` на горячем
+/// пути приёма стоят как у обычного `Vec`.
 #[derive(Clone, Debug)]
 pub(crate) struct ChunkedVec<T> {
     /// Полные куски (по `CHUNK`).
-    chunks: VecDeque<Vec<T>>,
+    chunks: VecDeque<Arc<[T]>>,
     /// Заполняемый кусок (`len < CHUNK`); логически — после `chunks`.
     tail: Vec<T>,
     /// Смещение первого элемента в первом куске (`chunks[0]`, а без
@@ -58,7 +68,7 @@ impl<T> ChunkedVec<T> {
         self.len += 1;
         if self.tail.len() == CHUNK {
             let full = std::mem::take(&mut self.tail);
-            self.chunks.push_back(full);
+            self.chunks.push_back(Arc::from(full));
         }
     }
 
@@ -103,12 +113,15 @@ impl<T> ChunkedVec<T> {
     }
 
     #[inline]
-    pub(crate) fn last_mut(&mut self) -> Option<&mut T> {
+    pub(crate) fn last_mut(&mut self) -> Option<&mut T>
+    where
+        T: Clone,
+    {
         if self.len == 0 {
             return None;
         }
         if self.tail.is_empty() {
-            self.chunks.back_mut()?.last_mut()
+            Arc::make_mut(self.chunks.back_mut()?).last_mut()
         } else {
             self.tail.last_mut()
         }
@@ -138,7 +151,10 @@ impl<T> ChunkedVec<T> {
     }
 
     /// Изменяемый обход по порядку.
-    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T>
+    where
+        T: Clone,
+    {
         let head = self.head;
         let tail_from = if self.chunks.is_empty() { head } else { 0 }.min(self.tail.len());
         self.chunks
@@ -146,7 +162,7 @@ impl<T> ChunkedVec<T> {
             .enumerate()
             .flat_map(move |(c, chunk)| {
                 let from = if c == 0 { head } else { 0 };
-                chunk[from..].iter_mut()
+                Arc::make_mut(chunk)[from..].iter_mut()
             })
             .chain(self.tail[tail_from..].iter_mut())
     }
@@ -163,8 +179,8 @@ impl<T> ChunkedVec<T> {
 
     /// Занятая куча, байт (ёмкость кусков, заполняемого и очереди).
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.chunks.capacity() * std::mem::size_of::<Vec<T>>()
-            + (self.chunks.iter().map(Vec::capacity).sum::<usize>() + self.tail.capacity())
+        self.chunks.capacity() * std::mem::size_of::<Arc<[T]>>()
+            + (self.chunks.iter().map(|c| c.len()).sum::<usize>() + self.tail.capacity())
                 * std::mem::size_of::<T>()
     }
 }
@@ -486,7 +502,7 @@ mod tests {
         check(&c, &v);
         assert_eq!(
             c.heap_bytes(),
-            c.chunks.capacity() * std::mem::size_of::<Vec<usize>>()
+            c.chunks.capacity() * std::mem::size_of::<Arc<[usize]>>()
                 + c.tail.capacity() * std::mem::size_of::<usize>()
         );
         let empty: ChunkSlice<'_, usize> = ChunkSlice::empty();
@@ -509,5 +525,29 @@ mod tests {
             "остальное не перенесено"
         );
         assert_eq!(c.first(), Some(&(CHUNK * 2 + 10)));
+    }
+
+    #[test]
+    fn clone_shares_full_chunks_and_copies_on_write() {
+        let mut c = ChunkedVec::default();
+        for i in 0..CHUNK * 3 {
+            c.push(i);
+        }
+        assert!(c.tail.is_empty(), "все куски полные");
+        let snap = c.clone();
+        for (a, b) in c.chunks.iter().zip(&snap.chunks) {
+            assert!(Arc::ptr_eq(a, b), "клон разделяет полные куски");
+        }
+        // Изменение последнего элемента полного куска — копия только его.
+        *c.last_mut().unwrap() = usize::MAX;
+        assert_eq!(snap.last(), Some(&(CHUNK * 3 - 1)), "снимок не изменился");
+        assert_eq!(c.last(), Some(&usize::MAX));
+        assert!(Arc::ptr_eq(&c.chunks[0], &snap.chunks[0]));
+        assert!(!Arc::ptr_eq(&c.chunks[2], &snap.chunks[2]));
+        // Без снимка — изменение на месте.
+        drop(snap);
+        let p = c.chunks[2].as_ptr();
+        *c.last_mut().unwrap() = 7;
+        assert_eq!(c.chunks[2].as_ptr(), p);
     }
 }
