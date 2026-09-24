@@ -1,0 +1,71 @@
+[package]
+name                   = "prof-core"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+description            = "Headless instrumentation profiler: zones, frames, plots, counters, messages; one stream format for in-process, file and shared-memory transport. No UI."
+
+# Ядро профайлера (см. docs/SPEC.md).
+#
+# Слои: запись (SPSC-кольца потоков на AtomicU64, без блокировок и unsafe)
+# → фоновый коллектор (перекодирование в wire-формат §3, раздача синкам) →
+# анализ (индексированный Capture, статистика, кадры, дерево вызовов) →
+# экспорт (.prof с lz4 и индексом, Chrome Trace). Вьюер egui живёт в
+# egui-custom-mods и зависит от этого крейта; здесь нет egui, winit, wgpu,
+# dear-imgui.
+
+[features]
+default = ["enabled", "macros", "tsc", "compress", "chrome"]
+# Макросы записывают. Без фичи раскрываются в пустой гард и не вычисляют
+# аргументы; типы и анализ остаются (нужны вьюеру и CLI).
+enabled  = []
+# `#[prof_core::profile]` на функции.
+macros   = ["dep:prof-core-macros"]
+# Часы TSC через `quanta` (rdtsc с калибровкой, ~7 нс против ~20 нс QPC).
+# Без инвариантного TSC — откат на `Instant` (видно в заголовке потока).
+tsc      = ["dep:quanta"]
+# Сжатие блоков файла `.prof` lz4 (`lz4_flex`, безопасный режим). Без фичи
+# файлы пишутся без сжатия, а сжатые сегменты при чтении пропускаются
+# с ошибкой формата.
+compress = ["dep:lz4_flex"]
+# Экспорт Chrome Trace Event JSON (Perfetto, chrome://tracing).
+chrome   = []
+# `tracing_subscriber::Layer`: спаны → зоны, события → сообщения.
+tracing  = ["dep:tracing-core", "dep:tracing-subscriber"]
+
+[dependencies]
+foldhash           = { workspace = true }
+lz4_flex           = { version = "0.13", optional = true, default-features = false, features = ["safe-encode", "safe-decode", "checked-decode"] }
+prof-core-macros   = { path = "../prof-core-macros", optional = true }
+quanta             = { version = "0.12", optional = true, default-features = false }
+# Id потока ОС для `DefThread` (внутри — вызов ОС, наружу безопасный API).
+thread-id          = "5"
+tracing-core       = { version = "0.1.33", optional = true }
+tracing-subscriber = { version = "0.3.19", optional = true, default-features = false, features = ["registry", "std"] }
+
+# Модельная проверка кольца (`RUSTFLAGS="--cfg loom"`, см. tests/loom.rs).
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[dev-dependencies]
+divan    = "0.1.21"
+proptest = { version = "1.5", default-features = false, features = ["std"] }
+tracing  = "0.1.41"
+tracing-subscriber = { version = "0.3.19", default-features = false, features = ["registry", "std"] }
+
+[[bench]]
+name    = "scope"
+harness = false
+
+[lints.rust]
+unsafe_code     = "forbid"
+missing_docs    = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+
+[lints.clippy]
+all                  = { level = "warn", priority = -1 }
+must_use_candidate   = "warn"
+missing_errors_doc   = "warn"
+missing_panics_doc   = "warn"

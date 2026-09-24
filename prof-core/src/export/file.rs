@@ -1,0 +1,825 @@
+//! Файл захвата `.prof` (SPEC §3.5): заголовок, кадры блоков (по
+//! умолчанию — в сегментах LZ4 по ~256 КиБ), кадр индекса, футер.
+//!
+//! [`StreamRecorder`] пишет живой поток по мере сливов (синк профайлера
+//! или ручной [`StreamRecorder::push`]); [`save_capture`] перекодирует
+//! готовый [`Capture`]; [`load_capture`] читает файл — и с футером, и без
+//! (крах записи: до последнего целого кадра); [`file_index`] отдаёт
+//! индекс из футера или восстанавливает его сканированием.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::capture::{Capture, Lane, SeriesKind, Zone};
+use crate::format::{
+    BlockMeta, BlockWriter, FOOTER_COMPRESSED, FileIndex, FormatError, FrameEvent, IndexAnnotation,
+    IndexBlock, IndexFrame, MAX_BLOCK_BYTES, STREAM_MAGIC, StreamInfo, StreamItem, put_block_frame,
+    put_index_and_footer, read_footer, scan_stream,
+};
+use crate::location::LocationId;
+use crate::sink::Sink;
+use crate::snapshot::Snapshot;
+
+/// Сжатие блоков файла.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum Compression {
+    /// Кадры `BLOCK` без сжатия.
+    #[cfg_attr(not(feature = "compress"), default)]
+    None,
+    /// Сегменты LZ4 (фича `compress`, по умолчанию).
+    #[cfg(feature = "compress")]
+    #[default]
+    Lz4,
+}
+
+/// Настройки [`StreamRecorder`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RecorderOptions {
+    /// Сжатие блоков.
+    pub compression: Compression,
+    /// Как часто сбрасывать накопленное на диск (сегмент LZ4 и буфер
+    /// записи): столько данных теряется при `kill -9`. `Duration::MAX` —
+    /// только по размеру сегмента и при закрытии.
+    pub flush_interval: Duration,
+}
+
+impl Default for RecorderOptions {
+    fn default() -> Self {
+        Self {
+            compression: Compression::default(),
+            flush_interval: Duration::from_millis(100),
+        }
+    }
+}
+
+/// Блок, ждущий записи в сегменте.
+#[derive(Debug)]
+struct Pending {
+    stream_id: u32,
+    meta: BlockMeta,
+}
+
+/// Писатель потока в `W`: заголовок сразу, затем кадры блоков по мере
+/// поступления, в конце ([`StreamRecorder::close`] / `finish`) — индекс и
+/// футер. Сам по себе — синк профайлера ([`crate::Profiler::add_sink`],
+/// [`crate::Profiler::record_to_file`]).
+///
+/// Ошибки ввода-вывода внутри синка не паникуют: запись
+/// останавливается, ошибка доступна через [`StreamRecorder::error`].
+#[derive(Debug)]
+pub struct StreamRecorder<W: Write = Vec<u8>> {
+    out: Option<W>,
+    pos: u64,
+    options: RecorderOptions,
+    index: FileIndex,
+    segment: Vec<u8>,
+    pending: Vec<Pending>,
+    buf: Vec<u8>,
+    last_flush: Instant,
+    locations_sent: usize,
+    plots_sent: usize,
+    threads_sent: HashMap<u32, Arc<str>>,
+    writer: BlockWriter,
+    closed: bool,
+    error: Option<io::Error>,
+}
+
+impl StreamRecorder<Vec<u8>> {
+    /// Запись в память с настройками по умолчанию.
+    #[must_use]
+    pub fn new(info: &StreamInfo) -> Self {
+        Self::in_memory(info, RecorderOptions::default())
+    }
+
+    /// Запись в память.
+    #[must_use]
+    pub fn in_memory(info: &StreamInfo, options: RecorderOptions) -> Self {
+        let mut out = Vec::new();
+        info.encode(&mut out);
+        Self::start(out, options)
+    }
+
+    /// Записанные байты (без несброшенного сегмента) — читаются как файл
+    /// без футера.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        self.out.as_deref().unwrap_or(&[])
+    }
+}
+
+impl StreamRecorder<BufWriter<File>> {
+    /// Создать файл `path` с настройками по умолчанию (lz4, сброс раз в
+    /// 100 мс).
+    ///
+    /// # Errors
+    ///
+    /// Не удалось создать файл или записать заголовок.
+    pub fn create(path: impl AsRef<Path>, info: &StreamInfo) -> io::Result<Self> {
+        let file = File::create(path)?;
+        Self::with_writer(
+            BufWriter::with_capacity(1 << 18, file),
+            info,
+            RecorderOptions::default(),
+        )
+    }
+}
+
+impl<W: Write> StreamRecorder<W> {
+    /// Писатель поверх `out`: сразу пишет заголовок `info`.
+    ///
+    /// # Errors
+    ///
+    /// Ошибка записи заголовка.
+    pub fn with_writer(
+        mut out: W,
+        info: &StreamInfo,
+        options: RecorderOptions,
+    ) -> io::Result<Self> {
+        let mut header = Vec::new();
+        info.encode(&mut header);
+        out.write_all(&header)?;
+        let mut rec = Self::start(out, options);
+        rec.pos = header.len() as u64;
+        Ok(rec)
+    }
+
+    fn start(out: W, options: RecorderOptions) -> Self {
+        Self {
+            out: Some(out),
+            pos: 0,
+            options,
+            index: FileIndex::default(),
+            segment: Vec::new(),
+            pending: Vec::new(),
+            buf: Vec::new(),
+            last_flush: Instant::now(),
+            locations_sent: 0,
+            plots_sent: 0,
+            threads_sent: HashMap::new(),
+            writer: BlockWriter::new(),
+            closed: false,
+            error: None,
+        }
+    }
+
+    /// Байт отдано писателю (без несброшенного сегмента).
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.pos
+    }
+
+    /// Ни одного блока.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.index.blocks.is_empty() && self.pending.is_empty()
+    }
+
+    /// Первая ошибка записи (после неё запись остановлена).
+    #[must_use]
+    pub fn error(&self) -> Option<&io::Error> {
+        self.error.as_ref()
+    }
+
+    /// Закрыт (индекс и футер записаны).
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Добавить пользовательскую аннотацию (попадёт в индекс при
+    /// закрытии).
+    pub fn annotate(&mut self, annotation: IndexAnnotation) {
+        self.index.annotations.push(annotation);
+    }
+
+    /// Дописать слив. Определения, которых файл ещё не видел (колсайты,
+    /// графики, потоки), дописываются системным блоком — файл
+    /// самодостаточен при любом моменте старта записи.
+    pub fn push(&mut self, snapshot: &Snapshot) {
+        if self.closed || self.error.is_some() {
+            return;
+        }
+        self.write_defs(snapshot);
+        for block in &snapshot.blocks {
+            let meta = if block.meta.records == 0 && !block.bytes.is_empty() {
+                BlockMeta::scan(&block.bytes)
+            } else {
+                block.meta.clone()
+            };
+            self.write_block(block.stream_id, &block.bytes, meta);
+        }
+        if self.last_flush.elapsed() >= self.options.flush_interval {
+            let _ = self.flush();
+        }
+    }
+
+    fn write_defs(&mut self, snapshot: &Snapshot) {
+        let new_locations = snapshot.locations.len() > self.locations_sent;
+        let new_plots = snapshot.plots.len() > self.plots_sent;
+        let new_threads = snapshot.threads.iter().any(|t| {
+            self.threads_sent
+                .get(&t.stream_id)
+                .is_none_or(|n| !Arc::ptr_eq(n, &t.name) && **n != *t.name)
+        });
+        if !(new_locations || new_plots || new_threads) {
+            return;
+        }
+        let mut w = std::mem::take(&mut self.writer);
+        let mut open = false;
+        let roll = |this: &mut Self, w: &mut BlockWriter, open: &mut bool| {
+            if *open && w.len() + 4096 <= MAX_BLOCK_BYTES {
+                return;
+            }
+            if *open {
+                let (bytes, meta) = w.finish_with_meta();
+                this.write_block(0, &bytes, meta);
+            }
+            w.begin(Vec::new(), 0, 0, 0);
+            *open = true;
+        };
+        for (i, loc) in snapshot
+            .locations
+            .iter()
+            .enumerate()
+            .skip(self.locations_sent)
+        {
+            roll(self, &mut w, &mut open);
+            let id = LocationId::from_raw(u32::try_from(i + 1).unwrap_or(u32::MAX));
+            w.def_callsite(id, loc);
+        }
+        self.locations_sent = self.locations_sent.max(snapshot.locations.len());
+        for (id, def) in snapshot.plots.iter().skip(self.plots_sent) {
+            roll(self, &mut w, &mut open);
+            w.def_plot(*id, def);
+        }
+        self.plots_sent = self.plots_sent.max(snapshot.plots.len());
+        for t in snapshot.threads.iter() {
+            let known = self.threads_sent.get(&t.stream_id);
+            if known.is_some_and(|n| Arc::ptr_eq(n, &t.name) || **n == *t.name) {
+                continue;
+            }
+            roll(self, &mut w, &mut open);
+            w.def_thread(t.stream_id, t.os_tid, &t.name);
+            self.threads_sent.insert(t.stream_id, Arc::clone(&t.name));
+        }
+        if open {
+            let (bytes, meta) = w.finish_with_meta();
+            self.write_block(0, &bytes, meta);
+        }
+        self.writer = w;
+    }
+
+    /// Записать один блок (кадр или место в сегменте).
+    pub fn write_block(&mut self, stream_id: u32, bytes: &[u8], meta: BlockMeta) {
+        if self.closed || self.error.is_some() {
+            return;
+        }
+        match self.options.compression {
+            Compression::None => {
+                let offset = self.pos;
+                self.buf.clear();
+                put_block_frame(&mut self.buf, bytes);
+                let buf = std::mem::take(&mut self.buf);
+                self.write_raw(&buf);
+                self.buf = buf;
+                self.note_block(stream_id, offset, meta);
+            }
+            #[cfg(feature = "compress")]
+            Compression::Lz4 => {
+                let frame = bytes.len() + crate::format::FRAME_HEADER_BYTES;
+                if !self.segment.is_empty()
+                    && self.segment.len() + frame > crate::format::SEGMENT_BYTES
+                {
+                    self.flush_segment();
+                }
+                put_block_frame(&mut self.segment, bytes);
+                self.pending.push(Pending { stream_id, meta });
+            }
+        }
+    }
+
+    fn note_block(&mut self, stream_id: u32, offset: u64, meta: BlockMeta) {
+        self.index.blocks.push(IndexBlock {
+            stream_id,
+            offset,
+            first_tick: meta.first_tick,
+            last_tick: meta.last_tick,
+            records: meta.records,
+        });
+        for f in meta.frames {
+            self.index.frames.push(IndexFrame {
+                frame_set: f.frame_set,
+                event: f.event,
+                tick: f.tick,
+                offset,
+            });
+        }
+    }
+
+    fn write_raw(&mut self, bytes: &[u8]) {
+        if self.error.is_some() {
+            return;
+        }
+        let Some(out) = self.out.as_mut() else { return };
+        match out.write_all(bytes) {
+            Ok(()) => self.pos += bytes.len() as u64,
+            Err(err) => self.error = Some(err),
+        }
+    }
+
+    /// Сжать и записать накопленный сегмент.
+    fn flush_segment(&mut self) {
+        if self.segment.is_empty() {
+            return;
+        }
+        let offset = self.pos;
+        self.buf.clear();
+        #[cfg(feature = "compress")]
+        crate::format::put_lz4_frame(&mut self.buf, &self.segment);
+        #[cfg(not(feature = "compress"))]
+        self.buf.extend_from_slice(&self.segment);
+        let buf = std::mem::take(&mut self.buf);
+        self.write_raw(&buf);
+        self.buf = buf;
+        self.segment.clear();
+        for p in std::mem::take(&mut self.pending) {
+            self.note_block(p.stream_id, offset, p.meta);
+        }
+    }
+
+    /// Сбросить накопленный сегмент и буфер писателя.
+    ///
+    /// # Errors
+    ///
+    /// Ошибка записи (или ранее случившаяся).
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.last_flush = Instant::now();
+        self.flush_segment();
+        if let Some(err) = &self.error {
+            return Err(io::Error::new(err.kind(), err.to_string()));
+        }
+        if let Some(out) = self.out.as_mut()
+            && let Err(err) = out.flush()
+        {
+            let copy = io::Error::new(err.kind(), err.to_string());
+            self.error = Some(err);
+            return Err(copy);
+        }
+        Ok(())
+    }
+
+    /// Дописать индекс и футер и сбросить писатель. Повторный вызов —
+    /// ничего не делает.
+    ///
+    /// # Errors
+    ///
+    /// Ошибка записи (или ранее случившаяся).
+    pub fn close(&mut self) -> io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.flush_segment();
+        let flags = if self.index.blocks.is_empty() || self.options.compression == Compression::None
+        {
+            0
+        } else {
+            FOOTER_COMPRESSED
+        };
+        let index = self.index.encode();
+        self.buf.clear();
+        put_index_and_footer(&mut self.buf, self.pos, &index, flags);
+        let buf = std::mem::take(&mut self.buf);
+        self.write_raw(&buf);
+        self.closed = true;
+        self.flush()
+    }
+
+    /// Закрыть и забрать писатель.
+    ///
+    /// # Errors
+    ///
+    /// Ошибка записи.
+    pub fn finish(mut self) -> io::Result<W> {
+        self.close()?;
+        self.out
+            .take()
+            .ok_or_else(|| io::Error::other("писатель уже отдан"))
+    }
+}
+
+impl<W: Write + Send> Sink for StreamRecorder<W> {
+    fn on_snapshot(&mut self, snapshot: &Snapshot) {
+        self.push(snapshot);
+    }
+
+    fn on_close(&mut self) {
+        let _ = self.close();
+    }
+}
+
+// ── Сохранение готового захвата ─────────────────────────────────────────
+
+/// Сохранить историю в формате `.prof` (сжатие по умолчанию).
+///
+/// Зоны перекодируются из индекса обратно в поток: начала/концы по
+/// времени, текст/число/цвет — `ZoneBeginEx`; сообщения, кадры, точки
+/// графиков и программные аннотации — в потоке **своего** потока ОС;
+/// пользовательские аннотации — в индекс. Открытые зоны остаются
+/// открытыми.
+///
+/// # Errors
+///
+/// Ошибка записи `w`.
+pub fn save_capture(capture: &Capture, w: &mut impl Write) -> io::Result<()> {
+    save_capture_with(capture, w, RecorderOptions::default())
+}
+
+/// Событие потока при сохранении (кроме зон).
+#[derive(Copy, Clone)]
+enum Ev {
+    Message(usize),
+    Frame(LocationId, FrameEvent),
+    Plot(usize, usize),
+    Annotation(usize),
+}
+
+/// [`save_capture`] с настройками записи.
+///
+/// # Errors
+///
+/// Ошибка записи `w`.
+pub fn save_capture_with(
+    capture: &Capture,
+    w: &mut impl Write,
+    options: RecorderOptions,
+) -> io::Result<()> {
+    let info = capture.info().cloned().unwrap_or_default();
+    let options = RecorderOptions {
+        flush_interval: Duration::MAX,
+        ..options
+    };
+    let mut rec = StreamRecorder::with_writer(w, &info, options)?;
+    let mut writer = BlockWriter::new();
+
+    // Определения.
+    let mut sys = Blocks::new(0);
+    for (i, loc) in capture.locations().iter().enumerate() {
+        let id = LocationId::from_raw(u32::try_from(i + 1).unwrap_or(u32::MAX));
+        sys.writer(&mut writer, &mut rec).def_callsite(id, loc);
+        if let Some(def) = capture.plot_def(id) {
+            sys.writer(&mut writer, &mut rec).def_plot(id, &def);
+        }
+    }
+    for lane in capture.lanes() {
+        sys.writer(&mut writer, &mut rec)
+            .def_thread(lane.thread_id(), lane.os_tid(), lane.name());
+    }
+    for text in capture.app_info() {
+        sys.writer(&mut writer, &mut rec).app_info(text);
+    }
+    for &(tick, os_ns) in capture.clock_calibration() {
+        sys.writer(&mut writer, &mut rec).clock_calib(tick, os_ns);
+    }
+
+    // События по потокам: кадры, точки, сообщения, аннотации.
+    let mut events: HashMap<u32, Vec<(u64, Ev)>> = HashMap::new();
+    for lane in capture.lanes() {
+        let list = events.entry(lane.thread_id()).or_default();
+        for (i, m) in lane.messages().iter().enumerate() {
+            list.push((m.time_ns, Ev::Message(i)));
+        }
+    }
+    for (loc, t, thread, event) in capture.frame_events() {
+        events
+            .entry(thread)
+            .or_default()
+            .push((t, Ev::Frame(loc, event)));
+    }
+    for (s, series) in capture.series().iter().enumerate() {
+        for (i, &(t, _)) in series.points().iter().enumerate() {
+            let thread = series.thread_of(i).unwrap_or(0);
+            events.entry(thread).or_default().push((t, Ev::Plot(s, i)));
+        }
+    }
+    for (i, a) in capture.annotations().iter().enumerate() {
+        if a.user {
+            rec.annotate(IndexAnnotation {
+                start_tick: info.ns_to_ticks(a.start_ns),
+                end_tick: info.ns_to_ticks(a.end_ns),
+                color: a.color,
+                text: a.text.clone(),
+            });
+        } else {
+            events
+                .entry(a.thread_id)
+                .or_default()
+                .push((a.start_ns, Ev::Annotation(i)));
+        }
+    }
+    for list in events.values_mut() {
+        list.sort_by_key(|e| e.0);
+    }
+    // Системный поток: события без потока ОС (старые файлы).
+    if let Some(list) = events.get(&0) {
+        for &(t, ev) in list {
+            emit_event(capture, None, t, ev, &info, &mut sys, &mut writer, &mut rec);
+        }
+    }
+    sys.flush(&mut writer, &mut rec);
+
+    for lane in capture.lanes() {
+        let mut blocks = Blocks::new(lane.thread_id());
+        blocks.dropped = lane.dropped_events();
+        let list = events.get(&lane.thread_id()).map_or(&[][..], Vec::as_slice);
+        encode_lane(
+            capture,
+            lane,
+            list,
+            &info,
+            &mut blocks,
+            &mut writer,
+            &mut rec,
+        );
+        if lane.is_exited() {
+            blocks
+                .writer(&mut writer, &mut rec)
+                .thread_exit(lane.thread_id());
+        }
+        blocks.flush(&mut writer, &mut rec);
+    }
+    // Потоки, у которых есть события, но нет дорожки.
+    let mut orphans: Vec<u32> = events
+        .keys()
+        .copied()
+        .filter(|&t| t != 0 && capture.lane(t).is_none())
+        .collect();
+    orphans.sort_unstable();
+    for thread in orphans {
+        let mut blocks = Blocks::new(thread);
+        for &(t, ev) in &events[&thread] {
+            emit_event(
+                capture,
+                None,
+                t,
+                ev,
+                &info,
+                &mut blocks,
+                &mut writer,
+                &mut rec,
+            );
+        }
+        blocks.flush(&mut writer, &mut rec);
+    }
+    rec.close()?;
+    if let Some(err) = rec.error.take() {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Блоки одного потока при сохранении.
+struct Blocks {
+    stream_id: u32,
+    seq: u64,
+    open: bool,
+    dropped: u64,
+}
+
+impl Blocks {
+    fn new(stream_id: u32) -> Self {
+        Self {
+            stream_id,
+            seq: 0,
+            open: false,
+            dropped: 0,
+        }
+    }
+
+    fn writer<'w, W: Write>(
+        &mut self,
+        w: &'w mut BlockWriter,
+        rec: &mut StreamRecorder<W>,
+    ) -> &'w mut BlockWriter {
+        if self.open && w.len() > MAX_BLOCK_BYTES - 4096 {
+            self.flush(w, rec);
+        }
+        if !self.open {
+            w.begin(
+                Vec::new(),
+                self.stream_id,
+                self.seq,
+                std::mem::take(&mut self.dropped),
+            );
+            self.seq += 1;
+            self.open = true;
+        }
+        w
+    }
+
+    fn flush<W: Write>(&mut self, w: &mut BlockWriter, rec: &mut StreamRecorder<W>) {
+        if self.open {
+            self.open = false;
+            let (bytes, meta) = w.finish_with_meta();
+            rec.write_block(self.stream_id, &bytes, meta);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_event<W: Write>(
+    capture: &Capture,
+    lane: Option<&Lane>,
+    t: u64,
+    ev: Ev,
+    info: &StreamInfo,
+    blocks: &mut Blocks,
+    w: &mut BlockWriter,
+    rec: &mut StreamRecorder<W>,
+) {
+    let tick = info.ns_to_ticks(t);
+    match ev {
+        Ev::Message(i) => {
+            if let Some(lane) = lane
+                && let Some(m) = lane.messages().get(i)
+            {
+                blocks.writer(w, rec).message(
+                    tick,
+                    m.level,
+                    m.color,
+                    m.location,
+                    lane.message_text(m),
+                );
+            }
+        }
+        Ev::Frame(loc, event) => {
+            let bw = blocks.writer(w, rec);
+            match event {
+                FrameEvent::Mark => bw.frame_mark(tick, loc),
+                FrameEvent::Start => bw.frame_start(tick, loc),
+                FrameEvent::End => bw.frame_end(tick, loc),
+            }
+        }
+        Ev::Plot(s, i) => {
+            let series = &capture.series()[s];
+            let v = series.points()[i].1;
+            // Счётчик в потоке — приросты; первая точка — абсолютное
+            // значение, чтобы уровень пережил удаление старой истории.
+            let counter = series.kind() == SeriesKind::Counter;
+            let value = if counter && i > 0 { series.delta(i) } else { v };
+            blocks
+                .writer(w, rec)
+                .plot(tick, series.location(), value, counter);
+        }
+        Ev::Annotation(i) => {
+            if let Some(a) = capture.annotations().get(i) {
+                blocks.writer(w, rec).annotation(
+                    tick,
+                    info.ns_to_ticks(a.end_ns),
+                    a.color,
+                    &a.text,
+                );
+            }
+        }
+    }
+}
+
+/// Зоны дорожки обратно в поток: обход в глубину по спискам глубин,
+/// события потока — по времени между началами и концами зон.
+#[allow(clippy::too_many_arguments)]
+fn encode_lane<W: Write>(
+    capture: &Capture,
+    lane: &Lane,
+    events: &[(u64, Ev)],
+    info: &StreamInfo,
+    blocks: &mut Blocks,
+    w: &mut BlockWriter,
+    rec: &mut StreamRecorder<W>,
+) {
+    let depths = lane.depth_count();
+    let mut ptr = vec![0usize; depths];
+    let mut stack: Vec<Zone> = Vec::new();
+    let mut next = 0usize;
+    let mut emit_until =
+        |until: u64, w: &mut BlockWriter, rec: &mut StreamRecorder<W>, blocks: &mut Blocks| {
+            while next < events.len() && events[next].0 <= until {
+                let (t, ev) = events[next];
+                emit_event(capture, Some(lane), t, ev, info, blocks, w, rec);
+                next += 1;
+            }
+        };
+    loop {
+        let d = stack.len();
+        let candidate = (d < depths)
+            .then(|| lane.zones(d).get(ptr[d]))
+            .flatten()
+            .filter(|z| match stack.last() {
+                None => true,
+                // Ребёнок — зона следующей глубины, вложенная в родителя.
+                Some(parent) => {
+                    parent.is_open()
+                        || (z.start_ns >= parent.start_ns
+                            && !z.is_open()
+                            && z.end_ns <= parent.end_ns)
+                }
+            });
+        if let Some(zone) = candidate {
+            emit_until(zone.start_ns, w, rec, blocks);
+            let tick = info.ns_to_ticks(zone.start_ns);
+            blocks.writer(w, rec).zone_begin_ex(
+                tick,
+                zone.location,
+                lane.arg(zone),
+                lane.zone_value(zone),
+                lane.zone_color(zone),
+            );
+            ptr[d] += 1;
+            stack.push(*zone);
+            continue;
+        }
+        let Some(top) = stack.pop() else { break };
+        if top.is_open() {
+            // Открытая зона: её дети уже выписаны, конца нет.
+            continue;
+        }
+        emit_until(top.end_ns, w, rec, blocks);
+        blocks
+            .writer(w, rec)
+            .zone_end(info.ns_to_ticks(top.end_ns), top.is_orphan());
+    }
+    emit_until(u64::MAX, w, rec, blocks);
+}
+
+// ── Загрузка ────────────────────────────────────────────────────────────
+
+/// Загрузить `.prof` (или поток без футера).
+///
+/// # Errors
+///
+/// Не тот формат или испорченный заголовок. Испорченный хвост не
+/// ошибка: загружается всё до него.
+pub fn load_capture(bytes: &[u8]) -> Result<Capture, FormatError> {
+    StreamInfo::decode(bytes)?;
+    let mut capture = Capture::new();
+    match capture.ingest_stream(bytes) {
+        Ok(()) | Err(FormatError::Truncated) => Ok(capture),
+        Err(err) => Err(err),
+    }
+}
+
+/// Индекс файла: из футера, а если футера нет или он испорчен —
+/// восстановленный сканированием (блоки, события кадров; аннотаций
+/// пользователя без футера нет).
+///
+/// # Errors
+///
+/// Не поток prof-core.
+pub fn file_index(bytes: &[u8]) -> Result<FileIndex, FormatError> {
+    if !bytes.starts_with(&STREAM_MAGIC) {
+        return Err(FormatError::BadMagic);
+    }
+    let (_, header) = StreamInfo::decode(bytes)?;
+    if let Some(f) = read_footer(bytes) {
+        let at = f.index_offset + crate::format::FRAME_HEADER_BYTES;
+        if let Some(index) = bytes
+            .get(at..at + f.index_len)
+            .and_then(|b| FileIndex::decode(b).ok())
+        {
+            return Ok(index);
+        }
+    }
+    let mut index = FileIndex::default();
+    let mut scratch = Vec::new();
+    let _ = scan_stream(&bytes[header..], &mut scratch, |item| {
+        if let StreamItem::Block {
+            frame_offset,
+            bytes,
+        } = item
+        {
+            let offset = (header + frame_offset) as u64;
+            let meta = BlockMeta::scan(bytes);
+            let stream_id = crate::format::BlockReader::new(bytes)
+                .map(|r| r.header().stream_id)
+                .unwrap_or(0);
+            index.blocks.push(IndexBlock {
+                stream_id,
+                offset,
+                first_tick: meta.first_tick,
+                last_tick: meta.last_tick,
+                records: meta.records,
+            });
+            for f in meta.frames {
+                index.frames.push(IndexFrame {
+                    frame_set: f.frame_set,
+                    event: f.event,
+                    tick: f.tick,
+                    offset,
+                });
+            }
+        }
+    });
+    Ok(index)
+}

@@ -1,0 +1,175 @@
+//! Слив профайлера: wire-блоки (SPEC §3) всех потоков и таблицы
+//! определений для получателей, подключившихся позже.
+
+use std::sync::Arc;
+
+use crate::format::{BlockMeta, BlockReader, PlotDef, StreamInfo, put_block_frame};
+use crate::location::{Location, LocationId};
+use crate::raw::BlockSink;
+
+/// Один wire-блок.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WireBlock {
+    /// Поток: 0 — системный (определения), иначе id потока ОС.
+    pub stream_id: u32,
+    /// Тело блока (заголовок + записи), ≤ 60 КиБ.
+    pub bytes: Vec<u8>,
+    /// Диапазон тиков, число записей, события кадров (для индекса файла).
+    pub meta: BlockMeta,
+}
+
+impl WireBlock {
+    /// Читатель записей блока.
+    ///
+    /// # Errors
+    ///
+    /// Оборванный заголовок блока.
+    pub fn reader(&self) -> Result<BlockReader<'_>, crate::format::FormatError> {
+        BlockReader::new(&self.bytes)
+    }
+}
+
+/// Поток ОС, известный профайлеру.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadDef {
+    /// Процессный id потока (`stream_id`).
+    pub stream_id: u32,
+    /// Id потока ОС.
+    pub os_tid: u64,
+    /// Имя.
+    pub name: Arc<str>,
+}
+
+/// Слив профайлера.
+///
+/// Блоки идут в порядке: системный (новые определения колсайтов, графиков
+/// и потоков, калибровка часов), затем блоки потоков. Каждый блок —
+/// готовое сообщение транспорта или кадр файла. Таблицы определений
+/// ([`Snapshot::locations`], [`Snapshot::plots`], [`Snapshot::threads`])
+/// полные — получатель, пропустивший ранние сливы, не теряет имён.
+/// Переиспользуйте один `Snapshot` через [`crate::Profiler::sync_into`]:
+/// буферы блоков сохраняют ёмкость.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    /// Заголовок потока (часы, калибровка, процесс).
+    pub info: Arc<StreamInfo>,
+    /// Вся глобальная таблица колсайтов на момент слива.
+    pub locations: Arc<[Location]>,
+    /// Все оформления графиков на момент слива.
+    pub plots: Arc<[(LocationId, PlotDef)]>,
+    /// Живые потоки профайлера на момент слива.
+    pub threads: Arc<[ThreadDef]>,
+    /// Блоки.
+    pub blocks: Vec<WireBlock>,
+    /// Потеряно событий за этот слив (сумма по потокам).
+    pub dropped_events: u64,
+    spare: Vec<Vec<u8>>,
+}
+
+impl Snapshot {
+    /// Пустой.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Колсайт по id.
+    #[inline]
+    #[must_use]
+    pub fn location(&self, id: LocationId) -> Option<&Location> {
+        self.locations.get(id.index()?)
+    }
+
+    /// Байт во всех блоках.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.blocks.iter().map(|b| b.bytes.len()).sum()
+    }
+
+    /// Записей во всех блоках.
+    #[must_use]
+    pub fn record_count(&self) -> usize {
+        self.blocks.iter().map(|b| b.meta.records as usize).sum()
+    }
+
+    /// Нет блоков.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    /// Дописать блоки кадрами `BLOCK` (формат файла после заголовка, без
+    /// сжатия).
+    pub fn write_frames(&self, out: &mut Vec<u8>) {
+        for block in &self.blocks {
+            put_block_frame(out, &block.bytes);
+        }
+    }
+
+    /// Очистить блоки (буферы уходят в запас) и обновить таблицы.
+    pub(crate) fn reset_tables(
+        &mut self,
+        info: &Arc<StreamInfo>,
+        locations: Arc<[Location]>,
+        plots: Arc<[(LocationId, PlotDef)]>,
+        threads: Arc<[ThreadDef]>,
+    ) {
+        if !Arc::ptr_eq(&self.info, info) {
+            self.info = Arc::clone(info);
+        }
+        self.locations = locations;
+        self.plots = plots;
+        self.threads = threads;
+        self.clear();
+    }
+
+    /// Забыть блоки и потери (буферы блоков уходят в запас, таблицы
+    /// остаются).
+    pub fn clear(&mut self) {
+        self.dropped_events = 0;
+        for mut block in self.blocks.drain(..) {
+            block.bytes.clear();
+            self.spare.push(block.bytes);
+        }
+    }
+
+    /// Дописать копию блоков и таблиц `other` (бэклог синка).
+    pub fn append_copy(&mut self, other: &Self) {
+        if !Arc::ptr_eq(&self.info, &other.info) {
+            self.info = Arc::clone(&other.info);
+        }
+        if other.locations.len() >= self.locations.len() {
+            self.locations = Arc::clone(&other.locations);
+        }
+        if other.plots.len() >= self.plots.len() {
+            self.plots = Arc::clone(&other.plots);
+        }
+        self.threads = Arc::clone(&other.threads);
+        self.dropped_events += other.dropped_events;
+        for block in &other.blocks {
+            let mut bytes = self.spare.pop().unwrap_or_default();
+            bytes.clear();
+            bytes.extend_from_slice(&block.bytes);
+            self.blocks.push(WireBlock {
+                stream_id: block.stream_id,
+                bytes,
+                meta: block.meta.clone(),
+            });
+        }
+    }
+}
+
+impl BlockSink for Snapshot {
+    fn buffer(&mut self) -> Vec<u8> {
+        self.spare.pop().unwrap_or_default()
+    }
+
+    fn block(&mut self, stream_id: u32, bytes: Vec<u8>, meta: BlockMeta) {
+        self.blocks.push(WireBlock {
+            stream_id,
+            bytes,
+            meta,
+        });
+    }
+}

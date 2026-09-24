@@ -1,0 +1,38 @@
+[package]
+name    = "prof-core-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "cargo-fuzz: декодер блока, чтение потока/файла, индекс файла prof-core."
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+prof-core     = { path = ".." }
+
+# Отдельный workspace: fuzz-крейт не входит в useful-lib.
+[workspace]
+members = ["."]
+
+[[bin]]
+name  = "decode_block"
+path  = "fuzz_targets/decode_block.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "decode_stream"
+path  = "fuzz_targets/decode_stream.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "load_capture"
+path  = "fuzz_targets/load_capture.rs"
+test  = false
+doc   = false
+bench = false

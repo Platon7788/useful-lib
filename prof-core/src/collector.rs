@@ -1,0 +1,244 @@
+//! Коллектор в процессе: синк профайлера, владеющий живым [`Capture`].
+//!
+//! [`Collector::new`] регистрирует синк в профайлере. Сливы (фоновый
+//! поток `prof-collector` или сам [`Collector::update`], если фонового нет)
+//! копятся в ограниченном бэклоге; `update` раз в кадр UI принимает их в
+//! историю. Бэклог берёт память из бюджета профайлера: не помещается —
+//! выбрасываются **старейшие** накопленные блоки (drop-oldest, §4.3), а
+//! [`Capture`] видит разрыв `seq` и честно закрывает оборванные зоны.
+//!
+//! Несколько коллекторов на одном профайлере получают одинаковые данные
+//! (раздача всем синкам), но каждый держит свою копию истории.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::capture::{Capture, Retention};
+use crate::profiler::Profiler;
+use crate::ring::Budget;
+use crate::sink::{Sink, SinkId};
+use crate::snapshot::Snapshot;
+
+/// Счётчики коллектора.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CollectorStats {
+    /// Вызовов `update`.
+    pub syncs: u64,
+    /// Принято байт wire-блоков.
+    pub bytes: u64,
+    /// Слито и выброшено на паузе, байт.
+    pub discarded_bytes: u64,
+    /// Потеряно событий производителями (кольца были полны).
+    pub dropped_events: u64,
+    /// Блоков выброшено из переполненного бэклога (UI не успевал).
+    pub backlog_dropped_blocks: u64,
+}
+
+/// Бэклог между коллектором профайлера и `update`.
+#[derive(Debug, Default)]
+struct Backlog {
+    pending: Snapshot,
+    reserved: usize,
+    dropped_blocks: u64,
+}
+
+/// Синк коллектора: копирует сливы в бэклог.
+struct BacklogSink {
+    backlog: Arc<Mutex<Backlog>>,
+    budget: Arc<Budget>,
+}
+
+impl Sink for BacklogSink {
+    fn on_snapshot(&mut self, snapshot: &Snapshot) {
+        let bytes = snapshot.byte_len();
+        let mut b = lock(&self.backlog);
+        if !self.budget.try_reserve(bytes) {
+            // Drop-oldest: выбрасываем накопленное, свежее важнее.
+            self.budget.release(b.reserved);
+            b.reserved = 0;
+            b.dropped_blocks += b.pending.blocks.len() as u64;
+            b.pending.clear();
+            if !self.budget.try_reserve(bytes) {
+                b.dropped_blocks += snapshot.blocks.len() as u64;
+                // Таблицы определений нужны и без блоков.
+                let mut tables = Snapshot::new();
+                tables.info = Arc::clone(&snapshot.info);
+                tables.locations = Arc::clone(&snapshot.locations);
+                tables.plots = Arc::clone(&snapshot.plots);
+                tables.threads = Arc::clone(&snapshot.threads);
+                tables.dropped_events = snapshot.dropped_events;
+                b.pending.append_copy(&tables);
+                return;
+            }
+        }
+        b.reserved += bytes;
+        b.pending.append_copy(snapshot);
+    }
+}
+
+/// Владелец живой истории: синк профайлера, приём раз в кадр, удержание.
+///
+/// ```
+/// use prof_core::{Collector, Profiler};
+///
+/// let profiler = Profiler::manual();
+/// profiler.set_enabled(true);
+/// let mut collector = Collector::new(profiler.clone());
+/// {
+///     let slot = prof_core::LocationSlot::new();
+///     let _zone = profiler.zone(&slot, prof_core::Location::new("work", file!(), line!(), "doc"));
+///     profiler.advance(10);
+/// }
+/// assert!(collector.update());
+/// assert_eq!(collector.capture().zone_count(), 1);
+/// ```
+#[derive(Debug)]
+pub struct Collector {
+    profiler: Profiler,
+    sink: SinkId,
+    backlog: Arc<Mutex<Backlog>>,
+    capture: Capture,
+    snapshot: Snapshot,
+    retention: Retention,
+    paused: bool,
+    stats: CollectorStats,
+}
+
+impl Collector {
+    /// Коллектор с удержанием по умолчанию ([`Retention::default`]).
+    #[must_use]
+    pub fn new(profiler: Profiler) -> Self {
+        let backlog = Arc::new(Mutex::new(Backlog::default()));
+        let sink = profiler.add_sink(Box::new(BacklogSink {
+            backlog: Arc::clone(&backlog),
+            budget: Arc::clone(profiler.budget()),
+        }));
+        Self {
+            profiler,
+            sink,
+            backlog,
+            capture: Capture::new(),
+            snapshot: Snapshot::new(),
+            retention: Retention::default(),
+            paused: false,
+            stats: CollectorStats::default(),
+        }
+    }
+
+    /// Профайлер.
+    #[inline]
+    #[must_use]
+    pub fn profiler(&self) -> &Profiler {
+        &self.profiler
+    }
+
+    /// Живая история.
+    #[inline]
+    #[must_use]
+    pub fn capture(&self) -> &Capture {
+        &self.capture
+    }
+
+    /// Живая история для изменения (очистка, ручное удержание).
+    #[inline]
+    pub fn capture_mut(&mut self) -> &mut Capture {
+        &mut self.capture
+    }
+
+    /// Последние принятые сливы (слитые в один снимок).
+    #[inline]
+    #[must_use]
+    pub fn last_snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    /// Политика удержания.
+    #[inline]
+    #[must_use]
+    pub fn retention(&self) -> Retention {
+        self.retention
+    }
+
+    /// Задать политику удержания (применится на следующем `update`).
+    #[inline]
+    pub fn set_retention(&mut self, retention: Retention) {
+        self.retention = retention;
+    }
+
+    /// Пауза: `update` продолжает забирать сливы (память программы не
+    /// растёт), но выбрасывает их — история замирает. Вьюер на паузе
+    /// показывает то, что было до неё.
+    #[inline]
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    /// На паузе.
+    #[inline]
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Счётчики.
+    #[inline]
+    #[must_use]
+    pub fn stats(&self) -> CollectorStats {
+        self.stats
+    }
+
+    /// Принять накопленные сливы. Без фонового коллектора сперва сливает
+    /// профайлер сам. `true` — история изменилась.
+    pub fn update(&mut self) -> bool {
+        self.update_with(|_| {})
+    }
+
+    /// Как [`Collector::update`], но сперва показывает принятое `tee`
+    /// (например, запись в свой файл) — и на паузе тоже.
+    pub fn update_with(&mut self, tee: impl FnOnce(&Snapshot)) -> bool {
+        if !self.profiler.collector_running() {
+            self.profiler.drain_now();
+        }
+        {
+            let mut b = lock(&self.backlog);
+            std::mem::swap(&mut b.pending, &mut self.snapshot);
+            b.pending.clear();
+            self.profiler.budget().release(b.reserved);
+            b.reserved = 0;
+            self.stats.backlog_dropped_blocks += std::mem::take(&mut b.dropped_blocks);
+        }
+        self.stats.syncs += 1;
+        self.stats.dropped_events += self.snapshot.dropped_events;
+        tee(&self.snapshot);
+        let bytes = self.snapshot.byte_len() as u64;
+        if self.paused {
+            self.stats.discarded_bytes += bytes;
+            return false;
+        }
+        self.stats.bytes += bytes;
+        let changed = !self.snapshot.is_empty();
+        if changed {
+            self.capture.ingest(&self.snapshot);
+        }
+        let retained = self.capture.enforce(&self.retention).is_some();
+        changed || retained
+    }
+
+    /// Забыть историю (профайлер продолжает писать).
+    pub fn clear(&mut self) {
+        self.capture.clear();
+    }
+}
+
+impl Drop for Collector {
+    fn drop(&mut self) {
+        // Без слива: коллектор уходит, данные ему больше не нужны.
+        let removed = self.profiler.detach_sink(self.sink);
+        drop(removed);
+        let b = lock(&self.backlog);
+        self.profiler.budget().release(b.reserved);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

@@ -8,12 +8,12 @@
 
 [workspace]
 resolver = "2"
-members = ["proc_enum", "drv_enum", "disasm-knowledge"]
+members = ["proc_enum", "drv_enum", "disasm-knowledge", "prof-core", "prof-core-macros"]
 
 [workspace.package]
 version      = "0.1.0"
 edition      = "2024"
-rust-version = "1.96"
+rust-version = "1.98"
 license      = "MIT OR Apache-2.0"
 authors      = ["Platon"]
 

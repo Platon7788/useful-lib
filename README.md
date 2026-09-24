@@ -12,6 +12,8 @@ boundary is the whole point of the workspace.
 | [`proc_enum`](proc_enum/) | Windows process enumeration with delta updates. Wraps `NtQuerySystemInformation(SystemProcessInformation)` behind an `Arc<str>`-caching, single-allocation-per-tick API. |
 | [`drv_enum`](drv_enum/) | Windows kernel-driver enumeration. Same pattern as `proc_enum`, backed by `NtQuerySystemInformation(SystemModuleInformation)` + Win32 SCM enrichment. |
 | [`disasm-knowledge`](disasm-knowledge/) | Static reference data for x86/x64 disassembly (mnemonics, operand shapes, ABI info, anti-disasm patterns). No runtime disassembly — just canonicalised metadata. |
+| [`prof-core`](prof-core/) | Headless instrumentation profiler: zones, frames, plots, counters, messages; bounded per-thread rings, background collector, `.prof` files (lz4), Chrome trace export, `tracing` layer; indexed capture with stats. No UI (panel: `egui-custom-mods/egui-prof`). Spec: `prof-core/docs/SPEC.md`. |
+| [`prof-core-macros`](prof-core-macros/) | `#[profile]` attribute for `prof-core` (sync and `async fn`). |
 
 ## Quick start
 
@@ -44,7 +46,7 @@ cargo build --release
 cargo test --workspace
 ```
 
-Requires **Rust 1.96+** (edition 2024).
+Requires **Rust 1.98+** (edition 2024).
 
 ## Non-Windows targets
 

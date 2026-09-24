@@ -1,0 +1,42 @@
+header v1.0 clock=tsc tps=2000000000 epoch=1000 invariant_tsc=true zone_pair_ns=12.5
+  pid=4242 cores=8 wall=1700000000000000000 app="golden" version="1.0.0" info="phase=1"
+  exe="golden.exe" cmdline="golden.exe --record" host="host" os="windows-x86_64" cpu="Test CPU"
+block @158 stream=0 seq=0 base=0 dropped_before=0 bytes=359
+  def_callsite id=1 role=zone name="main" fn="app::main" file="src/main.rs":10 color=#336699 cat="loop"
+  def_callsite id=2 role=zone name="work" fn="app::work" file="src/work.rs":20 color=- cat=""
+  def_callsite id=3 role=frame name="frame" fn="app::main" file="src/main.rs":11 color=- cat=""
+  def_callsite id=4 role=frame name="load" fn="app::load" file="src/load.rs":30 color=- cat=""
+  def_callsite id=5 role=plot name="rss" fn="app::mem" file="src/mem.rs":40 color=- cat=""
+  def_callsite id=6 role=message name="message" fn="app::log" file="src/log.rs":50 color=- cat=""
+  def_callsite id=7 role=plot name="bytes" fn="app::io" file="src/io.rs":60 color=- cat=""
+  def_plot id=5 format=Memory style=Step color=#00AA00 integer=true
+  def_thread stream=1 os_tid=777 name="main" group="" sort=0 fiber=false
+  def_thread stream=2 os_tid=778 name="worker" group="" sort=0 fiber=false
+  thread_rename stream=2 name="worker-renamed"
+  app_info "build=golden"
+  clock_calib tick=5000 os_ns=2500
+block @522 stream=1 seq=0 base=2000 dropped_before=0 bytes=170
+  2000 frame_mark set=3
+  2010 zone_begin cs=1 text=None value=- color=-
+  2020 zone_begin cs=2 text=Some("step 1") value=I64(-5) color=#FF8800
+  zone_text "more"
+  zone_value F64(2.5)
+  zone_color #123456
+  2100 zone_end unterminated=false
+  2110 plot id=5 value=4096 counter=false
+  2120 plot id=7 value=10 counter=true
+  2130 plot id=7 value=5 counter=true
+  2140 message WARN color=#FF0000 cs=6 callstack=0 "низко: 12"
+  2150 frame_start set=4
+  2250 frame_end set=4
+  2260 annotation end=2300 color=#0000FF "note"
+  2400 zone_end unterminated=false
+  2500 frame_mark set=3
+  unknown kind=0xE1 len=4
+  unknown kind=0x85 len=3
+block @697 stream=1 seq=1 base=2710 dropped_before=3 bytes=45
+  gap stream=1 from=2600 to=2700 events=3 reason=1 open_depth=Some(0)
+  2710 zone_begin cs=2 text=None value=- color=-
+  2720 zone_end unterminated=true
+  thread_exit stream=1
+! поток: поток оборван

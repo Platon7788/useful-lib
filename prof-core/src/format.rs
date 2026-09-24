@@ -1,0 +1,3025 @@
+//! Wire-формат потока (SPEC §3, нормативно) — один для панели в процессе,
+//! файла и транспорта через разделяемую память.
+//!
+//! ```text
+//! поток   = заголовок, кадры*
+//! заголовок = STREAM_MAGIC, major u16 LE, minor u16 LE, header_len u32 LE,
+//!             TLV-поля (tag varint, len varint, value[len])
+//! кадр    = type u8, len u32 LE, тело[len]
+//!           type 1 BLOCK — тело = блок
+//!           type 2 LZ4   — raw_len u32 LE + lz4-блок; распаковка даёт
+//!                          последовательность кадров BLOCK (≤ 1 МиБ)
+//!           type 3 INDEX — индекс файла (§3.5); читатель потока пропускает
+//!           прочие type пропускаются по len
+//! блок    = stream_id varint, seq varint, base_tick u64 LE,
+//!           dropped_before varint, затем записи до конца блока
+//! запись  = kind u8, len varint, payload[len]
+//! ```
+//!
+//! Неизвестный `kind` пропускается по `len`; лишние байты в конце payload
+//! игнорируются — так добавляются поля без смены major. Числа — LEB128,
+//! знаковые — zigzag. Время — сырые тики часов; в блоке каждая запись со
+//! временем несёт zigzag-дельту от предыдущей записи со временем (первая —
+//! от `base_tick`), поэтому блок декодируется без соседей. Блок ≤ 60 КиБ —
+//! одно сообщение xshm (транспорт передаёт блоки без кадров).
+//!
+//! `stream_id` 0 — системный поток (определения, калибровка часов),
+//! остальные — потоки ОС (процессный id потока).
+
+use std::borrow::Cow;
+use std::fmt::{self, Write as _};
+
+use crate::location::{Location, LocationId};
+
+/// Первые 8 байт потока/файла.
+pub const STREAM_MAGIC: [u8; 8] = *b"PROFSTRM";
+/// Несовместимая версия формата.
+pub const FORMAT_MAJOR: u16 = 1;
+/// Совместимая версия (новые поля/виды).
+pub const FORMAT_MINOR: u16 = 0;
+/// Потолок тела блока.
+pub const MAX_BLOCK_BYTES: usize = 60 * 1024;
+/// Максимум байт текста аргумента зоны (обрезается по границе символа).
+pub const MAX_ARG_BYTES: usize = 1024;
+/// Максимум байт текста сообщения и аннотации.
+pub const MAX_MESSAGE_BYTES: usize = 1984;
+/// Целевой размер несжатого содержимого сегмента LZ4 в файле.
+pub const SEGMENT_BYTES: usize = 256 * 1024;
+/// Предел несжатого сегмента, который примет читатель (защита от мусора).
+pub const MAX_SEGMENT_RAW: usize = 1 << 20;
+/// Байт заголовка кадра (`type u8 + len u32`).
+pub const FRAME_HEADER_BYTES: usize = 5;
+
+/// Типы кадров потока.
+pub mod frame_type {
+    /// Несжатый блок.
+    pub const BLOCK: u8 = 1;
+    /// Сегмент LZ4 с кадрами `BLOCK` внутри.
+    pub const LZ4: u8 = 2;
+    /// Индекс файла.
+    pub const INDEX: u8 = 3;
+}
+
+/// Виды записей (SPEC §3.4). Диапазоны: `0x01–0x3F` ядро, `0x40–0x5F`
+/// определения, `0x60–0x7F` служебные, `0x80–0x9F` `prof-alloc`,
+/// `0xA0–0xBF` `prof-sys`, `0xC0–0xDF` GPU, `0xE0–0xFE` расширения.
+pub mod kind {
+    /// `dt, callsite`.
+    pub const ZONE_BEGIN: u8 = 0x01;
+    /// `dt, [flags varint]` — бит 0: зона не завершена (конец синтезирован).
+    pub const ZONE_END: u8 = 0x02;
+    /// `dt, callsite, flags varint, [text], [value], [color u32], [callstack]`.
+    pub const ZONE_BEGIN_EX: u8 = 0x03;
+    /// `text` — дописать к тексту открытой зоны.
+    pub const ZONE_TEXT: u8 = 0x04;
+    /// `value` (тип u8 + значение) — к открытой зоне.
+    pub const ZONE_VALUE: u8 = 0x05;
+    /// `color u32 LE` — к открытой зоне.
+    pub const ZONE_COLOR: u8 = 0x06;
+    /// `dt, frame_set`.
+    pub const FRAME_MARK: u8 = 0x08;
+    /// `dt, frame_set` — начало разрывного кадра.
+    pub const FRAME_START: u8 = 0x09;
+    /// `dt, frame_set` — конец разрывного кадра.
+    pub const FRAME_END: u8 = 0x0A;
+    /// Картинка кадра (резерв).
+    pub const FRAME_IMAGE: u8 = 0x0B;
+    /// `dt, plot_id, f64 LE, [flags varint]` — бит 0: прирост счётчика.
+    pub const PLOT: u8 = 0x10;
+    /// `dt, level u8, color u32 LE, text, [callstack_id], [callsite]`.
+    pub const MESSAGE: u8 = 0x11;
+    /// Блокировки (резерв, `prof_core::sync`).
+    pub const LOCK_WAIT: u8 = 0x18;
+    /// Резерв.
+    pub const LOCK_OBTAIN: u8 = 0x19;
+    /// Резерв.
+    pub const LOCK_RELEASE: u8 = 0x1A;
+    /// Резерв.
+    pub const LOCK_MARK: u8 = 0x1B;
+    /// Async-задачи (резерв).
+    pub const FIBER_ENTER: u8 = 0x20;
+    /// Резерв.
+    pub const FIBER_LEAVE: u8 = 0x21;
+    /// `dt, duration varint (тики), color u32 LE, text`.
+    pub const ANNOTATION: u8 = 0x28;
+    /// `id, name, function, file, line, color u32 LE, role u8, [category]`.
+    pub const DEF_CALLSITE: u8 = 0x40;
+    /// `id, bytes` (резерв).
+    pub const DEF_STRING: u8 = 0x41;
+    /// `stream_id, os_tid, name, group, sort_hint (zigzag), is_fiber u8`.
+    pub const DEF_THREAD: u8 = 0x42;
+    /// `stream_id, name`.
+    pub const THREAD_RENAME: u8 = 0x43;
+    /// Набор кадров (резерв).
+    pub const DEF_FRAME_SET: u8 = 0x44;
+    /// `id, format u8, style u8, color u32 LE, value_type u8`.
+    pub const DEF_PLOT: u8 = 0x45;
+    /// `text`.
+    pub const APP_INFO: u8 = 0x4C;
+    /// `tick u64 LE, os_ns u64 LE`.
+    pub const CLOCK_CALIB: u8 = 0x60;
+    /// `stream_id, from_tick u64 LE, to_tick u64 LE, events, bytes, reason, [open_depth]`.
+    pub const GAP: u8 = 0x61;
+    /// `stream_id, total_dropped`.
+    pub const DROP_REPORT: u8 = 0x62;
+    /// `stream_id`.
+    pub const THREAD_EXIT: u8 = 0x63;
+    /// Резерв (`ParamValue`).
+    pub const PARAM_VALUE: u8 = 0x64;
+    /// Резерв.
+    pub const HEARTBEAT: u8 = 0x65;
+    /// Резерв.
+    pub const END_OF_STREAM: u8 = 0x66;
+}
+
+/// Флаги `ZoneBeginEx`.
+pub mod zone_flags {
+    /// Есть текст.
+    pub const TEXT: u64 = 1;
+    /// Есть значение.
+    pub const VALUE: u64 = 2;
+    /// Есть цвет.
+    pub const COLOR: u64 = 4;
+    /// Есть id стека вызовов.
+    pub const CALLSTACK: u64 = 8;
+}
+
+/// Причина `Gap`.
+pub mod gap_reason {
+    /// Кольцо потока было полно.
+    pub const BUFFER_FULL: u64 = 1;
+    /// Потеряны блоки в транспорте (разрыв `seq`).
+    pub const TRANSPORT: u64 = 2;
+}
+
+/// Теги TLV-полей заголовка потока (§3.2). Неизвестные теги пропускаются.
+pub mod header_tag {
+    /// `varint` — id процесса.
+    pub const PID: u64 = 1;
+    /// Байты UTF-8 — путь исполняемого файла.
+    pub const EXE_PATH: u64 = 2;
+    /// Байты UTF-8 — имя приложения.
+    pub const APP_NAME: u64 = 3;
+    /// `u64 LE` — настенное время эпохи, нс от UNIX-эпохи.
+    pub const START_WALL_UTC_NS: u64 = 4;
+    /// `varint` — логических ядер.
+    pub const LOGICAL_CORES: u64 = 5;
+    /// Байты UTF-8 — командная строка.
+    pub const CMDLINE: u64 = 6;
+    /// Байты UTF-8 — версия приложения.
+    pub const APP_VERSION: u64 = 7;
+    /// Байты UTF-8 — имя машины.
+    pub const HOST: u64 = 8;
+    /// Байты UTF-8 — ОС и архитектура.
+    pub const OS: u64 = 9;
+    /// Байты UTF-8 — марка процессора.
+    pub const CPU_BRAND: u64 = 10;
+    /// Байты UTF-8 — сведения о запуске (`Profiler::builder().app_info`).
+    pub const APP_INFO: u64 = 11;
+    /// `varint` — [`super::ClockKind`].
+    pub const CLOCK_KIND: u64 = 16;
+    /// `f64 LE` — тиков в секунду.
+    pub const TICKS_PER_SECOND: u64 = 17;
+    /// `u64 LE` — тик эпохи (ноль оси захвата).
+    pub const EPOCH_TICK: u64 = 18;
+    /// `u8` — TSC инвариантен (1) или нет (0).
+    pub const INVARIANT_TSC: u64 = 19;
+    /// `f64 LE` — калибровка: пара begin/end пустой зоны, нс.
+    pub const ZONE_PAIR_NS: u64 = 24;
+}
+
+/// Роль колсайта в `DefCallsite`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum Role {
+    /// Зона.
+    #[default]
+    Zone = 0,
+    /// Набор кадров.
+    Frame = 1,
+    /// График/счётчик.
+    Plot = 2,
+    /// Сообщение.
+    Message = 3,
+    /// Блокировка (резерв).
+    Lock = 4,
+    /// Аннотация.
+    Annotation = 5,
+}
+
+impl Role {
+    /// Из байта; неизвестное — [`Role::Zone`].
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Frame,
+            2 => Self::Plot,
+            3 => Self::Message,
+            4 => Self::Lock,
+            5 => Self::Annotation,
+            _ => Self::Zone,
+        }
+    }
+
+    /// Имя для дампа.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Zone => "zone",
+            Self::Frame => "frame",
+            Self::Plot => "plot",
+            Self::Message => "message",
+            Self::Lock => "lock",
+            Self::Annotation => "annotation",
+        }
+    }
+}
+
+/// Уровень сообщения.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum Level {
+    /// Трассировка.
+    Trace = 0,
+    /// Отладка.
+    Debug = 1,
+    /// Обычное.
+    #[default]
+    Info = 2,
+    /// Предупреждение.
+    Warn = 3,
+    /// Ошибка.
+    Error = 4,
+}
+
+impl Level {
+    /// Из байта; неизвестное — [`Level::Info`].
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Trace,
+            1 => Self::Debug,
+            3 => Self::Warn,
+            4 => Self::Error,
+            _ => Self::Info,
+        }
+    }
+
+    /// Короткая подпись.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Trace => "TRACE",
+            Self::Debug => "DEBUG",
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+}
+
+/// Число, прикреплённое к зоне (`ZoneValue`, аналог Tracy `ZoneValue`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum ZoneValue {
+    /// Знаковое.
+    I64(i64),
+    /// Беззнаковое.
+    U64(u64),
+    /// Дробное.
+    F64(f64),
+}
+
+impl ZoneValue {
+    /// Как `f64` (для графиков и сортировки).
+    #[must_use]
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Self::I64(v) => v as f64,
+            Self::U64(v) => v as f64,
+            Self::F64(v) => v,
+        }
+    }
+
+    const fn tag(self) -> u8 {
+        match self {
+            Self::I64(_) => 0,
+            Self::U64(_) => 1,
+            Self::F64(_) => 2,
+        }
+    }
+
+    /// Упаковка в слово сырой записи: `(тег, биты)`.
+    #[must_use]
+    pub const fn to_raw(self) -> (u8, u64) {
+        match self {
+            Self::I64(v) => (0, v as u64),
+            Self::U64(v) => (1, v),
+            Self::F64(v) => (2, v.to_bits()),
+        }
+    }
+
+    /// Обратное к [`ZoneValue::to_raw`]; неизвестный тег — `None`.
+    #[must_use]
+    pub const fn from_raw(tag: u8, bits: u64) -> Option<Self> {
+        match tag {
+            0 => Some(Self::I64(bits as i64)),
+            1 => Some(Self::U64(bits)),
+            2 => Some(Self::F64(f64::from_bits(bits))),
+            _ => None,
+        }
+    }
+
+    fn put(self, out: &mut Vec<u8>) {
+        out.push(self.tag());
+        match self {
+            Self::I64(v) => put_varint(out, zigzag(v)),
+            Self::U64(v) => put_varint(out, v),
+            Self::F64(v) => out.extend_from_slice(&v.to_bits().to_le_bytes()),
+        }
+    }
+
+    fn read(c: &mut Cursor<'_>) -> Result<Self, FormatError> {
+        Ok(match c.u8()? {
+            0 => Self::I64(unzigzag(c.varint()?)),
+            1 => Self::U64(c.varint()?),
+            2 => Self::F64(f64::from_bits(c.u64_le()?)),
+            _ => return Err(FormatError::Malformed("тип значения зоны")),
+        })
+    }
+}
+
+impl fmt::Display for ZoneValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::I64(v) => write!(f, "{v}"),
+            Self::U64(v) => write!(f, "{v}"),
+            Self::F64(v) => write!(f, "{v}"),
+        }
+    }
+}
+
+macro_rules! zone_value_from {
+    ($($t:ty => $v:ident),* $(,)?) => {$(
+        impl From<$t> for ZoneValue {
+            #[inline]
+            fn from(v: $t) -> Self {
+                Self::$v(v.into())
+            }
+        }
+    )*};
+}
+
+zone_value_from!(i64 => I64, i32 => I64, i16 => I64, i8 => I64, u64 => U64, u32 => U64,
+    u16 => U64, u8 => U64, f64 => F64, f32 => F64);
+
+impl From<usize> for ZoneValue {
+    #[inline]
+    fn from(v: usize) -> Self {
+        Self::U64(v as u64)
+    }
+}
+
+impl From<isize> for ZoneValue {
+    #[inline]
+    fn from(v: isize) -> Self {
+        Self::I64(v as i64)
+    }
+}
+
+/// Единицы графика (`DefPlot.format`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum PlotFormat {
+    /// Число.
+    #[default]
+    Number = 0,
+    /// Байты.
+    Memory = 1,
+    /// Проценты.
+    Percent = 2,
+    /// Длительность, нс.
+    Duration = 3,
+}
+
+impl PlotFormat {
+    /// Из байта; неизвестное — [`PlotFormat::Number`].
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Memory,
+            2 => Self::Percent,
+            3 => Self::Duration,
+            _ => Self::Number,
+        }
+    }
+}
+
+/// Отрисовка графика (`DefPlot.style`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum PlotStyle {
+    /// Ломаная.
+    #[default]
+    Line = 0,
+    /// Ступеньки.
+    Step = 1,
+    /// Залитая область.
+    Fill = 2,
+}
+
+impl PlotStyle {
+    /// Из байта; неизвестное — [`PlotStyle::Line`].
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Step,
+            2 => Self::Fill,
+            _ => Self::Line,
+        }
+    }
+}
+
+/// Оформление графика (`DefPlot`): единицы, стиль, цвет, целые значения.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct PlotDef {
+    /// Единицы.
+    pub format: PlotFormat,
+    /// Стиль.
+    pub style: PlotStyle,
+    /// Цвет `0xRRGGBB`; `None` — выбирает вьюер.
+    pub color: Option<u32>,
+    /// Значения целые (подписи без дробной части).
+    pub integer: bool,
+}
+
+impl PlotDef {
+    /// График в единицах `format`.
+    #[must_use]
+    pub const fn new(format: PlotFormat) -> Self {
+        Self {
+            format,
+            style: PlotStyle::Line,
+            color: None,
+            integer: false,
+        }
+    }
+
+    /// Со стилем.
+    #[must_use]
+    pub const fn style(mut self, style: PlotStyle) -> Self {
+        self.style = style;
+        self
+    }
+
+    /// С цветом `0xRRGGBB`.
+    #[must_use]
+    pub const fn color(mut self, rgb: u32) -> Self {
+        self.color = Some(rgb & 0x00FF_FFFF);
+        self
+    }
+
+    /// Целые значения.
+    #[must_use]
+    pub const fn integer(mut self) -> Self {
+        self.integer = true;
+        self
+    }
+}
+
+/// Цвет `0xRRGGBB` → слово формата (`0` — нет, иначе `0xFFRRGGBB`).
+#[inline]
+#[must_use]
+pub const fn wire_color(rgb: Option<u32>) -> u32 {
+    match rgb {
+        Some(c) => 0xFF00_0000 | (c & 0x00FF_FFFF),
+        None => 0,
+    }
+}
+
+/// Слово формата → цвет `0xRRGGBB`.
+#[inline]
+#[must_use]
+pub const fn color_of(wire: u32) -> Option<u32> {
+    if wire == 0 {
+        None
+    } else {
+        Some(wire & 0x00FF_FFFF)
+    }
+}
+
+// ── varint ──────────────────────────────────────────────────────────────
+
+/// Дописать LEB128.
+#[inline]
+pub fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// zigzag-кодирование знакового.
+#[inline]
+#[must_use]
+pub const fn zigzag(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+/// Обратное к [`zigzag`].
+#[inline]
+#[must_use]
+pub const fn unzigzag(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
+}
+
+/// Байт LEB128 для значения.
+#[inline]
+#[must_use]
+pub const fn varint_len(v: u64) -> usize {
+    let bits = 64 - (v | 1).leading_zeros() as usize;
+    bits.div_ceil(7)
+}
+
+/// Курсор чтения полей.
+#[derive(Clone, Debug)]
+pub struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    /// Читать `bytes`.
+    #[inline]
+    #[must_use]
+    pub const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    /// Прочитано байт.
+    #[inline]
+    #[must_use]
+    pub const fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Остались байты.
+    #[inline]
+    #[must_use]
+    pub const fn has_more(&self) -> bool {
+        self.pos < self.bytes.len()
+    }
+
+    /// LEB128.
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Truncated`] / [`FormatError::Malformed`].
+    #[inline]
+    pub fn varint(&mut self) -> Result<u64, FormatError> {
+        let mut v = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let byte = *self.bytes.get(self.pos).ok_or(FormatError::Truncated)?;
+            self.pos += 1;
+            if shift == 63 && byte > 1 {
+                return Err(FormatError::Malformed("varint длиннее u64"));
+            }
+            v |= u64::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(v);
+            }
+            shift += 7;
+            if shift > 63 {
+                return Err(FormatError::Malformed("varint длиннее u64"));
+            }
+        }
+    }
+
+    /// Необязательное поле: `None`, если payload кончился.
+    ///
+    /// # Errors
+    ///
+    /// Как [`Cursor::varint`].
+    #[inline]
+    pub fn opt_varint(&mut self) -> Result<Option<u64>, FormatError> {
+        if self.has_more() {
+            self.varint().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// `u32` из varint (с проверкой диапазона).
+    ///
+    /// # Errors
+    ///
+    /// Как [`Cursor::varint`].
+    #[inline]
+    pub fn varint_u32(&mut self) -> Result<u32, FormatError> {
+        u32::try_from(self.varint()?).map_err(|_| FormatError::Malformed("id больше u32"))
+    }
+
+    /// Длина из varint (с проверкой, что столько байт осталось).
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Truncated`].
+    #[inline]
+    pub fn read_len(&mut self) -> Result<usize, FormatError> {
+        let n = usize::try_from(self.varint()?).map_err(|_| FormatError::Truncated)?;
+        if n > self.bytes.len() - self.pos {
+            return Err(FormatError::Truncated);
+        }
+        Ok(n)
+    }
+
+    /// Байты фиксированной длины.
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Truncated`].
+    #[inline]
+    pub fn bytes(&mut self, n: usize) -> Result<&'a [u8], FormatError> {
+        let end = self.pos.checked_add(n).ok_or(FormatError::Truncated)?;
+        let out = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or(FormatError::Truncated)?;
+        self.pos = end;
+        Ok(out)
+    }
+
+    /// `u8`.
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Truncated`].
+    #[inline]
+    pub fn u8(&mut self) -> Result<u8, FormatError> {
+        Ok(self.bytes(1)?[0])
+    }
+
+    /// `u32` LE.
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Truncated`].
+    #[inline]
+    pub fn u32_le(&mut self) -> Result<u32, FormatError> {
+        let b = self.bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// `u64` LE.
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Truncated`].
+    #[inline]
+    pub fn u64_le(&mut self) -> Result<u64, FormatError> {
+        let b = self.bytes(8)?;
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(b);
+        Ok(u64::from_le_bytes(raw))
+    }
+
+    /// Строка: varint длины + UTF-8. Испорченный UTF-8 — валидный префикс.
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Truncated`].
+    #[inline]
+    pub fn str(&mut self) -> Result<&'a str, FormatError> {
+        let len = self.read_len()?;
+        let bytes = self.bytes(len)?;
+        Ok(utf8_prefix(bytes))
+    }
+}
+
+/// Валидный UTF-8-префикс байтов.
+#[inline]
+#[must_use]
+pub fn utf8_prefix(bytes: &[u8]) -> &str {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or(""),
+    }
+}
+
+/// Дописать строку (varint длины + байты).
+#[inline]
+pub fn put_str(out: &mut Vec<u8>, s: &str) {
+    put_varint(out, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+// ── Ошибки ──────────────────────────────────────────────────────────────
+
+/// Ошибка разбора.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormatError {
+    /// Данные оборваны.
+    Truncated,
+    /// Не поток prof-core.
+    BadMagic,
+    /// Major-версия новее поддерживаемой.
+    UnsupportedVersion(u16),
+    /// Испорченное поле.
+    Malformed(&'static str),
+    /// Возможность формата не собрана (например, lz4 без фичи `compress`).
+    Unsupported(&'static str),
+}
+
+impl fmt::Display for FormatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("поток оборван"),
+            Self::BadMagic => f.write_str("это не поток prof-core"),
+            Self::UnsupportedVersion(v) => write!(f, "версия формата {v} не поддерживается"),
+            Self::Malformed(what) => write!(f, "испорченные данные: {what}"),
+            Self::Unsupported(what) => write!(f, "не поддерживается сборкой: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for FormatError {}
+
+// ── Заголовок потока ────────────────────────────────────────────────────
+
+/// Источник времени.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum ClockKind {
+    /// `std::time::Instant` (QPC на Windows), тик = 1 нс.
+    #[default]
+    Instant = 1,
+    /// Ручные часы тестов, тик = 1 нс.
+    Manual = 2,
+    /// TSC (фича `tsc`).
+    Tsc = 3,
+}
+
+impl ClockKind {
+    /// Из числа; неизвестное — [`ClockKind::Instant`].
+    #[must_use]
+    pub const fn from_u64(v: u64) -> Self {
+        match v {
+            2 => Self::Manual,
+            3 => Self::Tsc,
+            _ => Self::Instant,
+        }
+    }
+
+    /// Имя для дампа.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Instant => "instant",
+            Self::Manual => "manual",
+            Self::Tsc => "tsc",
+        }
+    }
+}
+
+/// Заголовок потока: процесс и калибровка часов (SPEC §3.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamInfo {
+    /// Major-версия писателя.
+    pub major: u16,
+    /// Minor-версия писателя.
+    pub minor: u16,
+    /// Источник времени.
+    pub clock: ClockKind,
+    /// Тики в момент создания профайлера — ноль оси захвата.
+    pub epoch_ticks: u64,
+    /// Наносекунд в тике.
+    pub ns_per_tick: f64,
+    /// TSC процессора инвариантен (для [`ClockKind::Tsc`] — всегда `true`;
+    /// `false` при `Instant` значит «TSC был бы ненадёжен, взят откат»).
+    pub invariant_tsc: bool,
+    /// Калибровка накладных расходов: пара begin/end пустой зоны, нс.
+    /// `0` — не измерялась.
+    pub zone_pair_ns: f64,
+    /// Настенное время эпохи, нс от UNIX-эпохи.
+    pub wall_unix_ns: u64,
+    /// Id процесса.
+    pub pid: u32,
+    /// Путь исполняемого файла (может быть пустым).
+    pub exe_path: Cow<'static, str>,
+    /// Командная строка (может быть пустой).
+    pub cmdline: Cow<'static, str>,
+    /// Имя приложения (может быть пустым).
+    pub app_name: Cow<'static, str>,
+    /// Версия приложения (может быть пустой).
+    pub app_version: Cow<'static, str>,
+    /// Сведения о запуске (может быть пустым).
+    pub app_info: Cow<'static, str>,
+    /// Имя машины (может быть пустым).
+    pub host: Cow<'static, str>,
+    /// ОС и архитектура (может быть пустым).
+    pub os: Cow<'static, str>,
+    /// Марка процессора (может быть пустой).
+    pub cpu_brand: Cow<'static, str>,
+    /// Логических ядер.
+    pub logical_cores: u32,
+}
+
+impl Default for StreamInfo {
+    fn default() -> Self {
+        Self {
+            major: FORMAT_MAJOR,
+            minor: FORMAT_MINOR,
+            clock: ClockKind::Manual,
+            epoch_ticks: 0,
+            ns_per_tick: 1.0,
+            invariant_tsc: false,
+            zone_pair_ns: 0.0,
+            wall_unix_ns: 0,
+            pid: 0,
+            exe_path: Cow::Borrowed(""),
+            cmdline: Cow::Borrowed(""),
+            app_name: Cow::Borrowed(""),
+            app_version: Cow::Borrowed(""),
+            app_info: Cow::Borrowed(""),
+            host: Cow::Borrowed(""),
+            os: Cow::Borrowed(""),
+            cpu_brand: Cow::Borrowed(""),
+            logical_cores: 0,
+        }
+    }
+}
+
+impl StreamInfo {
+    /// Тики → нс от эпохи (тики до эпохи дают 0).
+    #[inline]
+    #[must_use]
+    pub fn ticks_to_ns(&self, ticks: u64) -> u64 {
+        let delta = ticks.saturating_sub(self.epoch_ticks);
+        self.span_to_ns(delta)
+    }
+
+    /// Длительность в тиках → нс.
+    #[inline]
+    #[must_use]
+    pub fn span_to_ns(&self, ticks: u64) -> u64 {
+        if self.ns_per_tick == 1.0 {
+            ticks
+        } else {
+            (ticks as f64 * self.ns_per_tick) as u64
+        }
+    }
+
+    /// Нс от эпохи → тики.
+    #[inline]
+    #[must_use]
+    pub fn ns_to_ticks(&self, ns: u64) -> u64 {
+        let delta =
+            if self.ns_per_tick == 1.0 || self.ns_per_tick.is_nan() || self.ns_per_tick <= 0.0 {
+                ns
+            } else {
+                (ns as f64 / self.ns_per_tick).round() as u64
+            };
+        self.epoch_ticks.saturating_add(delta)
+    }
+
+    /// Тиков в секунду.
+    #[must_use]
+    pub fn ticks_per_second(&self) -> f64 {
+        if self.ns_per_tick > 0.0 {
+            1e9 / self.ns_per_tick
+        } else {
+            1e9
+        }
+    }
+
+    /// Записать `STREAM_MAGIC` и заголовок.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&STREAM_MAGIC);
+        out.extend_from_slice(&self.major.to_le_bytes());
+        out.extend_from_slice(&self.minor.to_le_bytes());
+        let len_at = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let body = out.len();
+        let field = |out: &mut Vec<u8>, tag: u64, value: &[u8]| {
+            put_varint(out, tag);
+            put_varint(out, value.len() as u64);
+            out.extend_from_slice(value);
+        };
+        let text = |out: &mut Vec<u8>, tag: u64, value: &str| {
+            if !value.is_empty() {
+                field(out, tag, value.as_bytes());
+            }
+        };
+        let var = |v: u64| {
+            let mut tmp = Vec::with_capacity(10);
+            put_varint(&mut tmp, v);
+            tmp
+        };
+        field(out, header_tag::PID, &var(u64::from(self.pid)));
+        text(out, header_tag::EXE_PATH, &self.exe_path);
+        text(out, header_tag::APP_NAME, &self.app_name);
+        field(
+            out,
+            header_tag::START_WALL_UTC_NS,
+            &self.wall_unix_ns.to_le_bytes(),
+        );
+        field(
+            out,
+            header_tag::LOGICAL_CORES,
+            &var(u64::from(self.logical_cores)),
+        );
+        text(out, header_tag::CMDLINE, &self.cmdline);
+        text(out, header_tag::APP_VERSION, &self.app_version);
+        text(out, header_tag::HOST, &self.host);
+        text(out, header_tag::OS, &self.os);
+        text(out, header_tag::CPU_BRAND, &self.cpu_brand);
+        text(out, header_tag::APP_INFO, &self.app_info);
+        field(out, header_tag::CLOCK_KIND, &var(self.clock as u64));
+        field(
+            out,
+            header_tag::TICKS_PER_SECOND,
+            &self.ticks_per_second().to_bits().to_le_bytes(),
+        );
+        field(out, header_tag::EPOCH_TICK, &self.epoch_ticks.to_le_bytes());
+        field(
+            out,
+            header_tag::INVARIANT_TSC,
+            &[u8::from(self.invariant_tsc)],
+        );
+        if self.zone_pair_ns > 0.0 {
+            field(
+                out,
+                header_tag::ZONE_PAIR_NS,
+                &self.zone_pair_ns.to_bits().to_le_bytes(),
+            );
+        }
+        let len = u32::try_from(out.len() - body).unwrap_or(u32::MAX);
+        out[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
+    }
+
+    /// Разобрать `STREAM_MAGIC` и заголовок; возвращает и число байт.
+    ///
+    /// # Errors
+    ///
+    /// Не тот magic, новая major-версия, обрыв.
+    pub fn decode(bytes: &[u8]) -> Result<(Self, usize), FormatError> {
+        if bytes.len() < 16 || bytes[..8] != STREAM_MAGIC {
+            return Err(FormatError::BadMagic);
+        }
+        let mut c = Cursor::new(&bytes[8..]);
+        let major = u16::from_le_bytes([c.u8()?, c.u8()?]);
+        let minor = u16::from_le_bytes([c.u8()?, c.u8()?]);
+        if major > FORMAT_MAJOR {
+            return Err(FormatError::UnsupportedVersion(major));
+        }
+        let len = c.u32_le()? as usize;
+        let mut info = Self {
+            major,
+            minor,
+            ..Self::default()
+        };
+        let text = |v: &[u8]| Cow::Owned(String::from_utf8_lossy(v).into_owned());
+        let mut fields = Cursor::new(c.bytes(len)?);
+        while fields.has_more() {
+            let tag = fields.varint()?;
+            let n = fields.read_len()?;
+            let value = fields.bytes(n)?;
+            let mut v = Cursor::new(value);
+            match tag {
+                header_tag::PID => info.pid = v.varint_u32().unwrap_or(0),
+                header_tag::EXE_PATH => info.exe_path = text(value),
+                header_tag::APP_NAME => info.app_name = text(value),
+                header_tag::START_WALL_UTC_NS => info.wall_unix_ns = v.u64_le().unwrap_or(0),
+                header_tag::LOGICAL_CORES => info.logical_cores = v.varint_u32().unwrap_or(0),
+                header_tag::CMDLINE => info.cmdline = text(value),
+                header_tag::APP_VERSION => info.app_version = text(value),
+                header_tag::HOST => info.host = text(value),
+                header_tag::OS => info.os = text(value),
+                header_tag::CPU_BRAND => info.cpu_brand = text(value),
+                header_tag::APP_INFO => info.app_info = text(value),
+                header_tag::CLOCK_KIND => {
+                    info.clock = ClockKind::from_u64(v.varint().unwrap_or(1));
+                }
+                header_tag::TICKS_PER_SECOND => {
+                    let tps = f64::from_bits(v.u64_le().unwrap_or(0));
+                    info.ns_per_tick = if tps.is_finite() && tps > 0.0 {
+                        1e9 / tps
+                    } else {
+                        1.0
+                    };
+                }
+                header_tag::EPOCH_TICK => info.epoch_ticks = v.u64_le().unwrap_or(0),
+                header_tag::INVARIANT_TSC => info.invariant_tsc = v.u8().unwrap_or(0) != 0,
+                header_tag::ZONE_PAIR_NS => {
+                    let ns = f64::from_bits(v.u64_le().unwrap_or(0));
+                    info.zone_pair_ns = if ns.is_finite() && ns > 0.0 { ns } else { 0.0 };
+                }
+                _ => {}
+            }
+        }
+        // Ровно 1e9 тиков/с — точная единица без плавающей ошибки.
+        if (info.ns_per_tick - 1.0).abs() < 1e-12 {
+            info.ns_per_tick = 1.0;
+        }
+        Ok((info, 8 + c.pos()))
+    }
+}
+
+// ── Блок: запись ────────────────────────────────────────────────────────
+
+/// Вид события кадра в метаданных блока и индексе файла.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FrameEvent {
+    /// `FrameMark`.
+    Mark = 0,
+    /// `FrameStart`.
+    Start = 1,
+    /// `FrameEnd`.
+    End = 2,
+}
+
+impl FrameEvent {
+    /// Из байта.
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Mark),
+            1 => Some(Self::Start),
+            2 => Some(Self::End),
+            _ => None,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Mark => "mark",
+            Self::Start => "start",
+            Self::End => "end",
+        }
+    }
+}
+
+/// Событие кадра внутри блока.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BlockFrame {
+    /// Вид.
+    pub event: FrameEvent,
+    /// Набор кадров (колсайт).
+    pub frame_set: u32,
+    /// Тик.
+    pub tick: u64,
+}
+
+/// Метаданные блока для индекса файла: диапазон тиков, число записей,
+/// события кадров. Ведёт [`BlockWriter`]; для чужих блоков —
+/// [`BlockMeta::scan`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockMeta {
+    /// Тик первой записи со временем (`base_tick`).
+    pub first_tick: u64,
+    /// Тик последней записи ядра со временем.
+    pub last_tick: u64,
+    /// Записей.
+    pub records: u32,
+    /// События кадров.
+    pub frames: Vec<BlockFrame>,
+}
+
+impl BlockMeta {
+    /// Посчитать по байтам блока (испорченный хвост — сколько разобрано).
+    #[must_use]
+    pub fn scan(block: &[u8]) -> Self {
+        let mut meta = Self::default();
+        let Ok(reader) = BlockReader::new(block) else {
+            return meta;
+        };
+        meta.first_tick = reader.header().base_tick;
+        meta.last_tick = meta.first_tick;
+        let mut reader = reader;
+        while let Some(Ok(record)) = reader.next() {
+            meta.records = meta.records.saturating_add(1);
+            if let Some(tick) = record.tick() {
+                meta.last_tick = tick;
+            }
+            let frame = match record {
+                Record::FrameMark { tick, frame_set } => Some((FrameEvent::Mark, frame_set, tick)),
+                Record::FrameStart { tick, frame_set } => {
+                    Some((FrameEvent::Start, frame_set, tick))
+                }
+                Record::FrameEnd { tick, frame_set } => Some((FrameEvent::End, frame_set, tick)),
+                _ => None,
+            };
+            if let Some((event, set, tick)) = frame {
+                meta.frames.push(BlockFrame {
+                    event,
+                    frame_set: set.raw(),
+                    tick,
+                });
+            }
+        }
+        meta
+    }
+}
+
+/// Писатель одного блока.
+#[derive(Debug, Default)]
+pub struct BlockWriter {
+    buf: Vec<u8>,
+    base_at: usize,
+    has_base: bool,
+    last_tick: u64,
+    scratch: Vec<u8>,
+    meta: BlockMeta,
+}
+
+impl BlockWriter {
+    /// Пустой.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Начать блок в `buf` (очищается).
+    pub fn begin(&mut self, mut buf: Vec<u8>, stream_id: u32, seq: u64, dropped_before: u64) {
+        buf.clear();
+        put_varint(&mut buf, u64::from(stream_id));
+        put_varint(&mut buf, seq);
+        self.base_at = buf.len();
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        put_varint(&mut buf, dropped_before);
+        self.buf = buf;
+        self.has_base = false;
+        self.last_tick = 0;
+        self.meta.first_tick = 0;
+        self.meta.last_tick = 0;
+        self.meta.records = 0;
+        self.meta.frames.clear();
+    }
+
+    /// Байт в блоке.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Записей в блоке.
+    #[inline]
+    #[must_use]
+    pub fn records(&self) -> usize {
+        self.meta.records as usize
+    }
+
+    /// В блоке нет записей.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.meta.records == 0
+    }
+
+    /// Метаданные текущего блока.
+    #[inline]
+    #[must_use]
+    pub fn meta(&self) -> &BlockMeta {
+        &self.meta
+    }
+
+    /// Закончить блок и забрать байты.
+    pub fn finish(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+
+    /// Закончить блок и забрать байты вместе с метаданными.
+    pub fn finish_with_meta(&mut self) -> (Vec<u8>, BlockMeta) {
+        let meta = BlockMeta {
+            first_tick: self.meta.first_tick,
+            last_tick: self.meta.last_tick,
+            records: self.meta.records,
+            frames: std::mem::take(&mut self.meta.frames),
+        };
+        (std::mem::take(&mut self.buf), meta)
+    }
+
+    #[inline]
+    fn dt(&mut self, tick: u64) {
+        if !self.has_base {
+            self.has_base = true;
+            if let Some(base) = self.buf.get_mut(self.base_at..self.base_at + 8) {
+                base.copy_from_slice(&tick.to_le_bytes());
+            }
+            self.last_tick = tick;
+            self.meta.first_tick = tick;
+        }
+        let delta = tick.wrapping_sub(self.last_tick) as i64;
+        self.last_tick = tick;
+        self.meta.last_tick = tick;
+        put_varint(&mut self.scratch, zigzag(delta));
+    }
+
+    #[inline]
+    fn emit(&mut self, kind: u8) {
+        self.buf.push(kind);
+        put_varint(&mut self.buf, self.scratch.len() as u64);
+        self.buf.extend_from_slice(&self.scratch);
+        self.scratch.clear();
+        self.meta.records = self.meta.records.saturating_add(1);
+    }
+
+    /// `ZoneBegin`.
+    #[inline]
+    pub fn zone_begin(&mut self, tick: u64, callsite: LocationId) {
+        self.dt(tick);
+        put_varint(&mut self.scratch, u64::from(callsite.raw()));
+        self.emit(kind::ZONE_BEGIN);
+    }
+
+    /// `ZoneBeginEx` с текстом.
+    pub fn zone_begin_text(&mut self, tick: u64, callsite: LocationId, text: &str) {
+        self.zone_begin_ex(tick, callsite, Some(text), None, None);
+    }
+
+    /// `ZoneBeginEx`: текст, число, цвет `0xRRGGBB` — что есть. Без всего —
+    /// обычный `ZoneBegin`.
+    pub fn zone_begin_ex(
+        &mut self,
+        tick: u64,
+        callsite: LocationId,
+        text: Option<&str>,
+        value: Option<ZoneValue>,
+        color: Option<u32>,
+    ) {
+        if text.is_none() && value.is_none() && color.is_none() {
+            self.zone_begin(tick, callsite);
+            return;
+        }
+        self.dt(tick);
+        put_varint(&mut self.scratch, u64::from(callsite.raw()));
+        let flags = if text.is_some() { zone_flags::TEXT } else { 0 }
+            | if value.is_some() {
+                zone_flags::VALUE
+            } else {
+                0
+            }
+            | if color.is_some() {
+                zone_flags::COLOR
+            } else {
+                0
+            };
+        put_varint(&mut self.scratch, flags);
+        if let Some(text) = text {
+            put_str(&mut self.scratch, text);
+        }
+        if let Some(value) = value {
+            value.put(&mut self.scratch);
+        }
+        if color.is_some() {
+            self.scratch
+                .extend_from_slice(&wire_color(color).to_le_bytes());
+        }
+        self.emit(kind::ZONE_BEGIN_EX);
+    }
+
+    /// `ZoneEnd`; `unterminated` — конец синтезирован (гард забыт).
+    #[inline]
+    pub fn zone_end(&mut self, tick: u64, unterminated: bool) {
+        self.dt(tick);
+        if unterminated {
+            put_varint(&mut self.scratch, 1);
+        }
+        self.emit(kind::ZONE_END);
+    }
+
+    /// `ZoneText`.
+    pub fn zone_text(&mut self, text: &str) {
+        put_str(&mut self.scratch, text);
+        self.emit(kind::ZONE_TEXT);
+    }
+
+    /// `ZoneValue`.
+    pub fn zone_value(&mut self, value: ZoneValue) {
+        value.put(&mut self.scratch);
+        self.emit(kind::ZONE_VALUE);
+    }
+
+    /// `ZoneColor` (`0xRRGGBB`).
+    pub fn zone_color(&mut self, rgb: u32) {
+        self.scratch
+            .extend_from_slice(&wire_color(Some(rgb)).to_le_bytes());
+        self.emit(kind::ZONE_COLOR);
+    }
+
+    fn frame_event(&mut self, kind: u8, event: FrameEvent, tick: u64, frame_set: LocationId) {
+        self.dt(tick);
+        put_varint(&mut self.scratch, u64::from(frame_set.raw()));
+        self.emit(kind);
+        self.meta.frames.push(BlockFrame {
+            event,
+            frame_set: frame_set.raw(),
+            tick,
+        });
+    }
+
+    /// `FrameMark`.
+    pub fn frame_mark(&mut self, tick: u64, frame_set: LocationId) {
+        self.frame_event(kind::FRAME_MARK, FrameEvent::Mark, tick, frame_set);
+    }
+
+    /// `FrameStart` (разрывный кадр).
+    pub fn frame_start(&mut self, tick: u64, frame_set: LocationId) {
+        self.frame_event(kind::FRAME_START, FrameEvent::Start, tick, frame_set);
+    }
+
+    /// `FrameEnd` (разрывный кадр).
+    pub fn frame_end(&mut self, tick: u64, frame_set: LocationId) {
+        self.frame_event(kind::FRAME_END, FrameEvent::End, tick, frame_set);
+    }
+
+    /// `Plot`; `counter` — значение есть прирост монотонного счётчика.
+    pub fn plot(&mut self, tick: u64, plot: LocationId, value: f64, counter: bool) {
+        self.dt(tick);
+        put_varint(&mut self.scratch, u64::from(plot.raw()));
+        self.scratch
+            .extend_from_slice(&value.to_bits().to_le_bytes());
+        if counter {
+            put_varint(&mut self.scratch, 1);
+        }
+        self.emit(kind::PLOT);
+    }
+
+    /// `Message`: уровень, цвет `0xRRGGBB`, колсайт, текст.
+    pub fn message(
+        &mut self,
+        tick: u64,
+        level: Level,
+        color: Option<u32>,
+        callsite: LocationId,
+        text: &str,
+    ) {
+        self.dt(tick);
+        self.scratch.push(level as u8);
+        self.scratch
+            .extend_from_slice(&wire_color(color).to_le_bytes());
+        put_str(&mut self.scratch, text);
+        put_varint(&mut self.scratch, 0); // callstack_id: нет
+        put_varint(&mut self.scratch, u64::from(callsite.raw()));
+        self.emit(kind::MESSAGE);
+    }
+
+    /// `Annotation`: интервал `[tick, end_tick]`, цвет, текст.
+    pub fn annotation(&mut self, tick: u64, end_tick: u64, color: Option<u32>, text: &str) {
+        self.dt(tick);
+        put_varint(&mut self.scratch, end_tick.saturating_sub(tick));
+        self.scratch
+            .extend_from_slice(&wire_color(color).to_le_bytes());
+        put_str(&mut self.scratch, text);
+        self.emit(kind::ANNOTATION);
+    }
+
+    /// `Gap`: поток терял события `[from_tick, to_tick]`.
+    pub fn gap(
+        &mut self,
+        stream_id: u32,
+        from_tick: u64,
+        to_tick: u64,
+        events: u64,
+        open_depth: u16,
+    ) {
+        put_varint(&mut self.scratch, u64::from(stream_id));
+        self.scratch.extend_from_slice(&from_tick.to_le_bytes());
+        self.scratch.extend_from_slice(&to_tick.to_le_bytes());
+        put_varint(&mut self.scratch, events);
+        put_varint(&mut self.scratch, 0);
+        put_varint(&mut self.scratch, gap_reason::BUFFER_FULL);
+        put_varint(&mut self.scratch, u64::from(open_depth));
+        self.emit(kind::GAP);
+    }
+
+    /// `ThreadExit`.
+    pub fn thread_exit(&mut self, stream_id: u32) {
+        put_varint(&mut self.scratch, u64::from(stream_id));
+        self.emit(kind::THREAD_EXIT);
+    }
+
+    /// `DropReport`.
+    pub fn drop_report(&mut self, stream_id: u32, total: u64) {
+        put_varint(&mut self.scratch, u64::from(stream_id));
+        put_varint(&mut self.scratch, total);
+        self.emit(kind::DROP_REPORT);
+    }
+
+    /// `DefCallsite` (роль — [`Location::role`]).
+    pub fn def_callsite(&mut self, id: LocationId, loc: &Location) {
+        put_varint(&mut self.scratch, u64::from(id.raw()));
+        put_str(&mut self.scratch, &loc.name);
+        put_str(&mut self.scratch, &loc.function);
+        put_str(&mut self.scratch, &loc.file);
+        put_varint(&mut self.scratch, u64::from(loc.line));
+        self.scratch
+            .extend_from_slice(&wire_color(loc.color).to_le_bytes());
+        self.scratch.push(loc.role as u8);
+        put_str(&mut self.scratch, &loc.category);
+        self.emit(kind::DEF_CALLSITE);
+    }
+
+    /// `DefThread`.
+    pub fn def_thread(&mut self, stream_id: u32, os_tid: u64, name: &str) {
+        put_varint(&mut self.scratch, u64::from(stream_id));
+        put_varint(&mut self.scratch, os_tid);
+        put_str(&mut self.scratch, name);
+        put_str(&mut self.scratch, ""); // group
+        put_varint(&mut self.scratch, 0); // sort_hint
+        self.scratch.push(0); // is_fiber
+        self.emit(kind::DEF_THREAD);
+    }
+
+    /// `ThreadRename`.
+    pub fn thread_rename(&mut self, stream_id: u32, name: &str) {
+        put_varint(&mut self.scratch, u64::from(stream_id));
+        put_str(&mut self.scratch, name);
+        self.emit(kind::THREAD_RENAME);
+    }
+
+    /// `DefPlot`.
+    pub fn def_plot(&mut self, id: LocationId, def: &PlotDef) {
+        put_varint(&mut self.scratch, u64::from(id.raw()));
+        self.scratch.push(def.format as u8);
+        self.scratch.push(def.style as u8);
+        self.scratch
+            .extend_from_slice(&wire_color(def.color).to_le_bytes());
+        self.scratch.push(u8::from(def.integer));
+        self.emit(kind::DEF_PLOT);
+    }
+
+    /// `AppInfo`.
+    pub fn app_info(&mut self, text: &str) {
+        put_str(&mut self.scratch, text);
+        self.emit(kind::APP_INFO);
+    }
+
+    /// `ClockCalib`: пара «тик часов — монотонное время ОС, нс от эпохи
+    /// процесса».
+    pub fn clock_calib(&mut self, tick: u64, os_ns: u64) {
+        self.scratch.extend_from_slice(&tick.to_le_bytes());
+        self.scratch.extend_from_slice(&os_ns.to_le_bytes());
+        self.emit(kind::CLOCK_CALIB);
+    }
+
+    /// Сырая запись расширения (`kind` из диапазона расширений).
+    pub fn raw(&mut self, kind: u8, payload: &[u8]) {
+        self.scratch.extend_from_slice(payload);
+        self.emit(kind);
+    }
+
+    /// Сырая запись расширения со временем: `dt`, затем `payload`.
+    /// Диапазон тиков в [`BlockMeta`] ведут только записи ядра (читатель
+    /// не знает, есть ли время у чужого вида) — тик расширения туда не
+    /// попадает.
+    pub fn raw_timed(&mut self, kind: u8, tick: u64, payload: &[u8]) {
+        let meta = (self.has_base, self.meta.first_tick, self.meta.last_tick);
+        self.dt(tick);
+        if meta.0 {
+            self.meta.last_tick = meta.2;
+        }
+        self.scratch.extend_from_slice(payload);
+        self.emit(kind);
+    }
+}
+
+// ── Блок: чтение ────────────────────────────────────────────────────────
+
+/// Заголовок блока.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BlockHeader {
+    /// Поток: 0 — системный, иначе id потока ОС.
+    pub stream_id: u32,
+    /// Номер блока в потоке (без пропусков).
+    pub seq: u64,
+    /// Тик, от которого считаются дельты.
+    pub base_tick: u64,
+    /// Событий потеряно перед этим блоком.
+    pub dropped_before: u64,
+}
+
+/// Разобранная запись.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Record<'a> {
+    /// Начало зоны (`ZoneBegin` / `ZoneBeginEx`).
+    ZoneBegin {
+        /// Тики.
+        tick: u64,
+        /// Колсайт.
+        callsite: LocationId,
+        /// Текст.
+        text: Option<&'a str>,
+        /// Число.
+        value: Option<ZoneValue>,
+        /// Цвет `0xRRGGBB`.
+        color: Option<u32>,
+    },
+    /// Конец зоны.
+    ZoneEnd {
+        /// Тики.
+        tick: u64,
+        /// Конец синтезирован (зона не завершилась сама).
+        unterminated: bool,
+    },
+    /// Текст к открытой зоне (дописывается через перевод строки).
+    ZoneText {
+        /// Текст.
+        text: &'a str,
+    },
+    /// Число к открытой зоне.
+    ZoneValue {
+        /// Значение.
+        value: ZoneValue,
+    },
+    /// Цвет открытой зоны.
+    ZoneColor {
+        /// `0xRRGGBB`.
+        color: u32,
+    },
+    /// Отметка кадра.
+    FrameMark {
+        /// Тики.
+        tick: u64,
+        /// Набор.
+        frame_set: LocationId,
+    },
+    /// Начало разрывного кадра.
+    FrameStart {
+        /// Тики.
+        tick: u64,
+        /// Набор.
+        frame_set: LocationId,
+    },
+    /// Конец разрывного кадра.
+    FrameEnd {
+        /// Тики.
+        tick: u64,
+        /// Набор.
+        frame_set: LocationId,
+    },
+    /// Отсчёт графика/счётчика.
+    Plot {
+        /// Тики.
+        tick: u64,
+        /// Ряд.
+        plot: LocationId,
+        /// Значение.
+        value: f64,
+        /// Прирост монотонного счётчика.
+        counter: bool,
+    },
+    /// Сообщение.
+    Message {
+        /// Тики.
+        tick: u64,
+        /// Уровень.
+        level: Level,
+        /// Цвет `0xRRGGBB`.
+        color: Option<u32>,
+        /// Текст.
+        text: &'a str,
+        /// Id стека вызовов (0 — нет; `DefCallstack`, Фаза 5).
+        callstack: u64,
+        /// Колсайт.
+        callsite: LocationId,
+    },
+    /// Программная аннотация интервала.
+    Annotation {
+        /// Начало, тики.
+        tick: u64,
+        /// Конец, тики.
+        end_tick: u64,
+        /// Цвет `0xRRGGBB`.
+        color: Option<u32>,
+        /// Текст.
+        text: &'a str,
+    },
+    /// Определение колсайта (роль — в [`Location::role`]).
+    DefCallsite {
+        /// Id.
+        id: LocationId,
+        /// Колсайт.
+        location: Location,
+    },
+    /// Определение потока.
+    DefThread {
+        /// Поток.
+        stream_id: u32,
+        /// Id потока ОС.
+        os_tid: u64,
+        /// Имя.
+        name: &'a str,
+        /// Группа (пусто — нет).
+        group: &'a str,
+        /// Подсказка порядка лейн.
+        sort_hint: i64,
+        /// Волокно (async-задача), а не поток ОС.
+        is_fiber: bool,
+    },
+    /// Переименование потока.
+    ThreadRename {
+        /// Поток.
+        stream_id: u32,
+        /// Имя.
+        name: &'a str,
+    },
+    /// Оформление графика.
+    DefPlot {
+        /// Ряд (колсайт).
+        id: LocationId,
+        /// Оформление.
+        def: PlotDef,
+    },
+    /// Сведения о приложении.
+    AppInfo {
+        /// Текст.
+        text: &'a str,
+    },
+    /// Калибровочная пара часов.
+    ClockCalib {
+        /// Тик часов.
+        tick: u64,
+        /// Монотонное время ОС, нс от эпохи процесса.
+        os_ns: u64,
+    },
+    /// Потеря событий.
+    Gap {
+        /// Поток.
+        stream_id: u32,
+        /// Первая потеря.
+        from_tick: u64,
+        /// Возобновление.
+        to_tick: u64,
+        /// Потеряно событий.
+        events: u64,
+        /// Причина ([`gap_reason`]).
+        reason: u64,
+        /// Открытых зон у производителя при возобновлении.
+        open_depth: Option<u16>,
+    },
+    /// Итог потерь потока.
+    DropReport {
+        /// Поток.
+        stream_id: u32,
+        /// Всего потеряно.
+        total: u64,
+    },
+    /// Поток завершился.
+    ThreadExit {
+        /// Поток.
+        stream_id: u32,
+    },
+    /// Неизвестный или зарезервированный вид — пропущен.
+    Unknown {
+        /// Вид.
+        kind: u8,
+        /// Payload.
+        payload: &'a [u8],
+    },
+}
+
+impl Record<'_> {
+    /// Тик записи со временем.
+    #[must_use]
+    pub const fn tick(&self) -> Option<u64> {
+        match *self {
+            Self::ZoneBegin { tick, .. }
+            | Self::ZoneEnd { tick, .. }
+            | Self::FrameMark { tick, .. }
+            | Self::FrameStart { tick, .. }
+            | Self::FrameEnd { tick, .. }
+            | Self::Plot { tick, .. }
+            | Self::Message { tick, .. }
+            | Self::Annotation { tick, .. } => Some(tick),
+            _ => None,
+        }
+    }
+}
+
+/// Читатель блока.
+#[derive(Clone, Debug)]
+pub struct BlockReader<'a> {
+    header: BlockHeader,
+    cur: Cursor<'a>,
+    tick: u64,
+    failed: bool,
+}
+
+impl<'a> BlockReader<'a> {
+    /// Разобрать заголовок блока.
+    ///
+    /// # Errors
+    ///
+    /// Обрыв заголовка.
+    pub fn new(block: &'a [u8]) -> Result<Self, FormatError> {
+        let mut cur = Cursor::new(block);
+        let stream_id = cur.varint_u32()?;
+        let seq = cur.varint()?;
+        let base_tick = cur.u64_le()?;
+        let dropped_before = cur.varint()?;
+        Ok(Self {
+            header: BlockHeader {
+                stream_id,
+                seq,
+                base_tick,
+                dropped_before,
+            },
+            cur,
+            tick: base_tick,
+            failed: false,
+        })
+    }
+
+    /// Заголовок.
+    #[inline]
+    #[must_use]
+    pub const fn header(&self) -> BlockHeader {
+        self.header
+    }
+
+    #[inline]
+    fn time(&mut self, c: &mut Cursor<'_>) -> Result<u64, FormatError> {
+        let dt = unzigzag(c.varint()?);
+        self.tick = self.tick.wrapping_add(dt as u64);
+        Ok(self.tick)
+    }
+
+    fn decode(&mut self, kind: u8, payload: &'a [u8]) -> Result<Record<'a>, FormatError> {
+        let mut c = Cursor::new(payload);
+        let id = |v: u64| LocationId::from_raw(u32::try_from(v).unwrap_or(0));
+        Ok(match kind {
+            kind::ZONE_BEGIN => Record::ZoneBegin {
+                tick: self.time(&mut c)?,
+                callsite: id(c.varint()?),
+                text: None,
+                value: None,
+                color: None,
+            },
+            kind::ZONE_BEGIN_EX => {
+                let tick = self.time(&mut c)?;
+                let callsite = id(c.varint()?);
+                let flags = c.varint()?;
+                let text = if flags & zone_flags::TEXT != 0 {
+                    Some(c.str()?)
+                } else {
+                    None
+                };
+                let value = if flags & zone_flags::VALUE != 0 {
+                    Some(ZoneValue::read(&mut c)?)
+                } else {
+                    None
+                };
+                let color = if flags & zone_flags::COLOR != 0 {
+                    color_of(c.u32_le()?)
+                } else {
+                    None
+                };
+                Record::ZoneBegin {
+                    tick,
+                    callsite,
+                    text,
+                    value,
+                    color,
+                }
+            }
+            kind::ZONE_END => {
+                let tick = self.time(&mut c)?;
+                let flags = c.opt_varint()?.unwrap_or(0);
+                Record::ZoneEnd {
+                    tick,
+                    unterminated: flags & 1 != 0,
+                }
+            }
+            kind::ZONE_TEXT => Record::ZoneText { text: c.str()? },
+            kind::ZONE_VALUE => Record::ZoneValue {
+                value: ZoneValue::read(&mut c)?,
+            },
+            kind::ZONE_COLOR => Record::ZoneColor {
+                color: c.u32_le()? & 0x00FF_FFFF,
+            },
+            kind::FRAME_MARK => Record::FrameMark {
+                tick: self.time(&mut c)?,
+                frame_set: id(c.varint()?),
+            },
+            kind::FRAME_START => Record::FrameStart {
+                tick: self.time(&mut c)?,
+                frame_set: id(c.varint()?),
+            },
+            kind::FRAME_END => Record::FrameEnd {
+                tick: self.time(&mut c)?,
+                frame_set: id(c.varint()?),
+            },
+            kind::PLOT => {
+                let tick = self.time(&mut c)?;
+                let plot = id(c.varint()?);
+                let value = f64::from_bits(c.u64_le()?);
+                let counter = c.opt_varint()?.unwrap_or(0) & 1 != 0;
+                Record::Plot {
+                    tick,
+                    plot,
+                    value,
+                    counter,
+                }
+            }
+            kind::MESSAGE => {
+                let tick = self.time(&mut c)?;
+                let level = Level::from_u8(c.u8()?);
+                let color = color_of(c.u32_le()?);
+                let text = c.str()?;
+                let callstack = c.opt_varint()?.unwrap_or(0);
+                let callsite = id(c.opt_varint()?.unwrap_or(0));
+                Record::Message {
+                    tick,
+                    level,
+                    color,
+                    text,
+                    callstack,
+                    callsite,
+                }
+            }
+            kind::ANNOTATION => {
+                let tick = self.time(&mut c)?;
+                let span = c.varint()?;
+                let color = color_of(c.u32_le()?);
+                let text = c.str()?;
+                Record::Annotation {
+                    tick,
+                    end_tick: tick.saturating_add(span),
+                    color,
+                    text,
+                }
+            }
+            kind::DEF_CALLSITE => {
+                let lid = id(c.varint()?);
+                let name = c.str()?.to_owned();
+                let function = c.str()?.to_owned();
+                let file = c.str()?.to_owned();
+                let line = u32::try_from(c.varint()?).unwrap_or(0);
+                let color = color_of(c.u32_le()?);
+                let role = Role::from_u8(c.u8()?);
+                let category = if c.has_more() {
+                    c.str()?.to_owned()
+                } else {
+                    String::new()
+                };
+                Record::DefCallsite {
+                    id: lid,
+                    location: Location {
+                        name: name.into(),
+                        file: file.into(),
+                        line,
+                        function: function.into(),
+                        category: category.into(),
+                        color,
+                        role,
+                    },
+                }
+            }
+            kind::DEF_THREAD => {
+                let stream_id = c.varint_u32()?;
+                let os_tid = c.varint()?;
+                let name = c.str()?;
+                let group = if c.has_more() { c.str()? } else { "" };
+                let sort_hint = unzigzag(c.opt_varint()?.unwrap_or(0));
+                let is_fiber = if c.has_more() { c.u8()? != 0 } else { false };
+                Record::DefThread {
+                    stream_id,
+                    os_tid,
+                    name,
+                    group,
+                    sort_hint,
+                    is_fiber,
+                }
+            }
+            kind::THREAD_RENAME => Record::ThreadRename {
+                stream_id: c.varint_u32()?,
+                name: c.str()?,
+            },
+            kind::DEF_PLOT => {
+                let plot = id(c.varint()?);
+                let format = PlotFormat::from_u8(c.u8()?);
+                let style = PlotStyle::from_u8(c.u8()?);
+                let color = color_of(c.u32_le()?);
+                let integer = if c.has_more() { c.u8()? != 0 } else { false };
+                Record::DefPlot {
+                    id: plot,
+                    def: PlotDef {
+                        format,
+                        style,
+                        color,
+                        integer,
+                    },
+                }
+            }
+            kind::APP_INFO => Record::AppInfo { text: c.str()? },
+            kind::CLOCK_CALIB => Record::ClockCalib {
+                tick: c.u64_le()?,
+                os_ns: c.u64_le()?,
+            },
+            kind::GAP => Record::Gap {
+                stream_id: c.varint_u32()?,
+                from_tick: c.u64_le()?,
+                to_tick: c.u64_le()?,
+                events: c.varint()?,
+                reason: {
+                    let _bytes = c.varint()?;
+                    c.varint()?
+                },
+                open_depth: c
+                    .opt_varint()?
+                    .map(|d| u16::try_from(d).unwrap_or(u16::MAX)),
+            },
+            kind::DROP_REPORT => Record::DropReport {
+                stream_id: c.varint_u32()?,
+                total: c.varint()?,
+            },
+            kind::THREAD_EXIT => Record::ThreadExit {
+                stream_id: c.varint_u32()?,
+            },
+            _ => Record::Unknown { kind, payload },
+        })
+    }
+}
+
+impl<'a> Iterator for BlockReader<'a> {
+    type Item = Result<Record<'a>, FormatError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed || !self.cur.has_more() {
+            return None;
+        }
+        let head = (|| {
+            let kind = self.cur.u8()?;
+            let len = self.cur.read_len()?;
+            let payload = self.cur.bytes(len)?;
+            Ok::<_, FormatError>((kind, payload))
+        })();
+        match head {
+            Ok((kind, payload)) => Some(self.decode(kind, payload)),
+            Err(err) => {
+                // Рамка записи испорчена — дальше блок не читается.
+                self.failed = true;
+                Some(Err(err))
+            }
+        }
+    }
+}
+
+// ── Кадрирование потока ─────────────────────────────────────────────────
+
+/// Дописать кадр `ty` с телом `body`.
+pub fn put_frame(out: &mut Vec<u8>, ty: u8, body: &[u8]) {
+    out.push(ty);
+    out.extend_from_slice(&u32::try_from(body.len()).unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(body);
+}
+
+/// Дописать кадр `BLOCK`.
+#[inline]
+pub fn put_block_frame(out: &mut Vec<u8>, block: &[u8]) {
+    put_frame(out, frame_type::BLOCK, block);
+}
+
+/// Сжать содержимое сегмента (кадры `BLOCK` подряд) в кадр `LZ4`.
+#[cfg(feature = "compress")]
+pub fn put_lz4_frame(out: &mut Vec<u8>, raw: &[u8]) {
+    let packed = lz4_flex::block::compress(raw);
+    out.push(frame_type::LZ4);
+    let len = u32::try_from(packed.len() + 4).unwrap_or(0);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(raw.len()).unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&packed);
+}
+
+/// Распаковать сегмент `LZ4` в `out` (очищается).
+///
+/// # Errors
+///
+/// Испорченные данные, превышение [`MAX_SEGMENT_RAW`]; без фичи
+/// `compress` — [`FormatError::Unsupported`].
+pub fn decompress_segment(
+    raw_len: usize,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), FormatError> {
+    out.clear();
+    if raw_len > MAX_SEGMENT_RAW {
+        return Err(FormatError::Malformed("сегмент lz4 слишком велик"));
+    }
+    #[cfg(feature = "compress")]
+    {
+        out.resize(raw_len, 0);
+        match lz4_flex::block::decompress_into(data, out) {
+            Ok(n) if n == raw_len => Ok(()),
+            _ => {
+                out.clear();
+                Err(FormatError::Malformed("сегмент lz4"))
+            }
+        }
+    }
+    #[cfg(not(feature = "compress"))]
+    {
+        let _ = data;
+        Err(FormatError::Unsupported("lz4 (фича compress)"))
+    }
+}
+
+/// Кадр потока.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Frame<'a> {
+    /// Блок.
+    Block(&'a [u8]),
+    /// Сжатый сегмент: несжатая длина и lz4-данные.
+    Lz4 {
+        /// Длина после распаковки.
+        raw_len: usize,
+        /// Сжатые байты.
+        data: &'a [u8],
+    },
+    /// Индекс файла.
+    Index(&'a [u8]),
+    /// Неизвестный тип — пропускается.
+    Unknown {
+        /// Тип.
+        ty: u8,
+        /// Тело.
+        body: &'a [u8],
+    },
+}
+
+/// Итератор кадров после заголовка: `(смещение кадра, кадр)`.
+#[derive(Clone, Debug)]
+pub struct Frames<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    end: usize,
+}
+
+impl<'a> Frames<'a> {
+    /// Кадры `bytes` (без заголовка потока).
+    #[must_use]
+    pub const fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            end: bytes.len(),
+        }
+    }
+
+    /// Остановиться на смещении `end` (начало футера файла).
+    #[must_use]
+    pub fn until(mut self, end: usize) -> Self {
+        self.end = end.min(self.bytes.len());
+        self
+    }
+
+    /// Смещение следующего кадра.
+    #[must_use]
+    pub const fn pos(&self) -> usize {
+        self.pos
+    }
+}
+
+impl<'a> Iterator for Frames<'a> {
+    type Item = Result<(usize, Frame<'a>), FormatError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.end {
+            return None;
+        }
+        let at = self.pos;
+        let Some(head) = self.bytes.get(at..at + FRAME_HEADER_BYTES) else {
+            self.pos = self.end;
+            return Some(Err(FormatError::Truncated));
+        };
+        let ty = head[0];
+        let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let start = at + FRAME_HEADER_BYTES;
+        let Some(body) = start
+            .checked_add(len)
+            .filter(|&e| e <= self.end)
+            .and_then(|e| self.bytes.get(start..e))
+        else {
+            self.pos = self.end;
+            return Some(Err(FormatError::Truncated));
+        };
+        self.pos = start + len;
+        let frame = match ty {
+            frame_type::BLOCK => Frame::Block(body),
+            frame_type::LZ4 => {
+                if body.len() < 4 {
+                    return Some(Err(FormatError::Malformed("кадр lz4")));
+                }
+                let raw_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+                Frame::Lz4 {
+                    raw_len,
+                    data: &body[4..],
+                }
+            }
+            frame_type::INDEX => Frame::Index(body),
+            ty => Frame::Unknown { ty, body },
+        };
+        Some(Ok((at, frame)))
+    }
+}
+
+/// Что встретил [`scan_stream`].
+#[derive(Debug)]
+pub enum StreamItem<'a> {
+    /// Блок. `frame_offset` — смещение внешнего кадра (для сегмента LZ4 —
+    /// смещение сегмента) от начала переданных байт.
+    Block {
+        /// Смещение внешнего кадра.
+        frame_offset: usize,
+        /// Тело блока.
+        bytes: &'a [u8],
+    },
+    /// Кадр индекса файла.
+    Index {
+        /// Смещение кадра.
+        frame_offset: usize,
+        /// Тело индекса.
+        bytes: &'a [u8],
+    },
+    /// Испорченный кадр (например, сегмент lz4) — пропущен, чтение
+    /// продолжается со следующего.
+    Corrupt {
+        /// Смещение кадра.
+        frame_offset: usize,
+        /// Причина.
+        error: FormatError,
+    },
+}
+
+/// Пройти кадры потока (после заголовка), распаковывая сегменты LZ4.
+/// `scratch` — переиспользуемый буфер распаковки.
+///
+/// # Errors
+///
+/// Оборванный или испорченный внешний кадр: всё до него уже отдано `f`.
+pub fn scan_stream(
+    body: &[u8],
+    scratch: &mut Vec<u8>,
+    mut f: impl FnMut(StreamItem<'_>),
+) -> Result<(), FormatError> {
+    for frame in Frames::new(body) {
+        let (at, frame) = frame?;
+        match frame {
+            Frame::Block(bytes) => f(StreamItem::Block {
+                frame_offset: at,
+                bytes,
+            }),
+            Frame::Index(bytes) => f(StreamItem::Index {
+                frame_offset: at,
+                bytes,
+            }),
+            Frame::Unknown { .. } => {}
+            Frame::Lz4 { raw_len, data } => {
+                if let Err(error) = decompress_segment(raw_len, data, scratch) {
+                    f(StreamItem::Corrupt {
+                        frame_offset: at,
+                        error,
+                    });
+                    continue;
+                }
+                for inner in Frames::new(scratch) {
+                    match inner {
+                        Ok((_, Frame::Block(bytes))) => f(StreamItem::Block {
+                            frame_offset: at,
+                            bytes,
+                        }),
+                        Ok((_, Frame::Unknown { .. })) => {}
+                        Ok(_) => {
+                            f(StreamItem::Corrupt {
+                                frame_offset: at,
+                                error: FormatError::Malformed("вложенный сегмент"),
+                            });
+                            break;
+                        }
+                        Err(error) => {
+                            f(StreamItem::Corrupt {
+                                frame_offset: at,
+                                error,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ── Файл: индекс и футер (SPEC §3.5) ────────────────────────────────────
+
+/// Magic футера файла.
+pub const FOOTER_MAGIC: [u8; 8] = *b"PROFIDX1";
+/// Байт футера.
+pub const FOOTER_BYTES: usize = 32;
+/// Флаг футера: блоки лежат в сегментах LZ4.
+pub const FOOTER_COMPRESSED: u32 = 1;
+
+/// Секции индекса.
+pub mod index_section {
+    /// Блоки: `stream_id, offset, first_tick, last_tick, records`.
+    pub const BLOCKS: u64 = 1;
+    /// События кадров: `frame_set, event u8, tick, offset`.
+    pub const FRAMES: u64 = 2;
+    /// Аннотации пользователя: `start_tick, end_tick, color u32 LE, text`.
+    pub const ANNOTATIONS: u64 = 3;
+}
+
+/// Блок в индексе файла.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IndexBlock {
+    /// Поток.
+    pub stream_id: u32,
+    /// Смещение кадра (для сжатого — сегмента) от начала файла.
+    pub offset: u64,
+    /// Первый тик блока.
+    pub first_tick: u64,
+    /// Последний тик блока.
+    pub last_tick: u64,
+    /// Записей.
+    pub records: u32,
+}
+
+/// Событие кадра в индексе файла.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IndexFrame {
+    /// Набор кадров.
+    pub frame_set: u32,
+    /// Вид.
+    pub event: FrameEvent,
+    /// Тик.
+    pub tick: u64,
+    /// Смещение кадра потока, где лежит событие.
+    pub offset: u64,
+}
+
+/// Аннотация пользователя в индексе файла (закладка вьюера).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexAnnotation {
+    /// Начало, тики.
+    pub start_tick: u64,
+    /// Конец, тики.
+    pub end_tick: u64,
+    /// Цвет `0xRRGGBB`.
+    pub color: Option<u32>,
+    /// Текст.
+    pub text: String,
+}
+
+/// Индекс файла `.prof`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileIndex {
+    /// Блоки по порядку записи.
+    pub blocks: Vec<IndexBlock>,
+    /// События кадров по порядку записи.
+    pub frames: Vec<IndexFrame>,
+    /// Аннотации пользователя.
+    pub annotations: Vec<IndexAnnotation>,
+}
+
+impl FileIndex {
+    /// Закодировать тело индекса.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut body = Vec::new();
+        put_varint(&mut body, self.blocks.len() as u64);
+        for b in &self.blocks {
+            put_varint(&mut body, u64::from(b.stream_id));
+            put_varint(&mut body, b.offset);
+            put_varint(&mut body, b.first_tick);
+            put_varint(&mut body, b.last_tick);
+            put_varint(&mut body, u64::from(b.records));
+        }
+        section(&mut out, index_section::BLOCKS, &body);
+        body.clear();
+        put_varint(&mut body, self.frames.len() as u64);
+        for f in &self.frames {
+            put_varint(&mut body, u64::from(f.frame_set));
+            body.push(f.event as u8);
+            put_varint(&mut body, f.tick);
+            put_varint(&mut body, f.offset);
+        }
+        section(&mut out, index_section::FRAMES, &body);
+        body.clear();
+        put_varint(&mut body, self.annotations.len() as u64);
+        for a in &self.annotations {
+            put_varint(&mut body, a.start_tick);
+            put_varint(&mut body, a.end_tick);
+            body.extend_from_slice(&wire_color(a.color).to_le_bytes());
+            put_str(&mut body, &a.text);
+        }
+        section(&mut out, index_section::ANNOTATIONS, &body);
+        out
+    }
+
+    /// Разобрать тело индекса (неизвестные секции пропускаются).
+    ///
+    /// # Errors
+    ///
+    /// Испорченная секция.
+    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
+        let mut index = Self::default();
+        let mut c = Cursor::new(bytes);
+        while c.has_more() {
+            let tag = c.varint()?;
+            let n = c.read_len()?;
+            let mut s = Cursor::new(c.bytes(n)?);
+            match tag {
+                index_section::BLOCKS => {
+                    let count = s.varint()?;
+                    for _ in 0..count {
+                        index.blocks.push(IndexBlock {
+                            stream_id: s.varint_u32()?,
+                            offset: s.varint()?,
+                            first_tick: s.varint()?,
+                            last_tick: s.varint()?,
+                            records: u32::try_from(s.varint()?).unwrap_or(u32::MAX),
+                        });
+                    }
+                }
+                index_section::FRAMES => {
+                    let count = s.varint()?;
+                    for _ in 0..count {
+                        let frame_set = s.varint_u32()?;
+                        let event = FrameEvent::from_u8(s.u8()?)
+                            .ok_or(FormatError::Malformed("событие кадра в индексе"))?;
+                        index.frames.push(IndexFrame {
+                            frame_set,
+                            event,
+                            tick: s.varint()?,
+                            offset: s.varint()?,
+                        });
+                    }
+                }
+                index_section::ANNOTATIONS => {
+                    let count = s.varint()?;
+                    for _ in 0..count {
+                        let start_tick = s.varint()?;
+                        let end_tick = s.varint()?;
+                        let color = color_of(s.u32_le()?);
+                        let text = s.str()?.to_owned();
+                        index.annotations.push(IndexAnnotation {
+                            start_tick,
+                            end_tick,
+                            color,
+                            text,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(index)
+    }
+}
+
+fn section(out: &mut Vec<u8>, tag: u64, body: &[u8]) {
+    put_varint(out, tag);
+    put_varint(out, body.len() as u64);
+    out.extend_from_slice(body);
+}
+
+/// CRC-32 (IEEE), табличный.
+#[must_use]
+pub fn crc32(bytes: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+                k += 1;
+            }
+            table[i] = c;
+            i += 1;
+        }
+        table
+    };
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc = TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+/// Футер файла.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Footer {
+    /// Смещение **кадра** индекса от начала файла.
+    pub index_offset: usize,
+    /// Длина тела индекса.
+    pub index_len: usize,
+    /// Флаги ([`FOOTER_COMPRESSED`]).
+    pub flags: u32,
+}
+
+/// Футер, если он есть, цел и индекс сходится по CRC.
+#[must_use]
+pub fn read_footer(file: &[u8]) -> Option<Footer> {
+    let at = file.len().checked_sub(FOOTER_BYTES)?;
+    let footer = &file[at..];
+    if footer[..8] != FOOTER_MAGIC {
+        return None;
+    }
+    let mut c = Cursor::new(&footer[8..]);
+    let index_offset = usize::try_from(c.u64_le().ok()?).ok()?;
+    let index_len = usize::try_from(c.u64_le().ok()?).ok()?;
+    let crc = c.u32_le().ok()?;
+    let flags = c.u32_le().ok()?;
+    let body_at = index_offset.checked_add(FRAME_HEADER_BYTES)?;
+    let body_end = body_at.checked_add(index_len)?;
+    if body_end > at || *file.get(index_offset)? != frame_type::INDEX {
+        return None;
+    }
+    let index = file.get(body_at..body_end)?;
+    (crc32(index) == crc).then_some(Footer {
+        index_offset,
+        index_len,
+        flags,
+    })
+}
+
+/// Дописать кадр индекса и футер. `file_len` — длина файла до них.
+pub fn put_index_and_footer(out: &mut Vec<u8>, file_len: u64, index: &[u8], flags: u32) {
+    put_frame(out, frame_type::INDEX, index);
+    out.extend_from_slice(&FOOTER_MAGIC);
+    out.extend_from_slice(&file_len.to_le_bytes());
+    out.extend_from_slice(&(index.len() as u64).to_le_bytes());
+    out.extend_from_slice(&crc32(index).to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+}
+
+// ── Текстовый дамп (golden-тесты, отладка) ──────────────────────────────
+
+/// Стабильный текстовый дамп потока или файла: заголовок, кадры, блоки,
+/// записи с абсолютными тиками, индекс, футер. Испорченные места
+/// помечаются строкой `! ошибка`, разбор не паникует.
+#[must_use]
+pub fn dump(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let mut body = bytes;
+    let mut base = 0usize;
+    if bytes.starts_with(&STREAM_MAGIC) {
+        match StreamInfo::decode(bytes) {
+            Ok((info, used)) => {
+                dump_header(&mut out, &info);
+                body = &bytes[used..];
+                base = used;
+            }
+            Err(err) => {
+                let _ = writeln!(out, "! заголовок: {err}");
+                return out;
+            }
+        }
+    }
+    let footer = read_footer(bytes);
+    if let Some(f) = footer {
+        body = &body[..f.index_offset.saturating_sub(base).min(body.len())];
+    }
+    let mut scratch = Vec::new();
+    let result = scan_stream(body, &mut scratch, |item| match item {
+        StreamItem::Block {
+            frame_offset,
+            bytes,
+        } => dump_block(&mut out, base + frame_offset, bytes),
+        StreamItem::Index {
+            frame_offset,
+            bytes,
+        } => {
+            let _ = writeln!(out, "index @{}", base + frame_offset);
+            dump_index(&mut out, bytes);
+        }
+        StreamItem::Corrupt {
+            frame_offset,
+            error,
+        } => {
+            let _ = writeln!(out, "! кадр @{}: {error}", base + frame_offset);
+        }
+    });
+    if let Err(err) = result {
+        let _ = writeln!(out, "! поток: {err}");
+    }
+    if let Some(f) = footer {
+        let _ = writeln!(
+            out,
+            "footer index@{} len={} flags={}",
+            f.index_offset, f.index_len, f.flags
+        );
+        let start = f.index_offset + FRAME_HEADER_BYTES;
+        if let Some(index) = bytes.get(start..start + f.index_len) {
+            dump_index(&mut out, index);
+        }
+    }
+    out
+}
+
+fn dump_header(out: &mut String, info: &StreamInfo) {
+    let _ = writeln!(
+        out,
+        "header v{}.{} clock={} tps={} epoch={} invariant_tsc={} zone_pair_ns={}",
+        info.major,
+        info.minor,
+        info.clock.label(),
+        info.ticks_per_second(),
+        info.epoch_ticks,
+        info.invariant_tsc,
+        info.zone_pair_ns
+    );
+    let _ = writeln!(
+        out,
+        "  pid={} cores={} wall={} app={:?} version={:?} info={:?}",
+        info.pid,
+        info.logical_cores,
+        info.wall_unix_ns,
+        info.app_name,
+        info.app_version,
+        info.app_info
+    );
+    let _ = writeln!(
+        out,
+        "  exe={:?} cmdline={:?} host={:?} os={:?} cpu={:?}",
+        info.exe_path, info.cmdline, info.host, info.os, info.cpu_brand
+    );
+}
+
+fn dump_block(out: &mut String, offset: usize, bytes: &[u8]) {
+    let reader = match BlockReader::new(bytes) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = writeln!(out, "! блок @{offset}: {err}");
+            return;
+        }
+    };
+    let h = reader.header();
+    let _ = writeln!(
+        out,
+        "block @{offset} stream={} seq={} base={} dropped_before={} bytes={}",
+        h.stream_id,
+        h.seq,
+        h.base_tick,
+        h.dropped_before,
+        bytes.len()
+    );
+    for record in reader {
+        match record {
+            Ok(r) => {
+                out.push_str("  ");
+                dump_record(out, &r);
+                out.push('\n');
+            }
+            Err(err) => {
+                let _ = writeln!(out, "  ! запись: {err}");
+            }
+        }
+    }
+}
+
+fn hex(c: Option<u32>) -> String {
+    c.map_or_else(|| "-".to_owned(), |c| format!("#{c:06X}"))
+}
+
+fn dump_record(out: &mut String, r: &Record<'_>) {
+    let _ = match r {
+        Record::ZoneBegin {
+            tick,
+            callsite,
+            text,
+            value,
+            color,
+        } => write!(
+            out,
+            "{tick} zone_begin cs={} text={text:?} value={} color={}",
+            callsite.raw(),
+            value.map_or_else(|| "-".to_owned(), |v| format!("{v:?}")),
+            hex(*color)
+        ),
+        Record::ZoneEnd { tick, unterminated } => {
+            write!(out, "{tick} zone_end unterminated={unterminated}")
+        }
+        Record::ZoneText { text } => write!(out, "zone_text {text:?}"),
+        Record::ZoneValue { value } => write!(out, "zone_value {value:?}"),
+        Record::ZoneColor { color } => write!(out, "zone_color {}", hex(Some(*color))),
+        Record::FrameMark { tick, frame_set } => {
+            write!(out, "{tick} frame_mark set={}", frame_set.raw())
+        }
+        Record::FrameStart { tick, frame_set } => {
+            write!(out, "{tick} frame_start set={}", frame_set.raw())
+        }
+        Record::FrameEnd { tick, frame_set } => {
+            write!(out, "{tick} frame_end set={}", frame_set.raw())
+        }
+        Record::Plot {
+            tick,
+            plot,
+            value,
+            counter,
+        } => write!(
+            out,
+            "{tick} plot id={} value={value} counter={counter}",
+            plot.raw()
+        ),
+        Record::Message {
+            tick,
+            level,
+            color,
+            text,
+            callstack,
+            callsite,
+        } => write!(
+            out,
+            "{tick} message {} color={} cs={} callstack={callstack} {text:?}",
+            level.label(),
+            hex(*color),
+            callsite.raw()
+        ),
+        Record::Annotation {
+            tick,
+            end_tick,
+            color,
+            text,
+        } => write!(
+            out,
+            "{tick} annotation end={end_tick} color={} {text:?}",
+            hex(*color)
+        ),
+        Record::DefCallsite { id, location } => write!(
+            out,
+            "def_callsite id={} role={} name={:?} fn={:?} file={:?}:{} color={} cat={:?}",
+            id.raw(),
+            location.role.label(),
+            location.name,
+            location.function,
+            location.file,
+            location.line,
+            hex(location.color),
+            location.category
+        ),
+        Record::DefThread {
+            stream_id,
+            os_tid,
+            name,
+            group,
+            sort_hint,
+            is_fiber,
+        } => write!(
+            out,
+            "def_thread stream={stream_id} os_tid={os_tid} name={name:?} group={group:?} \
+             sort={sort_hint} fiber={is_fiber}"
+        ),
+        Record::ThreadRename { stream_id, name } => {
+            write!(out, "thread_rename stream={stream_id} name={name:?}")
+        }
+        Record::DefPlot { id, def } => write!(
+            out,
+            "def_plot id={} format={:?} style={:?} color={} integer={}",
+            id.raw(),
+            def.format,
+            def.style,
+            hex(def.color),
+            def.integer
+        ),
+        Record::AppInfo { text } => write!(out, "app_info {text:?}"),
+        Record::ClockCalib { tick, os_ns } => write!(out, "clock_calib tick={tick} os_ns={os_ns}"),
+        Record::Gap {
+            stream_id,
+            from_tick,
+            to_tick,
+            events,
+            reason,
+            open_depth,
+        } => write!(
+            out,
+            "gap stream={stream_id} from={from_tick} to={to_tick} events={events} \
+             reason={reason} open_depth={open_depth:?}"
+        ),
+        Record::DropReport { stream_id, total } => {
+            write!(out, "drop_report stream={stream_id} total={total}")
+        }
+        Record::ThreadExit { stream_id } => write!(out, "thread_exit stream={stream_id}"),
+        Record::Unknown { kind, payload } => {
+            write!(out, "unknown kind=0x{kind:02X} len={}", payload.len())
+        }
+    };
+}
+
+fn dump_index(out: &mut String, bytes: &[u8]) {
+    match FileIndex::decode(bytes) {
+        Ok(index) => {
+            for b in &index.blocks {
+                let _ = writeln!(
+                    out,
+                    "  idx block stream={} @{} ticks={}..{} records={}",
+                    b.stream_id, b.offset, b.first_tick, b.last_tick, b.records
+                );
+            }
+            for f in &index.frames {
+                let _ = writeln!(
+                    out,
+                    "  idx frame set={} {} tick={} @{}",
+                    f.frame_set,
+                    f.event.label(),
+                    f.tick,
+                    f.offset
+                );
+            }
+            for a in &index.annotations {
+                let _ = writeln!(
+                    out,
+                    "  idx annotation {}..{} color={} {:?}",
+                    a.start_tick,
+                    a.end_tick,
+                    hex(a.color),
+                    a.text
+                );
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(out, "  ! индекс: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varint_and_zigzag_round_trip() {
+        for v in [0u64, 1, 127, 128, 300, u64::from(u32::MAX), u64::MAX] {
+            let mut out = Vec::new();
+            put_varint(&mut out, v);
+            assert_eq!(out.len(), varint_len(v));
+            assert_eq!(Cursor::new(&out).varint().unwrap(), v);
+        }
+        for v in [0i64, -1, 1, i64::MIN, i64::MAX, -300] {
+            assert_eq!(unzigzag(zigzag(v)), v);
+        }
+    }
+
+    #[test]
+    fn overlong_varint_is_rejected() {
+        let bytes = [0xFF; 11];
+        assert!(Cursor::new(&bytes).varint().is_err());
+    }
+
+    #[test]
+    fn header_round_trips_and_skips_unknown_tlv() {
+        let info = StreamInfo {
+            clock: ClockKind::Tsc,
+            epoch_ticks: 77,
+            ns_per_tick: 0.25,
+            invariant_tsc: true,
+            zone_pair_ns: 12.5,
+            wall_unix_ns: 5,
+            pid: 42,
+            exe_path: "a.exe".into(),
+            cmdline: "a.exe --x".into(),
+            app_name: "app".into(),
+            app_version: "1.2".into(),
+            app_info: "level=forest".into(),
+            host: "box".into(),
+            os: "windows-x86_64".into(),
+            cpu_brand: "cpu".into(),
+            logical_cores: 16,
+            ..StreamInfo::default()
+        };
+        let mut out = Vec::new();
+        info.encode(&mut out);
+        // Неизвестное поле в конце TLV.
+        let len_at = 12;
+        let len = u32::from_le_bytes(out[len_at..len_at + 4].try_into().unwrap());
+        out.extend_from_slice(&[99, 2, 7, 7]);
+        out[len_at..len_at + 4].copy_from_slice(&(len + 4).to_le_bytes());
+        let (back, used) = StreamInfo::decode(&out).unwrap();
+        assert_eq!(used, out.len());
+        assert_eq!(back, info);
+    }
+
+    #[test]
+    fn block_round_trips_with_deltas_and_unknown_kinds() {
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 3, 9, 2);
+        w.zone_begin(1000, LocationId::from_raw(5));
+        w.raw(0xE5, &[1, 2, 3]);
+        w.zone_begin_ex(
+            1003,
+            LocationId::from_raw(6),
+            Some("row 4"),
+            Some(ZoneValue::I64(-7)),
+            Some(0x123456),
+        );
+        w.zone_text("more");
+        w.zone_value(ZoneValue::F64(1.5));
+        w.zone_color(0xABCDEF);
+        w.zone_end(999, true); // время назад — zigzag
+        w.plot(1010, LocationId::from_raw(7), 2.5, true);
+        w.message(
+            1011,
+            Level::Warn,
+            Some(0xFF0000),
+            LocationId::from_raw(8),
+            "привет",
+        );
+        w.frame_start(1012, LocationId::from_raw(9));
+        w.frame_end(1020, LocationId::from_raw(9));
+        w.annotation(1021, 1030, None, "note");
+        w.gap(3, 1, 2, 10, 1);
+        let meta = w.meta().clone();
+        let block = w.finish();
+        assert_eq!(meta, BlockMeta::scan(&block));
+        assert_eq!((meta.first_tick, meta.last_tick), (1000, 1021));
+        assert_eq!(meta.frames.len(), 2);
+        let mut r = BlockReader::new(&block).unwrap();
+        assert_eq!(
+            r.header(),
+            BlockHeader {
+                stream_id: 3,
+                seq: 9,
+                base_tick: 1000,
+                dropped_before: 2
+            }
+        );
+        let recs: Vec<_> = r.by_ref().collect::<Result<_, _>>().unwrap();
+        assert!(matches!(
+            recs[1],
+            Record::Unknown {
+                kind: 0xE5,
+                payload: [1, 2, 3]
+            }
+        ));
+        assert_eq!(
+            recs[2],
+            Record::ZoneBegin {
+                tick: 1003,
+                callsite: LocationId::from_raw(6),
+                text: Some("row 4"),
+                value: Some(ZoneValue::I64(-7)),
+                color: Some(0x123456),
+            }
+        );
+        assert_eq!(recs[3], Record::ZoneText { text: "more" });
+        assert_eq!(
+            recs[4],
+            Record::ZoneValue {
+                value: ZoneValue::F64(1.5)
+            }
+        );
+        assert_eq!(recs[5], Record::ZoneColor { color: 0xABCDEF });
+        assert_eq!(
+            recs[6],
+            Record::ZoneEnd {
+                tick: 999,
+                unterminated: true
+            }
+        );
+        assert!(
+            matches!(recs[7], Record::Plot { tick: 1010, value, counter: true, .. } if value == 2.5)
+        );
+        assert!(matches!(
+            recs[8],
+            Record::Message {
+                level: Level::Warn,
+                color: Some(0xFF0000),
+                text: "привет",
+                ..
+            }
+        ));
+        assert!(matches!(recs[10], Record::FrameEnd { tick: 1020, .. }));
+        assert!(matches!(
+            recs[11],
+            Record::Annotation {
+                tick: 1021,
+                end_tick: 1030,
+                text: "note",
+                ..
+            }
+        ));
+        assert!(matches!(
+            recs[12],
+            Record::Gap {
+                events: 10,
+                open_depth: Some(1),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn extra_payload_bytes_are_ignored() {
+        // ZoneBegin с лишним полем в конце payload (будущая minor-версия).
+        let mut block = Vec::new();
+        put_varint(&mut block, 1);
+        put_varint(&mut block, 0);
+        block.extend_from_slice(&0u64.to_le_bytes());
+        put_varint(&mut block, 0);
+        block.extend_from_slice(&[kind::ZONE_BEGIN, 3, 0, 4, 99]);
+        let recs: Vec<_> = BlockReader::new(&block)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            recs,
+            [Record::ZoneBegin {
+                tick: 0,
+                callsite: LocationId::from_raw(4),
+                text: None,
+                value: None,
+                color: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn corrupt_record_stops_the_block_without_panic() {
+        let mut block = Vec::new();
+        put_varint(&mut block, 1);
+        put_varint(&mut block, 0);
+        block.extend_from_slice(&0u64.to_le_bytes());
+        put_varint(&mut block, 0);
+        block.extend_from_slice(&[kind::ZONE_BEGIN, 200, 1]);
+        let mut r = BlockReader::new(&block).unwrap();
+        assert_eq!(r.next(), Some(Err(FormatError::Truncated)));
+        assert_eq!(r.next(), None);
+    }
+
+    #[test]
+    fn index_round_trips() {
+        let index = FileIndex {
+            blocks: vec![IndexBlock {
+                stream_id: 2,
+                offset: 40,
+                first_tick: 5,
+                last_tick: 9,
+                records: 3,
+            }],
+            frames: vec![IndexFrame {
+                frame_set: 4,
+                event: FrameEvent::Start,
+                tick: 6,
+                offset: 40,
+            }],
+            annotations: vec![IndexAnnotation {
+                start_tick: 1,
+                end_tick: 2,
+                color: Some(0xFF),
+                text: "закладка".into(),
+            }],
+        };
+        assert_eq!(FileIndex::decode(&index.encode()).unwrap(), index);
+    }
+
+    #[test]
+    fn crc_matches_reference() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[cfg(feature = "compress")]
+    #[test]
+    fn lz4_segment_round_trips_and_rejects_garbage() {
+        let mut raw = Vec::new();
+        for i in 0..100u8 {
+            put_block_frame(&mut raw, &[i; 50]);
+        }
+        let mut file = Vec::new();
+        put_lz4_frame(&mut file, &raw);
+        assert!(file.len() < raw.len() / 4);
+        let mut scratch = Vec::new();
+        let mut blocks = 0;
+        scan_stream(&file, &mut scratch, |item| {
+            if let StreamItem::Block { bytes, .. } = item {
+                assert_eq!(bytes.len(), 50);
+                blocks += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(blocks, 100);
+        let last = file.len() - 1;
+        file[last] ^= 0xFF;
+        file[20] ^= 0x55;
+        let mut corrupt = 0;
+        scan_stream(&file, &mut scratch, |item| {
+            if matches!(item, StreamItem::Corrupt { .. }) {
+                corrupt += 1;
+            }
+        })
+        .unwrap();
+        assert!(corrupt <= 1);
+    }
+}
