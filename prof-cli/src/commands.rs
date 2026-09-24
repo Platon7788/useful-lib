@@ -1,0 +1,1055 @@
+//! Команды `info`, `stats`, `hitches`, `find`, `diff`, `export-chrome`.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::io::{BufWriter, Write as _};
+use std::path::{Path, PathBuf};
+
+use prof_core::analysis::{
+    CompareMetric, CompareOptions, DiffRow, FindQuery, FrameAnalysis, FrameOptions, FrameTable,
+    GroupBy, GroupKey, OverheadOptions, PairSource, ZoneMatcher, analyze_frames, compare,
+    data_loss, find_zones, frame_set_name, overhead, per_frame_stats, resolve_frame_set,
+    thread_usage,
+};
+use prof_core::{Capture, LocationId, ScopeStats, StatsOrder, StatsQuery, StatsScratch, TimeRange};
+use serde_json::{Value, json};
+
+use crate::table::{Table, at, bar, bytes, fmt_ns, kv, pct, signed_ns};
+use crate::{Fail, Group, Metric, Output, SortBy, load};
+
+fn name_of(c: &Capture, id: LocationId) -> String {
+    c.location(id)
+        .map_or_else(|| format!("#{}", id.raw()), |l| l.name.to_string())
+}
+
+fn callsite_json(c: &Capture, id: LocationId) -> Value {
+    match c.location(id) {
+        Some(l) => json!({
+            "id": id.raw(),
+            "name": l.name,
+            "function": l.function,
+            "file": l.file,
+            "line": l.line,
+        }),
+        None => json!({ "id": id.raw() }),
+    }
+}
+
+fn to_json(v: &Value) -> String {
+    let mut s = serde_json::to_string_pretty(v).unwrap_or_default();
+    s.push('\n');
+    s
+}
+
+// ── info ────────────────────────────────────────────────────────────────
+
+pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
+    let (c, size) = load::capture(path)?;
+    let header = c.info().cloned().unwrap_or_default();
+    let usage = thread_usage(&c, TimeRange::all());
+    let loss = data_loss(&c);
+    let oh = overhead(&c, &OverheadOptions::default());
+    let frame_options = FrameOptions {
+        culprits: 0,
+        ..FrameOptions::default()
+    };
+    let frames: Vec<FrameAnalysis> = c
+        .frame_sets()
+        .iter()
+        .map(|s| analyze_frames(&c, s, &frame_options))
+        .collect();
+    let callsites = c.history_stats(StatsOrder::Location).len();
+    let messages: usize = c.lanes().map(|l| l.messages().len()).sum();
+    let span = c.time_range();
+    if as_json {
+        let v = json!({
+            "file": path.display().to_string(),
+            "bytes": size,
+            "app": {
+                "name": header.app_name, "version": header.app_version, "info": header.app_info,
+                "extra_info": c.app_info(), "pid": header.pid, "exe": header.exe_path,
+                "cmdline": header.cmdline,
+            },
+            "system": {
+                "host": header.host, "os": header.os, "cpu": header.cpu_brand,
+                "logical_cores": header.logical_cores,
+            },
+            "clock": {
+                "kind": format!("{:?}", header.clock).to_lowercase(),
+                "ns_per_tick": header.ns_per_tick, "invariant_tsc": header.invariant_tsc,
+                "calibration_points": c.clock_calibration().len(),
+            },
+            "span_ns": span.len(),
+            "zones": c.zone_count(),
+            "callsites": callsites,
+            "max_depth": c.max_depth(),
+            "messages": messages,
+            "series": c.series().len(),
+            "annotations": c.annotations().len(),
+            "frame_sets": frames.iter().map(|f| json!({
+                "name": f.name, "discontinuous": f.discontinuous, "frames": f.stats.count,
+                "mean_ns": f.stats.mean_ns, "median_ns": f.stats.median_ns,
+                "p95_ns": f.stats.p95_ns, "p99_ns": f.stats.p99_ns, "max_ns": f.stats.max_ns,
+                "hitches": f.hitches.len(),
+            })).collect::<Vec<_>>(),
+            "threads": usage.iter().map(|u| json!({
+                "id": u.thread_id, "name": u.name, "zones": u.zones, "busy_ns": u.busy_ns,
+                "utilization": u.utilization, "dropped_events": u.dropped_events,
+                "exited": u.exited,
+            })).collect::<Vec<_>>(),
+            "integrity": {
+                "complete": loss.is_complete(), "dropped_events": loss.dropped_events,
+                "drop_ratio": loss.drop_ratio, "gaps": loss.gaps,
+                "lost_blocks": loss.lost_blocks, "malformed_records": loss.malformed_records,
+                "orphan_zones": loss.orphan_zones, "unmatched_ends": loss.unmatched_ends,
+            },
+            "overhead": {
+                "zone_pair_ns": oh.zone_pair_ns,
+                "source": format!("{:?}", oh.source).to_lowercase(),
+                "estimated_ns": oh.estimated_ns, "share_of_busy": oh.share_of_busy,
+                "flagged": oh.flagged().map(|x| json!({
+                    "callsite": callsite_json(&c, x.location), "count": x.count,
+                    "mean_ns": x.mean_ns, "estimated_ns": x.estimated_ns,
+                    "share_of_parent": x.share_of_parent,
+                    "flag": format!("{:?}", x.flag),
+                })).collect::<Vec<_>>(),
+            },
+        });
+        return Ok(Output::ok(to_json(&v)));
+    }
+    let mut out = String::new();
+    kv(
+        &mut out,
+        "file",
+        format!("{} ({})", path.display(), bytes(size)),
+    );
+    let app = [header.app_name.as_ref(), header.app_version.as_ref()]
+        .iter()
+        .filter(|s| !s.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+    kv(
+        &mut out,
+        "app",
+        format!(
+            "{} (pid {})",
+            if app.is_empty() { "?" } else { &app },
+            header.pid
+        ),
+    );
+    for line in std::iter::once(header.app_info.as_ref())
+        .chain(c.app_info().iter().map(String::as_str))
+        .filter(|s| !s.is_empty())
+    {
+        kv(&mut out, "info", line);
+    }
+    let system = [
+        header.host.as_ref(),
+        header.os.as_ref(),
+        header.cpu_brand.as_ref(),
+    ]
+    .iter()
+    .filter(|s| !s.is_empty())
+    .copied()
+    .collect::<Vec<_>>()
+    .join(", ");
+    kv(
+        &mut out,
+        "system",
+        format!(
+            "{}{} logical cores",
+            if system.is_empty() {
+                String::new()
+            } else {
+                format!("{system}, ")
+            },
+            header.logical_cores
+        ),
+    );
+    kv(
+        &mut out,
+        "clock",
+        format!(
+            "{}, {:.3} ns/tick{}",
+            format!("{:?}", header.clock).to_lowercase(),
+            header.ns_per_tick,
+            if c.clock_calibration().is_empty() {
+                String::new()
+            } else {
+                format!(", {} calibration points", c.clock_calibration().len())
+            }
+        ),
+    );
+    let oh_line = match oh.source {
+        PairSource::Unknown => "zone pair cost not calibrated".to_owned(),
+        _ => format!(
+            "zone pair {:.1} ns; instrumentation ~{} of busy time ({}), {} flagged callsite(s)",
+            oh.zone_pair_ns,
+            pct(oh.share_of_busy),
+            fmt_ns(oh.estimated_ns),
+            oh.flagged().count()
+        ),
+    };
+    kv(&mut out, "overhead", oh_line);
+    kv(&mut out, "span", fmt_ns(span.len() as f64));
+    kv(
+        &mut out,
+        "zones",
+        format!(
+            "{} in {} threads, {callsites} zone callsites, max depth {}",
+            c.zone_count(),
+            usage.len(),
+            c.max_depth()
+        ),
+    );
+    kv(
+        &mut out,
+        "other",
+        format!(
+            "{messages} messages, {} series, {} annotations",
+            c.series().len(),
+            c.annotations().len()
+        ),
+    );
+    let integrity = if loss.is_complete() {
+        "complete".to_owned()
+    } else {
+        format!(
+            "INCOMPLETE: {} events dropped ({:.3} %), {} gap(s), {} lost block(s), {} malformed, {} orphan zone(s)",
+            loss.dropped_events,
+            loss.drop_ratio * 100.0,
+            loss.gaps,
+            loss.lost_blocks,
+            loss.malformed_records,
+            loss.orphan_zones
+        )
+    };
+    kv(&mut out, "integrity", integrity);
+    if !frames.is_empty() {
+        out.push_str("\nframe sets\n");
+        let mut t = Table::new(
+            &[
+                "name", "kind", "frames", "mean", "p50", "p95", "p99", "max", "hitches",
+            ],
+            &[1],
+        );
+        for f in &frames {
+            t.row(vec![
+                f.name.clone(),
+                if f.discontinuous {
+                    "discontinuous"
+                } else {
+                    "continuous"
+                }
+                .into(),
+                f.stats.count.to_string(),
+                fmt_ns(f.stats.mean_ns),
+                fmt_ns(f.stats.median_ns as f64),
+                fmt_ns(f.stats.p95_ns as f64),
+                fmt_ns(f.stats.p99_ns as f64),
+                fmt_ns(f.stats.max_ns as f64),
+                f.hitches.len().to_string(),
+            ]);
+        }
+        t.render(&mut out, 2);
+    }
+    out.push_str("\nthreads\n");
+    let mut t = Table::new(
+        &["id", "name", "zones", "busy", "util", "dropped", "state"],
+        &[1, 6],
+    );
+    for u in &usage {
+        t.row(vec![
+            u.thread_id.to_string(),
+            u.name.clone(),
+            u.zones.to_string(),
+            fmt_ns(u.busy_ns as f64),
+            pct(u.utilization),
+            u.dropped_events.to_string(),
+            if u.exited { "exited" } else { "alive" }.into(),
+        ]);
+    }
+    // Первая колонка — числа: выравниваем её по правому краю вручную нельзя,
+    // таблица держит первую колонку слева — для id это нормально.
+    t.render(&mut out, 2);
+    Ok(Output::ok(out))
+}
+
+// ── stats ───────────────────────────────────────────────────────────────
+
+pub(crate) struct StatsArgs {
+    pub file: PathBuf,
+    pub top: usize,
+    pub thread: bool,
+    pub sort: SortBy,
+    pub frame: String,
+    pub range: Option<String>,
+    pub json: bool,
+}
+
+/// Окно `START..END` в мс от начала захвата.
+fn parse_range(c: &Capture, spec: Option<&str>) -> Result<TimeRange, Fail> {
+    let Some(spec) = spec else {
+        return Ok(TimeRange::all());
+    };
+    let (a, b) = spec
+        .split_once("..")
+        .ok_or_else(|| Fail::input(format!("--range {spec}: expected START..END (ms)")))?;
+    let ms = |s: &str, default: u64| -> Result<u64, Fail> {
+        if s.trim().is_empty() {
+            return Ok(default);
+        }
+        let v: f64 = s
+            .trim()
+            .parse()
+            .map_err(|_| Fail::input(format!("--range {spec}: bad number '{s}'")))?;
+        if !v.is_finite() || v < 0.0 {
+            return Err(Fail::input(format!("--range {spec}: bad number '{s}'")));
+        }
+        Ok(c.start_ns() + (v * 1e6).round() as u64)
+    };
+    let range = TimeRange::new(ms(a, c.start_ns())?, ms(b, c.end_ns().saturating_add(1))?);
+    if range.is_empty() {
+        return Err(Fail::input(format!("--range {spec}: empty window")));
+    }
+    Ok(range)
+}
+
+fn sort_stats(stats: &mut [ScopeStats], by: SortBy) {
+    let key = |s: &ScopeStats| match by {
+        SortBy::SelfTime => s.self_ns,
+        SortBy::Total => s.total_ns,
+        SortBy::Count => s.count,
+        SortBy::Mean => s.mean_ns(),
+        SortBy::P95 => s.p95_ns,
+        SortBy::Max => s.max_ns,
+    };
+    stats.sort_by(|a, b| key(b).cmp(&key(a)).then(a.location.cmp(&b.location)));
+}
+
+fn stats_table(
+    c: &Capture,
+    stats: &[ScopeStats],
+    top: usize,
+    calls: &HashMap<LocationId, f64>,
+    out: &mut String,
+) {
+    let self_sum: u64 = stats.iter().map(|s| s.self_ns).sum();
+    let with_frames = !calls.is_empty();
+    let mut headers = vec![
+        "name", "count", "total", "self", "self%", "mean", "p50", "p95", "p99", "max",
+    ];
+    if with_frames {
+        headers.push("calls/frame");
+    }
+    let mut t = Table::new(&headers, &[]);
+    for s in stats.iter().take(top) {
+        let mut row = vec![
+            name_of(c, s.location),
+            s.count.to_string(),
+            fmt_ns(s.total_ns as f64),
+            fmt_ns(s.self_ns as f64),
+            pct(if self_sum == 0 {
+                0.0
+            } else {
+                s.self_ns as f64 / self_sum as f64
+            }),
+            fmt_ns(s.mean_ns() as f64),
+            fmt_ns(s.p50_ns as f64),
+            fmt_ns(s.p95_ns as f64),
+            fmt_ns(s.p99_ns as f64),
+            fmt_ns(s.max_ns as f64),
+        ];
+        if with_frames {
+            row.push(
+                calls
+                    .get(&s.location)
+                    .map_or_else(|| "0".into(), |v| format!("{v:.1}")),
+            );
+        }
+        t.row(row);
+    }
+    t.render(out, 2);
+    if stats.len() > top {
+        let _ = writeln!(out, "  … {} more", stats.len() - top);
+    }
+}
+
+fn stats_json(
+    c: &Capture,
+    stats: &[ScopeStats],
+    top: usize,
+    calls: &HashMap<LocationId, f64>,
+) -> Value {
+    Value::Array(
+        stats
+            .iter()
+            .take(top)
+            .map(|s| {
+                json!({
+                    "callsite": callsite_json(c, s.location),
+                    "count": s.count, "total_ns": s.total_ns, "self_ns": s.self_ns,
+                    "mean_ns": s.mean_ns(), "min_ns": s.min_ns, "p50_ns": s.p50_ns,
+                    "p90_ns": s.p90_ns, "p95_ns": s.p95_ns, "p99_ns": s.p99_ns,
+                    "max_ns": s.max_ns, "stddev_ns": s.stddev_ns,
+                    "calls_per_frame": calls.get(&s.location),
+                })
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn stats(a: &StatsArgs) -> Result<Output, Fail> {
+    let (c, _) = load::capture(&a.file)?;
+    let range = parse_range(&c, a.range.as_deref())?;
+    let set = resolve_frame_set(&c, &a.frame);
+    let calls_for = |thread: Option<u32>| -> HashMap<LocationId, f64> {
+        set.filter(|s| !s.is_empty())
+            .map_or_else(HashMap::new, |s| {
+                per_frame_stats(&FrameTable::build_filtered(&c, s, thread))
+                    .into_iter()
+                    .map(|p| (p.location, p.calls_mean))
+                    .collect()
+            })
+    };
+    let query = |thread: Option<u32>| {
+        let mut q = StatsQuery::new(range);
+        q.thread = thread;
+        q.order = StatsOrder::Location;
+        let mut out = Vec::new();
+        c.stats_into(&q, &mut StatsScratch::new(), &mut out);
+        sort_stats(&mut out, a.sort);
+        out
+    };
+    let window = if a.range.is_some() {
+        format!(
+            "window {} .. {}",
+            at(range.start_ns, c.start_ns()),
+            at(range.end_ns.min(c.end_ns()), c.start_ns())
+        )
+    } else {
+        "whole capture".to_owned()
+    };
+    if a.json {
+        let v = if a.thread {
+            json!({
+                "file": a.file.display().to_string(),
+                "window": { "start_ns": range.start_ns, "end_ns": range.end_ns.min(c.end_ns()) },
+                "threads": c.lanes().map(|l| {
+                    let s = query(Some(l.thread_id()));
+                    json!({
+                        "id": l.thread_id(), "name": l.name(),
+                        "callsites": stats_json(&c, &s, a.top, &calls_for(Some(l.thread_id()))),
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        } else {
+            let s = query(None);
+            json!({
+                "file": a.file.display().to_string(),
+                "window": { "start_ns": range.start_ns, "end_ns": range.end_ns.min(c.end_ns()) },
+                "zones": c.zone_count(),
+                "callsites": stats_json(&c, &s, a.top, &calls_for(None)),
+            })
+        };
+        return Ok(Output::ok(to_json(&v)));
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}: {} zones, {} threads, {window}, sorted by {}{}",
+        a.file.display(),
+        c.zone_count(),
+        c.lanes().len(),
+        match a.sort {
+            SortBy::SelfTime => "self",
+            SortBy::Total => "total",
+            SortBy::Count => "count",
+            SortBy::Mean => "mean",
+            SortBy::P95 => "p95",
+            SortBy::Max => "max",
+        },
+        set.map(|s| format!(", calls/frame of '{}'", frame_set_name(&c, s)))
+            .unwrap_or_default()
+    );
+    if a.thread {
+        for l in c.lanes() {
+            let s = query(Some(l.thread_id()));
+            if s.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "\nthread {} '{}'", l.thread_id(), l.name());
+            stats_table(&c, &s, a.top, &calls_for(Some(l.thread_id())), &mut out);
+        }
+    } else {
+        out.push('\n');
+        stats_table(&c, &query(None), a.top, &calls_for(None), &mut out);
+    }
+    Ok(Output::ok(out))
+}
+
+// ── hitches ─────────────────────────────────────────────────────────────
+
+pub(crate) struct HitchArgs {
+    pub file: PathBuf,
+    pub frame: String,
+    pub budget_ms: Option<f64>,
+    pub k: f64,
+    pub window: usize,
+    pub top: usize,
+    pub culprits: usize,
+    pub json: bool,
+}
+
+pub(crate) fn hitches(a: &HitchArgs) -> Result<Output, Fail> {
+    let (c, _) = load::capture(&a.file)?;
+    let Some(set) = resolve_frame_set(&c, &a.frame) else {
+        return Err(Fail::input(format!(
+            "{}: no frame set '{}' (sets: {})",
+            a.file.display(),
+            a.frame,
+            c.frame_sets()
+                .iter()
+                .map(|s| frame_set_name(&c, s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    };
+    if a.budget_ms.is_some_and(|b| !b.is_finite() || b < 0.0) || !a.k.is_finite() {
+        return Err(Fail::input(
+            "--budget-ms and --k must be finite, non-negative",
+        ));
+    }
+    let options = FrameOptions {
+        budget_ns: a.budget_ms.map(|ms| (ms * 1e6).round() as u64),
+        hitch_factor: a.k,
+        median_window: a.window,
+        worst: a.top,
+        culprits: a.culprits,
+        max_detailed_hitches: a.top.max(1),
+        ..FrameOptions::default()
+    };
+    let fa = analyze_frames(&c, set, &options);
+    let mut shown: Vec<&prof_core::analysis::Hitch> = fa.hitches.iter().collect();
+    shown.sort_by_key(|h| std::cmp::Reverse(h.duration_ns));
+    shown.truncate(a.top);
+    let start = c.start_ns();
+    if a.json {
+        let v = json!({
+            "file": a.file.display().to_string(),
+            "frame_set": fa.name,
+            "discontinuous": fa.discontinuous,
+            "budget_ns": fa.budget_ns,
+            "hitch_factor": a.k,
+            "median_window": a.window,
+            "stats": {
+                "frames": fa.stats.count, "mean_ns": fa.stats.mean_ns,
+                "median_ns": fa.stats.median_ns, "p90_ns": fa.stats.p90_ns,
+                "p95_ns": fa.stats.p95_ns, "p99_ns": fa.stats.p99_ns,
+                "min_ns": fa.stats.min_ns, "max_ns": fa.stats.max_ns,
+                "stddev_ns": fa.stats.stddev_ns, "jitter_ns": fa.stats.jitter_ns,
+                "fps_mean": fa.stats.fps_mean,
+            },
+            "hitch_count": fa.hitches.len(),
+            "over_budget": fa.over_budget,
+            "hitches": shown.iter().map(|h| json!({
+                "frame": h.frame, "number": h.number,
+                "start_ns": h.range.start_ns, "end_ns": h.range.end_ns,
+                "duration_ns": h.duration_ns, "rolling_median_ns": h.rolling_median_ns,
+                "ratio": h.ratio(), "over_budget": h.over_budget, "over_median": h.over_median,
+                "culprits": h.culprits.iter().map(|x| json!({
+                    "callsite": callsite_json(&c, x.location),
+                    "self_ns": x.self_ns, "typical_self_ns": x.typical_self_ns,
+                    "excess_ns": x.excess_ns, "total_ns": x.total_ns,
+                    "typical_total_ns": x.typical_total_ns, "count": x.count,
+                    "typical_count": x.typical_count, "share_of_excess": x.share_of_excess,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "worst_frames": fa.worst.iter().map(|&i| json!({
+                "frame": i, "number": set.frame_number(i), "duration_ns": fa.durations[i],
+            })).collect::<Vec<_>>(),
+        });
+        return Ok(Output::ok(to_json(&v)));
+    }
+    let mut out = String::new();
+    let s = &fa.stats;
+    let _ = writeln!(
+        out,
+        "frame set '{}' ({}): {} frames, mean {} ({:.1} fps), median {}, p95 {}, p99 {}, max {}, jitter {}",
+        fa.name,
+        if fa.discontinuous {
+            "discontinuous"
+        } else {
+            "continuous"
+        },
+        s.count,
+        fmt_ns(s.mean_ns),
+        s.fps_mean,
+        fmt_ns(s.median_ns as f64),
+        fmt_ns(s.p95_ns as f64),
+        fmt_ns(s.p99_ns as f64),
+        fmt_ns(s.max_ns as f64),
+        fmt_ns(s.jitter_ns),
+    );
+    let _ = writeln!(
+        out,
+        "hitch: {}> {:.1}x rolling median of {} previous frames",
+        fa.budget_ns
+            .map(|b| format!("> budget {} or ", fmt_ns(b as f64)))
+            .unwrap_or_default(),
+        a.k,
+        a.window
+    );
+    let _ = writeln!(
+        out,
+        "{} hitch(es) ({}){}",
+        fa.hitches.len(),
+        pct(fa.hitch_ratio()),
+        fa.budget_ns
+            .map(|_| format!(", {} frame(s) over budget", fa.over_budget))
+            .unwrap_or_default()
+    );
+    if shown.is_empty() {
+        out.push_str("\nworst frames\n");
+        let mut t = Table::new(&["frame", "start", "duration"], &[]);
+        for &i in &fa.worst {
+            let r = set.frame(i).unwrap_or(TimeRange::new(0, 0));
+            t.row(vec![
+                format!("#{}", set.frame_number(i)),
+                at(r.start_ns, start),
+                fmt_ns(fa.durations[i] as f64),
+            ]);
+        }
+        t.render(&mut out, 2);
+        return Ok(Output::ok(out));
+    }
+    for h in &shown {
+        let _ = writeln!(
+            out,
+            "\nframe #{} at {}: {} ({:.2}x median {}){}",
+            h.number,
+            at(h.range.start_ns, start),
+            fmt_ns(h.duration_ns as f64),
+            h.ratio(),
+            fmt_ns(h.rolling_median_ns as f64),
+            if h.over_budget { ", over budget" } else { "" }
+        );
+        if h.culprits.is_empty() {
+            out.push_str("  (no callsite above its typical time)\n");
+            continue;
+        }
+        let mut t = Table::new(
+            &[
+                "culprit", "excess", "self", "typical", "total", "typical", "calls", "typical",
+            ],
+            &[],
+        );
+        for x in &h.culprits {
+            t.row(vec![
+                name_of(&c, x.location),
+                signed_ns(x.excess_ns as f64),
+                fmt_ns(x.self_ns as f64),
+                fmt_ns(x.typical_self_ns as f64),
+                fmt_ns(x.total_ns as f64),
+                fmt_ns(x.typical_total_ns as f64),
+                x.count.to_string(),
+                x.typical_count.to_string(),
+            ]);
+        }
+        t.render(&mut out, 2);
+    }
+    if fa.hitches.len() > shown.len() {
+        let _ = writeln!(out, "\n… {} more hitch(es)", fa.hitches.len() - shown.len());
+    }
+    Ok(Output::ok(out))
+}
+
+// ── find ────────────────────────────────────────────────────────────────
+
+pub(crate) struct FindArgs {
+    pub file: PathBuf,
+    pub name: String,
+    pub contains: bool,
+    pub thread: Option<u32>,
+    pub group: Option<Group>,
+    pub top: usize,
+    pub json: bool,
+}
+
+fn group_label(c: &Capture, key: &GroupKey) -> String {
+    match key {
+        GroupKey::Thread(t) => c
+            .lane(*t)
+            .map_or_else(|| format!("thread {t}"), |l| format!("{} ({t})", l.name())),
+        GroupKey::Parent(None) => "(root)".to_owned(),
+        GroupKey::Parent(Some(p)) | GroupKey::Callsite(p) => name_of(c, *p),
+        GroupKey::Text(t) if t.is_empty() => "(no text)".to_owned(),
+        GroupKey::Text(t) => t.clone(),
+    }
+}
+
+pub(crate) fn find(a: &FindArgs) -> Result<Output, Fail> {
+    let (c, _) = load::capture(&a.file)?;
+    let matcher = if a.contains {
+        ZoneMatcher::NameContains(a.name.clone())
+    } else {
+        ZoneMatcher::Name(a.name.clone())
+    };
+    let r = find_zones(
+        &c,
+        &FindQuery {
+            thread: a.thread,
+            ..FindQuery::new(matcher)
+        },
+    );
+    let groups = a.group.map(|g| {
+        r.group_by(
+            &c,
+            match g {
+                Group::Thread => GroupBy::Thread,
+                Group::Parent => GroupBy::Parent,
+                Group::Text => GroupBy::Text,
+                Group::Callsite => GroupBy::Callsite,
+            },
+        )
+    });
+    let longest = r.longest(a.top);
+    let start = c.start_ns();
+    let s = &r.summary;
+    if a.json {
+        let v = json!({
+            "file": a.file.display().to_string(),
+            "query": a.name, "contains": a.contains, "thread": a.thread,
+            "summary": {
+                "count": s.count, "total_ns": s.total_ns, "self_ns": s.self_ns,
+                "min_ns": s.min_ns, "max_ns": s.max_ns, "mean_ns": s.mean_ns,
+                "stddev_ns": s.stddev_ns, "p50_ns": s.p50_ns, "p90_ns": s.p90_ns,
+                "p95_ns": s.p95_ns, "p99_ns": s.p99_ns,
+            },
+            "histogram": r.histogram.buckets().map(|(lo, w, n)| json!({
+                "low_ns": lo, "width_ns": w, "count": n,
+            })).collect::<Vec<_>>(),
+            "groups": groups.as_ref().map(|g| g.iter().map(|x| json!({
+                "key": group_label(&c, &x.key), "count": x.count,
+                "total_ns": x.total_ns, "max_ns": x.max_ns,
+            })).collect::<Vec<_>>()),
+            "longest": longest.iter().map(|&i| {
+                let h = &r.hits[i];
+                json!({
+                    "callsite": callsite_json(&c, h.location),
+                    "thread": h.zone.thread_id, "depth": h.zone.depth,
+                    "start_ns": h.zone.start_ns, "duration_ns": h.duration_ns,
+                    "self_ns": h.self_ns,
+                })
+            }).collect::<Vec<_>>(),
+        });
+        return Ok(Output::ok(to_json(&v)));
+    }
+    let mut out = String::new();
+    if r.hits.is_empty() {
+        let _ = writeln!(
+            out,
+            "{}: no zones match {}'{}'",
+            a.file.display(),
+            if a.contains { "*" } else { "" },
+            a.name
+        );
+        return Ok(Output::ok(out));
+    }
+    let _ = writeln!(
+        out,
+        "{}: {} instance(s) of {}'{}', total {}, self {}",
+        a.file.display(),
+        s.count,
+        if a.contains { "*" } else { "" },
+        a.name,
+        fmt_ns(s.total_ns as f64),
+        fmt_ns(s.self_ns as f64)
+    );
+    let _ = writeln!(
+        out,
+        "min {}  mean {}  p50 {}  p90 {}  p95 {}  p99 {}  max {}  stddev {}",
+        fmt_ns(s.min_ns as f64),
+        fmt_ns(s.mean_ns),
+        fmt_ns(s.p50_ns as f64),
+        fmt_ns(s.p90_ns as f64),
+        fmt_ns(s.p95_ns as f64),
+        fmt_ns(s.p99_ns as f64),
+        fmt_ns(s.max_ns as f64),
+        fmt_ns(s.stddev_ns as f64)
+    );
+    out.push_str("\nhistogram (log buckets)\n");
+    let buckets: Vec<(u64, u64, u32)> = r.histogram.buckets().collect();
+    // Не больше 24 строк: соседние корзины сливаются.
+    let per = buckets.len().div_ceil(24).max(1);
+    let merged: Vec<(u64, u64, u64)> = buckets
+        .chunks(per)
+        .map(|ch| {
+            let lo = ch[0].0;
+            let last = ch[ch.len() - 1];
+            (lo, last.0 + last.1, ch.iter().map(|b| u64::from(b.2)).sum())
+        })
+        .collect();
+    let peak = merged.iter().map(|b| b.2).max().unwrap_or(0);
+    let mut t = Table::new(&["from", "to", "count", ""], &[3]);
+    for (lo, hi, n) in merged {
+        t.row(vec![
+            fmt_ns(lo as f64),
+            fmt_ns(hi as f64),
+            n.to_string(),
+            bar(n, peak, 40),
+        ]);
+    }
+    t.render(&mut out, 2);
+    if let Some(groups) = &groups {
+        out.push_str("\ngroups\n");
+        let mut t = Table::new(&["group", "count", "total", "max"], &[]);
+        for g in groups.iter().take(a.top.max(1)) {
+            t.row(vec![
+                group_label(&c, &g.key),
+                g.count.to_string(),
+                fmt_ns(g.total_ns as f64),
+                fmt_ns(g.max_ns as f64),
+            ]);
+        }
+        t.render(&mut out, 2);
+    }
+    if !longest.is_empty() {
+        out.push_str("\nlongest\n");
+        let mut t = Table::new(
+            &["zone", "thread", "depth", "start", "duration", "self"],
+            &[],
+        );
+        for &i in &longest {
+            let h = &r.hits[i];
+            t.row(vec![
+                name_of(&c, h.location),
+                h.zone.thread_id.to_string(),
+                h.zone.depth.to_string(),
+                at(h.zone.start_ns, start),
+                fmt_ns(h.duration_ns as f64),
+                fmt_ns(h.self_ns as f64),
+            ]);
+        }
+        t.render(&mut out, 2);
+    }
+    Ok(Output::ok(out))
+}
+
+// ── diff ────────────────────────────────────────────────────────────────
+
+pub(crate) struct DiffArgs {
+    pub base: PathBuf,
+    pub new: PathBuf,
+    pub top: usize,
+    pub all: bool,
+    pub rel: f64,
+    pub min_abs_us: f64,
+    pub sigma: f64,
+    pub metric: Metric,
+    pub frame: String,
+    pub fail_on_regression: bool,
+    pub json: bool,
+}
+
+fn verdict_label(r: &DiffRow) -> &'static str {
+    use prof_core::analysis::Verdict;
+    match r.verdict {
+        Verdict::Regression => "REGRESSION",
+        Verdict::Improvement => "improvement",
+        Verdict::Unchanged => "",
+        Verdict::Added if r.significant => "NEW",
+        Verdict::Added => "new",
+        Verdict::Removed => "removed",
+    }
+}
+
+fn rel_label(r: &DiffRow) -> String {
+    if r.rel.is_finite() {
+        format!("{:+.1} %", r.rel * 100.0)
+    } else {
+        "new".to_owned()
+    }
+}
+
+fn z_label(z: f64) -> String {
+    if z.is_finite() {
+        format!("{z:.1}")
+    } else if z > 0.0 {
+        "inf".into()
+    } else if z < 0.0 {
+        "-inf".into()
+    } else {
+        "0".into()
+    }
+}
+
+fn diff_table<'a>(rows: impl Iterator<Item = &'a DiffRow>, top: usize, out: &mut String) {
+    let mut t = Table::new(
+        &[
+            "name", "base", "new", "delta", "rel", "z", "calls", "verdict",
+        ],
+        &[7],
+    );
+    let mut more = 0usize;
+    for (i, r) in rows.enumerate() {
+        if i >= top {
+            more += 1;
+            continue;
+        }
+        t.row(vec![
+            r.key.name.clone(),
+            fmt_ns(r.base_value),
+            fmt_ns(r.new_value),
+            signed_ns(r.delta),
+            rel_label(r),
+            z_label(r.z),
+            format!("{:+}", r.delta_count),
+            verdict_label(r).to_owned(),
+        ]);
+    }
+    if t.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        t.render(out, 2);
+    }
+    if more > 0 {
+        let _ = writeln!(out, "  … {more} more");
+    }
+}
+
+fn row_json(r: &DiffRow) -> Value {
+    let side = |s: &Option<prof_core::analysis::SideStats>| {
+        s.as_ref().map(|s| {
+            json!({
+                "count": s.count, "total_ns": s.total_ns, "self_ns": s.self_ns,
+                "mean_ns": s.mean_ns, "p50_ns": s.p50_ns, "p95_ns": s.p95_ns,
+                "p99_ns": s.p99_ns, "max_ns": s.max_ns, "stddev_ns": s.stddev_ns,
+                "calls_per_frame": s.calls_per_frame, "time_per_frame_ns": s.time_per_frame_ns,
+            })
+        })
+    };
+    let finite = |v: f64| if v.is_finite() { json!(v) } else { Value::Null };
+    json!({
+        "name": r.key.name, "function": r.key.function, "file": r.key.file,
+        "base": side(&r.base), "new": side(&r.new),
+        "base_value": r.base_value, "new_value": r.new_value, "delta": r.delta,
+        "rel": finite(r.rel), "noise": r.noise, "z": finite(r.z),
+        "delta_mean_ns": r.delta_mean_ns, "delta_p95_ns": r.delta_p95_ns,
+        "delta_count": r.delta_count, "significant": r.significant,
+        "verdict": format!("{:?}", r.verdict).to_lowercase(),
+    })
+}
+
+pub(crate) fn diff(a: &DiffArgs) -> Result<Output, Fail> {
+    let (base, _) = load::capture(&a.base)?;
+    let (new, _) = load::capture(&a.new)?;
+    for (name, v) in [
+        ("--rel", a.rel),
+        ("--min-abs-us", a.min_abs_us),
+        ("--sigma", a.sigma),
+    ] {
+        if !v.is_finite() || v < 0.0 {
+            return Err(Fail::input(format!("{name} must be finite, non-negative")));
+        }
+    }
+    let options = CompareOptions {
+        rel_threshold: a.rel,
+        min_abs_ns: a.min_abs_us * 1e3,
+        sigma: a.sigma,
+        frame_set: a.frame.clone(),
+        metric: match a.metric {
+            Metric::Auto => None,
+            Metric::Frame => Some(CompareMetric::TimePerFrame),
+            Metric::Call => Some(CompareMetric::MeanPerCall),
+        },
+        ..CompareOptions::default()
+    };
+    let d = compare(&base, &new, &options);
+    let regressions = d.regressions().count();
+    let code = u8::from(a.fail_on_regression && regressions > 0);
+    let metric = match d.metric {
+        CompareMetric::TimePerFrame => "time per frame",
+        CompareMetric::MeanPerCall => "mean per call",
+    };
+    if a.json {
+        let v = json!({
+            "base": a.base.display().to_string(),
+            "new": a.new.display().to_string(),
+            "metric": match d.metric {
+                CompareMetric::TimePerFrame => "time_per_frame",
+                CompareMetric::MeanPerCall => "mean_per_call",
+            },
+            "thresholds": { "rel": a.rel, "min_abs_ns": a.min_abs_us * 1e3, "sigma": a.sigma },
+            "frames": d.frames.as_ref().map(|f| json!({
+                "name": f.name,
+                "base": { "frames": f.base.count, "mean_ns": f.base.mean_ns,
+                          "p95_ns": f.base.p95_ns, "p99_ns": f.base.p99_ns, "hitches": f.base_hitches },
+                "new": { "frames": f.new.count, "mean_ns": f.new.mean_ns,
+                         "p95_ns": f.new.p95_ns, "p99_ns": f.new.p99_ns, "hitches": f.new_hitches },
+            })),
+            "regressions": d.regressions().take(a.top).map(row_json).collect::<Vec<_>>(),
+            "improvements": d.improvements().take(a.top).map(row_json).collect::<Vec<_>>(),
+            "rows": if a.all { Some(d.rows.iter().map(row_json).collect::<Vec<_>>()) } else { None },
+        });
+        return Ok(Output {
+            text: to_json(&v),
+            code,
+        });
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "base {} -> new {}; metric: {metric}; significant = |delta| > {:.1} sigma, > {} and > {:.0} %",
+        a.base.display(),
+        a.new.display(),
+        a.sigma,
+        fmt_ns(a.min_abs_us * 1e3),
+        a.rel * 100.0
+    );
+    if let Some(f) = &d.frames {
+        let _ = writeln!(
+            out,
+            "frames '{}': mean {} -> {} ({}), p95 {} -> {}, p99 {} -> {}, hitches {} -> {}",
+            f.name,
+            fmt_ns(f.base.mean_ns),
+            fmt_ns(f.new.mean_ns),
+            signed_ns(f.delta_mean_ns()),
+            fmt_ns(f.base.p95_ns as f64),
+            fmt_ns(f.new.p95_ns as f64),
+            fmt_ns(f.base.p99_ns as f64),
+            fmt_ns(f.new.p99_ns as f64),
+            f.base_hitches,
+            f.new_hitches
+        );
+    }
+    let _ = writeln!(out, "\nregressions ({regressions})");
+    diff_table(d.regressions(), a.top, &mut out);
+    let _ = writeln!(out, "\nimprovements ({})", d.improvements().count());
+    diff_table(d.improvements(), a.top, &mut out);
+    if a.all {
+        let _ = writeln!(out, "\nall callsites ({})", d.rows.len());
+        diff_table(d.rows.iter(), usize::MAX, &mut out);
+    }
+    Ok(Output { text: out, code })
+}
+
+// ── export ──────────────────────────────────────────────────────────────
+
+pub(crate) fn export_chrome(path: &Path, out_path: &Path) -> Result<Output, Fail> {
+    let (c, _) = load::capture(path)?;
+    let file = std::fs::File::create(out_path)
+        .map_err(|e| Fail::input(format!("{}: {e}", out_path.display())))?;
+    let mut w = BufWriter::new(file);
+    prof_core::export::write_chrome_trace(&c, &mut w)
+        .and_then(|()| w.flush())
+        .map_err(|e| Fail::input(format!("{}: {e}", out_path.display())))?;
+    let size = std::fs::metadata(out_path).map_or(0, |m| m.len());
+    Ok(Output::ok(format!(
+        "wrote {} ({}, {} zones)\n",
+        out_path.display(),
+        bytes(size),
+        c.zone_count()
+    )))
+}

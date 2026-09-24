@@ -1,0 +1,13 @@
+frame set 'frame' (continuous): 600 frames, mean 17.0 ms (58.9 fps), median 16.7 ms, p95 16.7 ms, p99 16.7 ms, max 48.4 ms, jitter 4.39 ms
+hitch: > budget 20.0 ms or > 2.0x rolling median of 120 previous frames
+6 hitch(es) (1.0 %), 6 frame(s) over budget
+
+frame #193 at 3.247 s: 48.4 ms (2.90x median 16.7 ms), over budget
+  culprit        excess     self  typical    total  typical  calls  typical
+  narrowphase  +39.1 ms  40.7 ms  1.60 ms  40.7 ms  1.60 ms      4        4
+
+frame #387 at 6.543 s: 48.2 ms (2.89x median 16.7 ms), over budget
+  culprit        excess     self  typical    total  typical  calls  typical
+  narrowphase  +38.9 ms  40.5 ms  1.60 ms  40.5 ms  1.60 ms      4        4
+
+… 4 more hitch(es)

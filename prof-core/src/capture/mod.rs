@@ -27,9 +27,10 @@ use crate::snapshot::Snapshot;
 pub use lane::{Lane, MessageEvent, OPEN, Zone};
 pub use series::{FrameSet, Series, SeriesKind};
 pub use stats::{Histogram, ScopeStats, StatsOrder, StatsScratch};
+
+pub(crate) use stats::{Acc, stddev_from_sums};
 pub use tree::{CallNode, CallTree, NO_NODE, TreeQuery};
 
-use stats::Acc;
 use tree::HistoryTree;
 
 type FastMap<K, V> = HashMap<K, V, FixedState>;
@@ -189,6 +190,20 @@ pub struct ZoneRef {
     pub start_ns: u64,
 }
 
+/// Потеря событий потоком (запись `Gap`): производитель выбросил события
+/// в `[from_ns, to_ns]`, данные внутри неполные.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GapEvent {
+    /// Поток (`stream_id`).
+    pub thread_id: u32,
+    /// Первая потеря, нс от эпохи.
+    pub from_ns: u64,
+    /// Возобновление записи, нс от эпохи.
+    pub to_ns: u64,
+    /// Потеряно событий.
+    pub events: u64,
+}
+
 /// Аннотация интервала: программная (запись `Annotation`) или
 /// пользовательская (закладка вьюера, секция индекса файла).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,6 +239,7 @@ pub struct Capture {
     annotations: Vec<Annotation>,
     app_info: Vec<String>,
     clock_calib: Vec<(u64, u64)>,
+    gaps: Vec<GapEvent>,
     totals: Vec<Acc>,
     tree: HistoryTree,
     integrity: Integrity,
@@ -258,6 +274,7 @@ impl Capture {
             annotations: Vec::new(),
             app_info: Vec::new(),
             clock_calib: Vec::new(),
+            gaps: Vec::new(),
             totals: Vec::new(),
             tree: HistoryTree::default(),
             integrity: Integrity::default(),
@@ -405,6 +422,13 @@ impl Capture {
     #[must_use]
     pub fn integrity(&self) -> Integrity {
         self.integrity
+    }
+
+    /// Потери событий (записи `Gap`) по времени возобновления.
+    #[inline]
+    #[must_use]
+    pub fn gaps(&self) -> &[GapEvent] {
+        &self.gaps
     }
 
     /// Самый ранний хранимый момент.
@@ -767,12 +791,22 @@ impl Capture {
             }
             Record::Gap {
                 stream_id,
+                from_tick,
                 to_tick,
+                events,
                 open_depth,
                 ..
             } => {
                 let lane = lane.unwrap_or_else(|| self.lane_index(stream_id, ""));
                 let t = self.stamp(lane, info.ticks_to_ns(to_tick));
+                let gap = GapEvent {
+                    thread_id: self.lanes[lane].thread_id,
+                    from_ns: info.ticks_to_ns(from_tick).min(t),
+                    to_ns: t,
+                    events,
+                };
+                let at = self.gaps.partition_point(|g| g.to_ns <= t);
+                self.gaps.insert(at, gap);
                 // Открытые у нас зоны глубже, чем у производителя, свой
                 // конец потеряли.
                 self.close_from(lane, usize::from(open_depth.unwrap_or(0)), t);
@@ -1069,6 +1103,8 @@ impl Capture {
             series.retain_since(cut_ns);
         }
         self.annotations.retain(|a| a.user || a.end_ns >= cut_ns);
+        let k = self.gaps.partition_point(|g| g.to_ns < cut_ns);
+        self.gaps.drain(..k);
         self.start_ns = cut_ns.min(self.end_ns);
         self.generation += 1;
     }
@@ -1148,6 +1184,28 @@ impl Capture {
             .collect();
         stats::sort_stats(&mut out, order);
         out
+    }
+
+    /// Статистика одного колсайта за всю хранимую историю, `O(1)`.
+    #[must_use]
+    pub fn history_stats_for(&self, location: LocationId) -> Option<ScopeStats> {
+        let acc = self.totals.get(location.index()?)?;
+        (acc.count > 0).then(|| acc.to_stats(location))
+    }
+
+    /// Накопитель колсайта за всю историю (для анализа внутри крейта).
+    pub(crate) fn history_acc(&self, location: LocationId) -> Option<&Acc> {
+        let acc = self.totals.get(location.index()?)?;
+        (acc.count > 0).then_some(acc)
+    }
+
+    /// Гистограмма длительностей колсайта за всю хранимую историю
+    /// (ведётся инкрементально): произвольные квантили
+    /// ([`Histogram::quantile`]) без прохода по зонам.
+    #[must_use]
+    pub fn history_histogram(&self, location: LocationId) -> Option<&Histogram> {
+        let acc = self.totals.get(location.index()?)?;
+        (acc.count > 0).then_some(&acc.hist)
     }
 
     /// Статистика окна (все потоки, без открытых зон, по убыванию self).

@@ -2,11 +2,14 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod analysis;
 mod capture;
 mod clock;
 mod collector;
+pub mod control;
 pub mod export;
 pub mod format;
+pub mod insights;
 mod location;
 mod profiler;
 pub mod raw;
@@ -18,12 +21,16 @@ mod sync;
 pub mod tracing;
 
 pub use capture::{
-    Annotation, CallNode, CallTree, Capture, FrameSet, Histogram, Integrity, Lane, MessageEvent,
-    NO_NODE, OPEN, Retention, ScopeStats, Series, SeriesKind, StatsOrder, StatsQuery, StatsScratch,
-    TimeRange, TreeQuery, Zone, ZoneRef,
+    Annotation, CallNode, CallTree, Capture, FrameSet, GapEvent, Histogram, Integrity, Lane,
+    MessageEvent, NO_NODE, OPEN, Retention, ScopeStats, Series, SeriesKind, StatsOrder, StatsQuery,
+    StatsScratch, TimeRange, TreeQuery, Zone, ZoneRef,
 };
 pub use clock::{ClockSource, invariant_tsc};
 pub use collector::{Collector, CollectorStats};
+pub use control::{
+    AutoMute, CallsiteState, MutedCallsite, callsite_state, clear_callsite_rules, muted_callsites,
+    set_callsite_state, set_callsite_state_by_name,
+};
 pub use format::{
     ClockKind, FormatError, Level, PlotDef, PlotFormat, PlotStyle, Role, StreamInfo, ZoneValue,
 };
@@ -44,6 +51,10 @@ pub use prof_core_macros::profile;
 
 /// Собран ли крейт с фичей `enabled` (макросы пишут события).
 pub const MACROS_ENABLED: bool = cfg!(feature = "enabled");
+
+/// Собран ли крейт с фичей `fast` (установленный профайлер пишет быстрым
+/// путём `prof-fast`, см. [`Profiler::uses_fast_path`]).
+pub const FAST_PATH: bool = cfg!(feature = "fast");
 
 /// Всё для инструментирования одной строкой: `use prof_core::prelude::*;`.
 pub mod prelude {
@@ -73,8 +84,14 @@ pub mod __private {
         if !cfg!(feature = "enabled") {
             return Guard::disabled();
         }
+        let id = slot.get_or_intern(make);
+        // Фича `fast`: состояние колсайта и полоса `prof-fast` без
+        // разыменования профайлера.
+        if crate::profiler::fast_route_installed() {
+            return crate::profiler::fast_scope(id);
+        }
         match installed() {
-            Some(profiler) => profiler.begin(slot.get_or_intern(make)),
+            Some(profiler) => profiler.begin(id),
             None => Guard::disabled(),
         }
     }

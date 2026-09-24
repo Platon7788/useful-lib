@@ -1,0 +1,52 @@
+prof check slow.prof with budgets budgets_bad.toml vs baseline base.prof: 8 error(s), 2 warning(s), 0 info
+
+ERROR frame.hitch              frame: 6 hitches in 600 frames (1.0 %), worst 50.1 ms (3.0x median)
+      median frame 16.7 ms, p99 16.7 ms, hitch = > 20.0 ms or > 2x rolling median (120 frames)
+      frame #484 50.1 ms (median 16.7 ms): narrowphase +39.4 ms self (41.0 ms vs typical 1.60 ms)
+      frame #387 49.0 ms (median 16.7 ms): narrowphase +38.3 ms self (39.9 ms vs typical 1.60 ms)
+      frame #193 48.5 ms (median 16.7 ms): narrowphase +37.8 ms self (39.4 ms vs typical 1.60 ms)
+      -> frame #484 at 8.194 s (50.1 ms)
+      -> frame #387 at 6.545 s (49.0 ms)
+      -> frame #193 at 3.248 s (48.5 ms)
+      -> frame #290 at 4.896 s (48.5 ms)
+      -> frame #96 at 1.599 s (48.5 ms)
+      -> … 2 more
+
+ERROR frame.budget             frame set 'frame': max 50.1 ms > budget 30.0 ms
+      600 frames, mean 17.0 ms, p95 16.7 ms, p99 16.7 ms, max 50.1 ms, 6 over 20.0 ms
+      -> frame #484 at 8.194 s (50.1 ms)
+
+ERROR zone.budget              submit: mean 999 us > budget 500 us
+      600 calls, mean 999 us, p95 1.04 ms, p99 1.05 ms, max 1.05 ms
+      -> callsite submit
+      -> zone on thread 1, depth 1, at 5.404 s
+
+ERROR zone.budget              draw: p95 235 us > budget 100 us
+      12000 calls, mean 225 us, p95 235 us, p99 236 us, max 236 us
+      -> callsite draw
+      -> zone on thread 1, depth 1, at 3.535 s
+
+ERROR zone.budget              draw: calls/frame 20.0 > budget 10.0
+      12000 calls, mean 225 us, p95 235 us, p99 236 us, max 236 us
+      -> callsite draw
+      -> zone on thread 1, depth 1, at 3.535 s
+
+ERROR zone.regression          draw: regression +1.50 ms/frame (+50.1 %) vs baseline
+      3.00 ms -> 4.50 ms/frame; mean/call +75.1 us, p95 +76.0 us, calls +0; noise sigma 1.42 us (z = 1058.3)
+      -> callsite draw
+
+ERROR zone.regression          render: regression +1.50 ms/frame (+31.0 %) vs baseline
+      4.85 ms -> 6.35 ms/frame; mean/call +1.50 ms, p95 +1.57 ms, calls +0; noise sigma 2.68 us (z = 561.7)
+      -> callsite render
+
+ERROR overhead.instrumentation instrumentation ~0.030 % of busy time > budget 0.01 %
+      141000 zones x 20.0 ns/pair = 2.82 ms of 9.56 s busy
+
+WARN  zone.budget              budget for unknown zone 'ghost'
+      no callsite with this name or function path has closed zones; the budget was not checked
+
+WARN  overhead.instrumentation tiny: instrumentation ~0.087 % of parent (120000 calls, mean 30 ns)
+      zone is barely longer than the instrumentation: 120000 calls x 20.0 ns/pair = 2.40 ms; candidate for sampling or removal
+      -> callsite tiny
+
+result: FAIL

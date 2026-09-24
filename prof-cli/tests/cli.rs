@@ -1,0 +1,371 @@
+//! Интеграционные тесты бинаря `prof`: эталонные текстовые выводы
+//! (`tests/snapshots/*.txt`), коды выхода `check`/`diff`, JSON, экспорт.
+//!
+//! Захваты — детерминированные синтетические (`analysis::synth`), поэтому
+//! выводы побайтно стабильны. Обновить эталоны после намеренной правки
+//! вывода: `UPDATE_SNAPSHOTS=1 cargo test -p prof-cli`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use prof_core::analysis::synth::{SynthConfig, synth_stream};
+use serde_json::Value;
+
+const BUDGETS_OK: &str = r#"
+[frame.main]
+budget_ms = 60
+p99_ms = 30
+max_hitches = 10
+
+[zone.draw]
+p95_us = 1000
+per_frame_ms = 5
+
+[regression]
+rel = 0.10
+min_abs_us = 50
+
+[data]
+max_drop_pct = 1.0
+"#;
+
+const BUDGETS_BAD: &str = r#"
+[frame.main]
+budget_ms = 20
+max_ms = 30
+max_hitches = 2
+
+[zone.draw]
+p95_us = 100
+calls_per_frame = 10
+
+[zone."game::render::submit"]
+mean_us = 500
+
+[zone.ghost]
+max_us = 1
+
+[overhead]
+max_pct = 0.01
+
+[regression]
+rel = 0.10
+min_abs_us = 50
+"#;
+
+const BUDGETS_TYPO: &str = r#"
+[frame.main]
+budjet_ms = 16
+"#;
+
+/// Каталог с файлами тестов (создаётся один раз).
+fn fixtures() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("prof-cli-fixtures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
+        write("base.prof", &synth_stream(&SynthConfig::default()));
+        write(
+            "slow.prof",
+            &synth_stream(&SynthConfig {
+                seed: 99,
+                slow: vec![("draw".into(), 1.5)],
+                ..SynthConfig::default()
+            }),
+        );
+        write(
+            "loss.prof",
+            &synth_stream(&SynthConfig {
+                drop_at_frame: Some(10),
+                hitch_every: 0,
+                ..SynthConfig::default()
+            }),
+        );
+        write("junk.prof", b"definitely not a capture");
+        write("budgets_ok.toml", BUDGETS_OK.as_bytes());
+        write("budgets_bad.toml", BUDGETS_BAD.as_bytes());
+        write("budgets_typo.toml", BUDGETS_TYPO.as_bytes());
+        dir
+    })
+}
+
+struct Run {
+    stdout: String,
+    stderr: String,
+    code: i32,
+}
+
+fn prof(args: &[&str]) -> Run {
+    let out = Command::new(env!("CARGO_BIN_EXE_prof"))
+        .args(args)
+        .current_dir(fixtures())
+        .output()
+        .expect("запуск prof");
+    Run {
+        stdout: String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        code: out.status.code().unwrap_or(-1),
+    }
+}
+
+/// Сравнить с эталоном `tests/snapshots/<name>.txt`.
+fn snapshot(name: &str, actual: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("snapshots")
+        .join(format!("{name}.txt"));
+    if std::env::var_os("UPDATE_SNAPSHOTS").is_some() || !path.exists() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, actual).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(
+        expected == actual,
+        "вывод отличается от эталона {}\n--- ожидалось ---\n{expected}\n--- получено ---\n{actual}",
+        path.display()
+    );
+}
+
+fn ok(args: &[&str]) -> String {
+    let r = prof(args);
+    assert_eq!(r.code, 0, "prof {args:?}: {}\n{}", r.stderr, r.stdout);
+    r.stdout
+}
+
+#[test]
+fn info_text() {
+    snapshot("info", &ok(&["info", "base.prof"]));
+    let loss = ok(&["info", "loss.prof"]);
+    assert!(loss.contains("INCOMPLETE: 2000 events dropped"), "{loss}");
+}
+
+#[test]
+fn stats_text() {
+    snapshot("stats", &ok(&["stats", "base.prof", "--top", "8"]));
+    snapshot(
+        "stats_thread",
+        &ok(&[
+            "stats",
+            "base.prof",
+            "--thread",
+            "--top",
+            "3",
+            "--sort",
+            "total",
+        ]),
+    );
+    let win = ok(&["stats", "base.prof", "--range", "..100", "--top", "3"]);
+    assert!(win.contains("window 0.000 s .. 0.100 s"), "{win}");
+}
+
+#[test]
+fn hitches_text() {
+    snapshot(
+        "hitches",
+        &ok(&["hitches", "base.prof", "--budget-ms", "20", "--top", "2"]),
+    );
+    let none = ok(&["hitches", "loss.prof", "--top", "3"]);
+    assert!(
+        none.contains("0 hitch(es)") && none.contains("worst frames"),
+        "{none}"
+    );
+}
+
+#[test]
+fn find_text() {
+    snapshot(
+        "find",
+        &ok(&["find", "base.prof", "draw", "--group", "text", "--top", "3"]),
+    );
+    let sub = ok(&[
+        "find",
+        "base.prof",
+        "phase",
+        "--contains",
+        "--group",
+        "callsite",
+    ]);
+    assert!(sub.contains("3000 instance(s)"), "{sub}");
+    let none = ok(&["find", "base.prof", "nope"]);
+    assert!(none.contains("no zones match"), "{none}");
+}
+
+#[test]
+fn diff_text_and_exit_code() {
+    snapshot("diff", &ok(&["diff", "base.prof", "slow.prof"]));
+    let r = prof(&["diff", "base.prof", "slow.prof", "--fail-on-regression"]);
+    assert_eq!(r.code, 1);
+    let same = prof(&["diff", "base.prof", "base.prof", "--fail-on-regression"]);
+    assert_eq!(same.code, 0, "{}", same.stdout);
+    assert!(same.stdout.contains("regressions (0)"));
+}
+
+#[test]
+fn check_passes_and_fails() {
+    let pass = prof(&["check", "base.prof", "--budgets", "budgets_ok.toml"]);
+    assert_eq!(pass.code, 0, "{}", pass.stdout);
+    snapshot("check_ok", &pass.stdout);
+    let fail = prof(&[
+        "check",
+        "slow.prof",
+        "--budgets",
+        "budgets_bad.toml",
+        "--baseline",
+        "base.prof",
+    ]);
+    assert_eq!(fail.code, 1, "{}", fail.stdout);
+    snapshot("check_fail", &fail.stdout);
+    for rule in [
+        "frame.budget",
+        "zone.budget",
+        "zone.regression",
+        "frame.hitch",
+    ] {
+        assert!(fail.stdout.contains(rule), "{rule}");
+    }
+    // Бюджет по пути функции.
+    assert!(fail.stdout.contains("submit: mean"), "{}", fail.stdout);
+    // Регрессия без бюджетов — тоже Error (порог по умолчанию 10 %).
+    let reg = prof(&["check", "slow.prof", "--baseline", "base.prof"]);
+    assert_eq!(reg.code, 1, "{}", reg.stdout);
+    // Без бюджетов и базы синтетика чиста от Error.
+    assert_eq!(prof(&["check", "base.prof"]).code, 0);
+    // Потери: Warn без бюджета, Error при max_drop_pct.
+    let loss = prof(&["check", "loss.prof"]);
+    assert_eq!(loss.code, 0);
+    assert!(loss.stdout.contains("data.loss"));
+}
+
+#[test]
+fn check_formats() {
+    let args = [
+        "check",
+        "slow.prof",
+        "--budgets",
+        "budgets_bad.toml",
+        "--baseline",
+        "base.prof",
+    ];
+    let md = prof(&[&args[..], &["--format", "md"]].concat());
+    assert_eq!(md.code, 1);
+    snapshot("check_md", &md.stdout);
+    let junit = prof(&[&args[..], &["--format", "junit"]].concat());
+    assert_eq!(junit.code, 1);
+    snapshot("check_junit", &junit.stdout);
+    assert!(junit.stdout.contains("<failure message="));
+    let json = prof(&[&args[..], &["--json"]].concat());
+    assert_eq!(json.code, 1);
+    let v: Value = serde_json::from_str(&json.stdout).unwrap();
+    assert_eq!(v["ok"], Value::Bool(false));
+    assert!(v["errors"].as_u64().unwrap() >= 4);
+    let insights = v["report"]["insights"].as_array().unwrap();
+    assert!(
+        insights
+            .iter()
+            .any(|i| i["kind"] == "zone.regression" && i["severity"] == "error")
+    );
+    assert!(insights.iter().all(|i| i["evidence"].is_array()));
+}
+
+#[test]
+fn read_errors_exit_2() {
+    let missing = prof(&["info", "missing.prof"]);
+    assert_eq!(missing.code, 2);
+    assert!(missing.stderr.contains("missing.prof"));
+    let junk = prof(&["stats", "junk.prof"]);
+    assert_eq!(junk.code, 2);
+    assert!(
+        junk.stderr.contains("not a readable prof capture"),
+        "{}",
+        junk.stderr
+    );
+    let typo = prof(&["check", "base.prof", "--budgets", "budgets_typo.toml"]);
+    assert_eq!(typo.code, 2);
+    assert!(typo.stderr.contains("budjet_ms"), "{}", typo.stderr);
+    let base = prof(&["check", "base.prof", "--baseline", "missing.prof"]);
+    assert_eq!(base.code, 2);
+    let frame = prof(&["hitches", "base.prof", "--frame", "nope"]);
+    assert_eq!(frame.code, 2);
+    assert!(frame.stderr.contains("sets: frame"));
+    let range = prof(&["stats", "base.prof", "--range", "5..1"]);
+    assert_eq!(range.code, 2);
+    // Ошибка аргументов (clap) — тоже 2.
+    assert_eq!(prof(&["stats"]).code, 2);
+}
+
+#[test]
+fn json_outputs_parse() {
+    for args in [
+        vec!["info", "base.prof", "--json"],
+        vec!["stats", "base.prof", "--json", "--top", "5"],
+        vec!["stats", "base.prof", "--json", "--thread"],
+        vec!["hitches", "base.prof", "--json"],
+        vec!["find", "base.prof", "draw", "--json", "--group", "parent"],
+        vec!["diff", "base.prof", "slow.prof", "--json", "--all"],
+    ] {
+        let out = ok(&args);
+        let v: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        assert!(v.is_object(), "{args:?}");
+    }
+    let v: Value = serde_json::from_str(&ok(&["info", "base.prof", "--json"])).unwrap();
+    assert_eq!(v["zones"], 141_000);
+    assert_eq!(v["frame_sets"][0]["hitches"], 6);
+    assert_eq!(v["overhead"]["flagged"][0]["callsite"]["name"], "tiny");
+    let v: Value = serde_json::from_str(&ok(&["hitches", "base.prof", "--json"])).unwrap();
+    assert_eq!(v["hitch_count"], 6);
+    assert_eq!(
+        v["hitches"][0]["culprits"][0]["callsite"]["name"],
+        "narrowphase"
+    );
+    let v: Value =
+        serde_json::from_str(&ok(&["diff", "base.prof", "slow.prof", "--json"])).unwrap();
+    assert_eq!(v["metric"], "time_per_frame");
+    let names: Vec<&str> = v["regressions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["render", "draw"]);
+}
+
+#[test]
+fn export_chrome_writes_json() {
+    let out = ok(&["export-chrome", "base.prof", "trace.json"]);
+    assert!(out.starts_with("wrote trace.json"), "{out}");
+    let text = std::fs::read_to_string(fixtures().join("trace.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let events = v["traceEvents"].as_array().unwrap();
+    assert!(events.len() > 141_000);
+    assert!(events.iter().any(|e| e["ph"] == "C"), "графики");
+    // Форма SPEC.
+    let out = ok(&["export", "base.prof", "--chrome", "trace2.json"]);
+    assert!(out.starts_with("wrote trace2.json"));
+}
+
+/// Пример бюджетов из README читается (документация = реальность).
+#[test]
+fn readme_budgets_parse() {
+    let readme =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap();
+    let start = readme.find("```toml\n").expect("toml-блок в README") + "```toml\n".len();
+    let len = readme[start..].find("```").unwrap();
+    std::fs::write(
+        fixtures().join("readme_budgets.toml"),
+        &readme[start..start + len],
+    )
+    .unwrap();
+    let r = prof(&["check", "base.prof", "--budgets", "readme_budgets.toml"]);
+    assert_ne!(r.code, 2, "{}", r.stderr);
+    // Резервные секции [alloc]/[lock] — Info «не проверено».
+    assert!(
+        r.stdout.contains("alloc.churn") && r.stdout.contains("lock.hotspot"),
+        "{}",
+        r.stdout
+    );
+}

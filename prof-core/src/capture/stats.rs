@@ -1,14 +1,21 @@
 //! Статистика колсайтов: count / total / self / min / max / перцентили.
 //!
-//! Перцентили — по компактной лог-линейной гистограмме (8 подкорзин на
-//! октаву, относительная ошибка ≤ 6.25 %), а не по сортировке всех
-//! длительностей: память на колсайт постоянна (2 КиБ), вставка и удаление
-//! — O(1), поэтому статистика всей истории ведётся инкрементально.
+//! Перцентили — по компактной лог-линейной гистограмме (16 подкорзин на
+//! октаву: ширина корзины ≤ 1/16 её нижней границы, середина корзины
+//! ошибается не больше чем на 3.125 % — в пределах 4.5 % SPEC §5.2), а не
+//! по сортировке всех длительностей: память на колсайт постоянна
+//! (≈ 3.8 КиБ, выделяется при первом значении), вставка и удаление —
+//! O(1), поэтому статистика всей истории ведётся инкрементально. Точные
+//! перцентили окна — `analysis::quantile_exact` по выборке.
+//!
+//! Среднее и стандартное отклонение — точные: накопитель хранит сумму
+//! длительностей и сумму квадратов в `u128` (переполнение невозможно на
+//! любых реальных захватах), удаление вычитает точно.
 
 use crate::location::LocationId;
 
 /// Подкорзин на октаву (степень двойки).
-const SUB_BITS: u32 = 3;
+const SUB_BITS: u32 = 4;
 const SUB: usize = 1 << SUB_BITS;
 /// Значения `< LINEAR` лежат в корзине, равной значению.
 const LINEAR: u64 = 2 * SUB as u64;
@@ -159,6 +166,79 @@ impl Histogram {
                 (low, width, c)
             })
     }
+
+    /// Несколько квантилей за один проход (`qs` в любом порядке; ответ —
+    /// в порядке `qs`). Монотонно: `q1 <= q2` ⇒ результат не меньше.
+    #[must_use]
+    pub fn quantiles(&self, qs: &[f64]) -> Vec<u64> {
+        qs.iter().map(|&q| self.quantile(q)).collect()
+    }
+
+    /// Значений в `[lo, hi]` по корзинам: корзина считается целиком, если её
+    /// середина попадает в интервал (для выбора диапазона на гистограмме
+    /// «найти зону»; точный счёт — по экземплярам).
+    #[must_use]
+    pub fn count_between(&self, lo: u64, hi: u64) -> u64 {
+        self.buckets()
+            .filter(|&(low, width, _)| {
+                let mid = low + (width - 1) / 2;
+                mid >= lo && mid <= hi
+            })
+            .map(|(_, _, c)| u64::from(c))
+            .sum()
+    }
+
+    /// Прибавить все значения другой гистограммы.
+    pub fn merge(&mut self, other: &Self) {
+        if other.total == 0 {
+            return;
+        }
+        if self.counts.is_empty() {
+            self.counts.resize(BUCKETS, 0);
+        }
+        for (a, &b) in self.counts.iter_mut().zip(&other.counts) {
+            *a = a.saturating_add(b);
+        }
+        self.total += other.total;
+    }
+
+    /// Приближённые среднее и стандартное отклонение по серединам корзин
+    /// (ошибка ≤ 3.125 % на значение). `(0, 0)` для пустой.
+    #[must_use]
+    pub fn approx_mean_stddev(&self) -> (f64, f64) {
+        if self.total == 0 {
+            return (0.0, 0.0);
+        }
+        let n = self.total as f64;
+        let (mut s, mut s2) = (0.0f64, 0.0f64);
+        for (low, width, c) in self.buckets() {
+            let mid = low as f64 + (width - 1) as f64 / 2.0;
+            s += mid * f64::from(c);
+            s2 += mid * mid * f64::from(c);
+        }
+        let mean = s / n;
+        (mean, (s2 / n - mean * mean).max(0.0).sqrt())
+    }
+}
+
+/// Стандартное отклонение (генеральное) по `n`, `Σx`, `Σx²`.
+#[inline]
+pub(crate) fn stddev_from_sums(n: u64, sum: u128, sum_sq: u128) -> u64 {
+    if n < 2 {
+        return 0;
+    }
+    // Точно в целых, пока влезает: n²·σ² = n·Σx² − (Σx)² (без потери
+    // точности при σ ≪ среднего); иначе — в f64.
+    let exact = u128::from(n)
+        .checked_mul(sum_sq)
+        .zip(sum.checked_mul(sum))
+        .map(|(a, b)| a.saturating_sub(b) as f64 / (n as f64 * n as f64));
+    let var = exact.unwrap_or_else(|| {
+        let n = n as f64;
+        let mean = sum as f64 / n;
+        (sum_sq as f64 / n - mean * mean).max(0.0)
+    });
+    var.sqrt().round() as u64
 }
 
 /// Сводка по колсайту.
@@ -186,10 +266,14 @@ pub struct ScopeStats {
     pub max_ns: u64,
     /// Медиана.
     pub p50_ns: u64,
+    /// 90-й перцентиль.
+    pub p90_ns: u64,
     /// 95-й перцентиль.
     pub p95_ns: u64,
     /// 99-й перцентиль.
     pub p99_ns: u64,
+    /// Стандартное отклонение полной длительности вхождения (точное).
+    pub stddev_ns: u64,
 }
 
 impl ScopeStats {
@@ -215,6 +299,10 @@ pub(crate) struct Acc {
     pub max: u64,
     /// Точные min/max потеряны (удалялись значения) — брать из гистограммы.
     pub approx_minmax: bool,
+    /// Сумма полных длительностей (для среднего и отклонения).
+    pub sum: u128,
+    /// Сумма квадратов полных длительностей.
+    pub sum_sq: u128,
     pub hist: Histogram,
 }
 
@@ -226,6 +314,8 @@ impl Acc {
         self.min = u64::MAX;
         self.max = 0;
         self.approx_minmax = false;
+        self.sum = 0;
+        self.sum_sq = 0;
         self.hist.clear();
     }
 
@@ -240,6 +330,9 @@ impl Acc {
         self.self_ns = self.self_ns.saturating_add(self_ns);
         self.min = self.min.min(duration);
         self.max = self.max.max(duration);
+        let d = u128::from(duration);
+        self.sum = self.sum.saturating_add(d);
+        self.sum_sq = self.sum_sq.saturating_add(d * d);
         self.hist.add(duration);
     }
 
@@ -248,6 +341,9 @@ impl Acc {
         self.count = self.count.saturating_sub(1);
         self.total = self.total.saturating_sub(total);
         self.self_ns = self.self_ns.saturating_sub(self_ns);
+        let d = u128::from(duration);
+        self.sum = self.sum.saturating_sub(d);
+        self.sum_sq = self.sum_sq.saturating_sub(d * d);
         self.hist.remove(duration);
         self.approx_minmax = true;
     }
@@ -267,8 +363,10 @@ impl Acc {
             min_ns: min,
             max_ns: max,
             p50_ns: clamp(self.hist.quantile(0.50)),
+            p90_ns: clamp(self.hist.quantile(0.90)),
             p95_ns: clamp(self.hist.quantile(0.95)),
             p99_ns: clamp(self.hist.quantile(0.99)),
+            stddev_ns: stddev_from_sums(self.count, self.sum, self.sum_sq),
         }
     }
 }
@@ -396,12 +494,64 @@ mod tests {
         }
         let p50 = h.quantile(0.5) as f64;
         let p99 = h.quantile(0.99) as f64;
-        assert!((p50 / 5_000_000.0 - 1.0).abs() < 0.07, "{p50}");
-        assert!((p99 / 9_900_000.0 - 1.0).abs() < 0.07, "{p99}");
+        assert!((p50 / 5_000_000.0 - 1.0).abs() < 0.045, "{p50}");
+        assert!((p99 / 9_900_000.0 - 1.0).abs() < 0.045, "{p99}");
         for v in 1..=10_000u64 {
             h.remove(v * 1000);
         }
         assert!(h.is_empty());
         assert_eq!(h.quantile(0.5), 0);
+    }
+
+    #[test]
+    fn bucket_midpoint_error_is_within_spec() {
+        // Для любого значения середина его корзины отличается не больше
+        // чем на 1/32 (SPEC §5.2 требует ≤ 4.5 %).
+        let mut v = 1u64;
+        while v < u64::MAX / 3 {
+            for x in [v, v + v / 3, v + v / 2, v * 2 - 1] {
+                let (low, width) = bucket_bounds(bucket_of(x));
+                let mid = low + (width - 1) / 2;
+                let err = (mid as f64 - x as f64).abs() / x as f64;
+                assert!(err <= 1.0 / 32.0 + 1e-12, "x={x} mid={mid} err={err}");
+            }
+            v *= 3;
+        }
+    }
+
+    #[test]
+    fn merge_mean_and_between() {
+        let mut a = Histogram::new();
+        let mut b = Histogram::new();
+        for v in 1..=100u64 {
+            a.add(v * 100);
+            b.add(v * 100 + 50_000);
+        }
+        a.merge(&b);
+        assert_eq!(a.len(), 200);
+        let (mean, sd) = a.approx_mean_stddev();
+        assert!((mean / 30_050.0 - 1.0).abs() < 0.035, "{mean}");
+        assert!(sd > 20_000.0 && sd < 30_000.0, "{sd}");
+        assert_eq!(a.count_between(0, 20_000), 100);
+        assert_eq!(
+            a.quantiles(&[0.0, 1.0]),
+            vec![a.quantile(0.0), a.quantile(1.0)]
+        );
+        a.merge(&Histogram::new());
+        assert_eq!(a.len(), 200);
+    }
+
+    #[test]
+    fn stddev_is_exact_after_removals() {
+        let mut acc = Acc::default();
+        acc.reset();
+        for v in [10u64, 20, 30, 1000] {
+            acc.add(v, v, v);
+        }
+        acc.remove(1000, 1000, 1000);
+        let s = acc.to_stats(LocationId::from_raw(1));
+        // Генеральное σ для {10, 20, 30} = √(200/3) ≈ 8.165.
+        assert_eq!(s.stddev_ns, 8);
+        assert_eq!(s.count, 3);
     }
 }

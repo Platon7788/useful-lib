@@ -1,0 +1,10 @@
+base base.prof -> new slow.prof; metric: time per frame; significant = |delta| > 3.0 sigma, > 1.00 us and > 10 %
+frames 'frame': mean 17.0 ms -> 17.0 ms (+10.7 us), p95 16.7 ms -> 16.7 ms, p99 16.7 ms -> 16.7 ms, hitches 6 -> 6
+
+regressions (2)
+  name       base      new     delta      rel       z  calls  verdict
+  render  4.85 ms  6.35 ms  +1.50 ms  +31.0 %   561.7     +0  REGRESSION
+  draw    3.00 ms  4.50 ms  +1.50 ms  +50.1 %  1058.3     +0  REGRESSION
+
+improvements (0)
+  (none)

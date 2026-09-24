@@ -1,8 +1,8 @@
 //! Сырые записи кольца потока и их перекодирование в wire-блоки.
 //!
 //! Это граница между «передним краем» записи и остальным ядром: любой
-//! писатель (безопасный `Profiler` или будущий `prof-fast` с `unsafe`
-//! TLS) кладёт в кольцо ([`crate::ring`]) записи этой раскладки, а
+//! писатель (безопасный `Profiler` или быстрый передний край `prof-fast`,
+//! фича `fast`) кладёт в кольцо ([`crate::ring`]) записи этой раскладки, а
 //! [`Transcoder`] превращает их в блоки формата §3 ([`crate::format`]).
 //! Раскладка внутренняя для процесса и не сохраняется в файлы.
 //!
@@ -28,6 +28,9 @@
 //! | `ANNOTATION` | — | колсайт | тик конца, цвет, длина, текст |
 
 use crate::format::{BlockMeta, BlockWriter, Level, MAX_BLOCK_BYTES, ZoneValue, color_of};
+use std::collections::HashMap;
+
+use crate::control::ControlRecord;
 use crate::location::LocationId;
 
 /// Начало зоны.
@@ -143,6 +146,26 @@ pub trait BlockSink {
 }
 
 /// Перекодировщик одного потока ОС: сырые записи → wire-блоки ≤ 60 КиБ.
+///
+/// # Фильтр коротких зон (SPEC §4.6)
+///
+/// [`Transcoder::set_min_zone_ticks`] включает фильтр: пара `BEGIN`/`END`
+/// **без детей и без приписок** (текст, число, цвет после начала), короче
+/// порога, не попадает в поток, а учитывается агрегатом
+/// [`crate::control::kind::FILTERED_ZONES`] (число, сумма и максимум
+/// длительностей по колсайту; пишется при [`Transcoder::flush`]).
+/// Фильтр работает здесь, при перекодировании: горячий путь не платит
+/// ничего, но и не экономит — кольцо, потери и стоимость записи те же,
+/// меньше становятся поток, файл и `Capture`. Начало зоны придерживается,
+/// пока не станет ясно, лист ли она и коротка ли; следующая запись
+/// (или выход потока) выпускает его — порядок записей не меняется.
+/// Время отброшенных листьев остаётся в собственном времени родителя.
+///
+/// # Перепись колсайтов
+///
+/// [`Transcoder::set_census`] включает подсчёт завершённых зон и их
+/// суммарной длительности по колсайтам ([`Transcoder::take_census`]) —
+/// основа авто-приглушения шумных колсайтов (`control::AutoMute`).
 #[derive(Debug)]
 pub struct Transcoder {
     stream_id: u32,
@@ -151,6 +174,113 @@ pub struct Transcoder {
     open: bool,
     text: Vec<u8>,
     dropped_before: u64,
+    min_zone_ticks: u64,
+    /// Придержанное начало зоны (фильтр коротких зон).
+    pending: Option<Pending>,
+    pending_text: Vec<u8>,
+    /// Отброшенные фильтром зоны по колсайтам (индекс — сырой id).
+    filtered: Accs,
+    /// Всего отброшено фильтром за жизнь перекодировщика.
+    filtered_count: u64,
+    census: Option<Census>,
+}
+
+/// Придержанное начало зоны.
+#[derive(Copy, Clone, Debug)]
+struct Pending {
+    tick: u64,
+    id: u32,
+    depth: u16,
+    text: bool,
+}
+
+/// Число, сумма и максимум длительностей зон колсайта.
+#[derive(Copy, Clone, Debug, Default)]
+struct ZoneAcc {
+    count: u64,
+    total: u64,
+    max: u64,
+}
+
+/// Плотная таблица: id колсайтов плотные с единицы, поиск — индекс.
+const DENSE_IDS: usize = 1 << 16;
+
+/// Агрегаты зон по колсайтам: плотная таблица для первых 65 536 id,
+/// карта — для остальных (испорченный id не раздувает память).
+#[derive(Debug, Default)]
+struct Accs {
+    dense: Vec<ZoneAcc>,
+    sparse: HashMap<u32, ZoneAcc>,
+    touched: Vec<u32>,
+}
+
+impl Accs {
+    fn slot(&mut self, id: u32) -> &mut ZoneAcc {
+        let index = id as usize;
+        if index < DENSE_IDS {
+            if index >= self.dense.len() {
+                self.dense.resize(index + 1, ZoneAcc::default());
+            }
+            &mut self.dense[index]
+        } else {
+            self.sparse.entry(id).or_default()
+        }
+    }
+
+    /// Учесть зону колсайта `id` длительностью `ticks`.
+    fn add(&mut self, id: u32, ticks: u64) {
+        let a = self.slot(id);
+        let fresh = a.count == 0;
+        a.count += 1;
+        a.total = a.total.saturating_add(ticks);
+        a.max = a.max.max(ticks);
+        if fresh {
+            self.touched.push(id);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.touched.is_empty()
+    }
+
+    /// Отдать накопленное (в порядке первого появления) и обнулить.
+    fn drain(&mut self, mut f: impl FnMut(u32, ZoneAcc)) {
+        let touched = std::mem::take(&mut self.touched);
+        for &id in &touched {
+            let a = std::mem::take(self.slot(id));
+            f(id, a);
+        }
+        self.sparse.clear();
+        // Буфер списка — обратно, без аллокации в следующий раз.
+        self.touched = touched;
+        self.touched.clear();
+    }
+}
+
+/// Перепись завершённых зон по колсайтам.
+#[derive(Debug, Default)]
+struct Census {
+    acc: Accs,
+    /// Открытые зоны по глубине: `(колсайт, тик начала)`, 0 — неизвестна.
+    open: Vec<(u32, u64)>,
+}
+
+impl Census {
+    fn begin(&mut self, depth: u16, id: u32, tick: u64) {
+        let depth = usize::from(depth);
+        self.open.resize(depth, (0, 0));
+        self.open.push((id, tick));
+    }
+
+    fn end(&mut self, depth: u16, tick: u64) {
+        let depth = usize::from(depth);
+        if let Some(&(id, start)) = self.open.get(depth) {
+            if id != 0 {
+                self.acc.add(id, tick.saturating_sub(start));
+            }
+            self.open.truncate(depth);
+        }
+    }
 }
 
 /// Запас под самую длинную запись, чтобы блок не превысил лимит.
@@ -167,6 +297,12 @@ impl Transcoder {
             open: false,
             text: Vec::new(),
             dropped_before: 0,
+            min_zone_ticks: 0,
+            pending: None,
+            pending_text: Vec::new(),
+            filtered: Accs::default(),
+            filtered_count: 0,
+            census: None,
         }
     }
 
@@ -189,9 +325,46 @@ impl Transcoder {
         self.dropped_before += events;
     }
 
+    /// Порог фильтра коротких зон, тики (0 — фильтра нет). См. описание
+    /// типа.
+    pub fn set_min_zone_ticks(&mut self, ticks: u64) {
+        self.min_zone_ticks = ticks;
+    }
+
+    /// Порог фильтра коротких зон, тики.
+    #[inline]
+    #[must_use]
+    pub fn min_zone_ticks(&self) -> u64 {
+        self.min_zone_ticks
+    }
+
+    /// Зон, отброшенных фильтром коротких зон за жизнь перекодировщика.
+    #[inline]
+    #[must_use]
+    pub fn filtered_zones(&self) -> u64 {
+        self.filtered_count
+    }
+
+    /// Включить или выключить перепись колсайтов.
+    pub fn set_census(&mut self, on: bool) {
+        match (on, self.census.is_some()) {
+            (true, false) => self.census = Some(Census::default()),
+            (false, true) => self.census = None,
+            _ => {}
+        }
+    }
+
+    /// Забрать перепись с прошлого вызова: `f(колсайт, зон, сумма тиков)`.
+    pub fn take_census(&mut self, mut f: impl FnMut(LocationId, u64, u64)) {
+        if let Some(c) = &mut self.census {
+            c.acc
+                .drain(|id, a| f(LocationId::from_raw(id), a.count, a.total));
+        }
+    }
+
     fn ensure(&mut self, sink: &mut dyn BlockSink) {
         if self.open && self.writer.len() + HEADROOM > MAX_BLOCK_BYTES {
-            self.flush(sink);
+            self.close_block(sink);
         }
         if !self.open {
             let buf = sink.buffer();
@@ -202,8 +375,7 @@ impl Transcoder {
         }
     }
 
-    /// Закрыть текущий блок (если открыт) и отдать его.
-    pub fn flush(&mut self, sink: &mut dyn BlockSink) {
+    fn close_block(&mut self, sink: &mut dyn BlockSink) {
         if self.open {
             self.open = false;
             let (bytes, meta) = self.writer.finish_with_meta();
@@ -211,8 +383,53 @@ impl Transcoder {
         }
     }
 
+    /// Выпустить придержанное начало зоны.
+    fn release_pending(&mut self, sink: &mut dyn BlockSink) {
+        if let Some(p) = self.pending.take() {
+            self.ensure(sink);
+            let id = LocationId::from_raw(p.id);
+            if p.text {
+                let text = crate::format::utf8_prefix(&self.pending_text);
+                self.writer.zone_begin_text(p.tick, id, text);
+            } else {
+                self.writer.zone_begin(p.tick, id);
+            }
+        }
+    }
+
+    /// Записать агрегаты отброшенных фильтром зон.
+    fn write_filtered(&mut self, sink: &mut dyn BlockSink) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        let mut records = Vec::new();
+        self.filtered.drain(|id, a| {
+            records.push(ControlRecord::FilteredZones {
+                callsite: LocationId::from_raw(id),
+                count: a.count,
+                total_ticks: a.total,
+                max_ticks: a.max,
+            });
+        });
+        for record in records {
+            let (kind, payload) = record.encode();
+            self.ensure(sink);
+            self.writer.raw(kind, &payload);
+        }
+    }
+
+    /// Закрыть текущий блок (если открыт) и отдать его. Агрегаты
+    /// отброшенных фильтром зон пишутся перед закрытием; придержанное
+    /// начало зоны остаётся ждать своего конца.
+    pub fn flush(&mut self, sink: &mut dyn BlockSink) {
+        self.write_filtered(sink);
+        self.close_block(sink);
+    }
+
     /// Отметить завершение потока (запись `ThreadExit`).
     pub fn thread_exit(&mut self, sink: &mut dyn BlockSink) {
+        self.release_pending(sink);
+        self.write_filtered(sink);
         self.ensure(sink);
         self.writer.thread_exit(self.stream_id);
     }
@@ -240,12 +457,57 @@ impl Transcoder {
                 break;
             }
             let tick = words.at(i + 1);
+            i = end;
+            // Перепись и фильтр коротких зон — до записи.
+            match h.kind {
+                BEGIN | BEGIN_TEXT => {
+                    if let Some(c) = &mut self.census {
+                        c.begin(h.aux, h.id, tick);
+                    }
+                    // Ребёнок начался — начало родителя больше не держим.
+                    self.release_pending(sink);
+                    if self.min_zone_ticks > 0 {
+                        self.pending = Some(Pending {
+                            tick,
+                            id: h.id,
+                            depth: h.aux,
+                            text: h.kind == BEGIN_TEXT,
+                        });
+                        if h.kind == BEGIN_TEXT {
+                            let text = read_bytes(&mut self.text, words, end - h.len + 1, end);
+                            self.pending_text.clear();
+                            self.pending_text.extend_from_slice(text);
+                        }
+                        continue;
+                    }
+                }
+                END => {
+                    if let Some(c) = &mut self.census {
+                        c.end(h.aux, tick);
+                    }
+                    if let Some(p) = self.pending
+                        && p.depth == h.aux
+                        && h.id & END_UNTERMINATED == 0
+                    {
+                        let ticks = tick.saturating_sub(p.tick);
+                        if ticks < self.min_zone_ticks {
+                            self.pending = None;
+                            self.filtered.add(p.id, ticks);
+                            self.filtered_count += 1;
+                            continue;
+                        }
+                    }
+                    self.release_pending(sink);
+                }
+                _ => self.release_pending(sink),
+            }
             self.ensure(sink);
+            let start = end - h.len - 1;
             let id = LocationId::from_raw(h.id);
             match h.kind {
                 BEGIN => self.writer.zone_begin(tick, id),
                 BEGIN_TEXT => {
-                    let text = read_text(&mut self.text, words, i + 2, end);
+                    let text = read_text(&mut self.text, words, start + 2, end);
                     self.writer.zone_begin_text(tick, id, text);
                 }
                 END => self.writer.zone_end(tick, h.id & END_UNTERMINATED != 0),
@@ -253,24 +515,24 @@ impl Transcoder {
                 FRAME_START => self.writer.frame_start(tick, id),
                 FRAME_END => self.writer.frame_end(tick, id),
                 PLOT | COUNTER if h.len >= 2 => {
-                    let value = f64::from_bits(words.at(i + 2));
+                    let value = f64::from_bits(words.at(start + 2));
                     self.writer.plot(tick, id, value, h.kind == COUNTER);
                 }
                 MESSAGE if h.len >= 2 => {
-                    let color = color_of(words.at(i + 2) as u32);
-                    let text = read_text(&mut self.text, words, i + 3, end);
+                    let color = color_of(words.at(start + 2) as u32);
+                    let text = read_text(&mut self.text, words, start + 3, end);
                     self.writer
                         .message(tick, Level::from_u8(h.aux as u8), color, id, text);
                 }
                 GAP if h.len >= 3 => {
-                    let events = words.at(i + 2);
-                    let from_tick = words.at(i + 3);
+                    let events = words.at(start + 2);
+                    let from_tick = words.at(start + 3);
                     self.writer
                         .gap(self.stream_id, from_tick, tick, events, h.aux);
                 }
                 EXT => {
                     let kind = u8::try_from(h.aux).unwrap_or(0xFF);
-                    let bytes = read_bytes(&mut self.text, words, i + 2, end);
+                    let bytes = read_bytes(&mut self.text, words, start + 2, end);
                     if h.id & 1 != 0 {
                         self.writer.raw_timed(kind, tick, bytes);
                     } else {
@@ -278,24 +540,23 @@ impl Transcoder {
                     }
                 }
                 ZONE_TEXT => {
-                    let text = read_text(&mut self.text, words, i + 2, end);
+                    let text = read_text(&mut self.text, words, start + 2, end);
                     self.writer.zone_text(text);
                 }
                 ZONE_VALUE if h.len >= 2 => {
-                    if let Some(value) = ZoneValue::from_raw(h.id as u8, words.at(i + 2)) {
+                    if let Some(value) = ZoneValue::from_raw(h.id as u8, words.at(start + 2)) {
                         self.writer.zone_value(value);
                     }
                 }
                 ZONE_COLOR => self.writer.zone_color(h.id),
                 ANNOTATION if h.len >= 3 => {
-                    let end_tick = words.at(i + 2);
-                    let color = color_of(words.at(i + 3) as u32);
-                    let text = read_text(&mut self.text, words, i + 4, end);
+                    let end_tick = words.at(start + 2);
+                    let color = color_of(words.at(start + 3) as u32);
+                    let text = read_text(&mut self.text, words, start + 4, end);
                     self.writer.annotation(tick, end_tick, color, text);
                 }
                 _ => {}
             }
-            i = end;
         }
         i - from
     }
@@ -406,5 +667,133 @@ mod tests {
                 unterminated: true
             }
         );
+    }
+
+    fn records(out: &Out) -> Vec<Record<'_>> {
+        out.0
+            .iter()
+            .flat_map(|(_, b)| BlockReader::new(b).unwrap().map(Result::unwrap))
+            .collect()
+    }
+
+    #[test]
+    fn short_leaf_zones_are_filtered_and_accounted() {
+        let text = "t";
+        let words = [
+            header(BEGIN, 1, 0, 1), // родитель: 100..200, дети — не лист
+            100,
+            header(BEGIN, 1, 1, 2), // короткий лист: 5 тиков — выброшен
+            110,
+            header(END, 1, 1, 0),
+            115,
+            header(BEGIN_TEXT, 3, 1, 3), // короткий с текстом — выброшен
+            120,
+            text.len() as u64,
+            u64::from(b't'),
+            header(END, 1, 1, 0),
+            121,
+            header(BEGIN, 1, 1, 2), // длинный лист: 50 тиков — остаётся
+            130,
+            header(END, 1, 1, 0),
+            180,
+            header(BEGIN, 1, 1, 4), // короткий, но с припиской — остаётся
+            181,
+            header(ZONE_COLOR, 1, 1, 0xFF),
+            181,
+            header(END, 1, 1, 0),
+            182,
+            header(END, 1, 0, 0),
+            200,
+        ];
+        let mut t = Transcoder::new(1);
+        t.set_min_zone_ticks(10);
+        let mut out = Out(Vec::new());
+        // По записи за вызов: придержанное начало переживает границы.
+        let mut at = 0;
+        while at < words.len() {
+            let len = ((words[at] >> 8) & 0xFF) as usize + 1;
+            t.transcode(&words[..], at, at + len, &mut out);
+            at += len;
+        }
+        t.flush(&mut out);
+        let recs = records(&out);
+        let begins: Vec<u32> = recs
+            .iter()
+            .filter_map(|r| match r {
+                Record::ZoneBegin { callsite, .. } => Some(callsite.raw()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(begins, vec![1, 2, 4]);
+        let ends = recs
+            .iter()
+            .filter(|r| matches!(r, Record::ZoneEnd { .. }))
+            .count();
+        assert_eq!(ends, 3, "пары не рвутся");
+        let filtered: Vec<_> = recs.iter().filter_map(ControlRecord::from_record).collect();
+        assert_eq!(
+            filtered,
+            vec![
+                ControlRecord::FilteredZones {
+                    callsite: LocationId::from_raw(2),
+                    count: 1,
+                    total_ticks: 5,
+                    max_ticks: 5,
+                },
+                ControlRecord::FilteredZones {
+                    callsite: LocationId::from_raw(3),
+                    count: 1,
+                    total_ticks: 1,
+                    max_ticks: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_begin_is_released_at_thread_exit() {
+        let words = [header(BEGIN, 1, 0, 7), 10];
+        let mut t = Transcoder::new(1);
+        t.set_min_zone_ticks(100);
+        let mut out = Out(Vec::new());
+        t.transcode(&words[..], 0, 2, &mut out);
+        t.flush(&mut out);
+        assert!(records(&out).is_empty(), "начало придержано");
+        t.thread_exit(&mut out);
+        t.flush(&mut out);
+        let recs = records(&out);
+        assert!(matches!(recs[0], Record::ZoneBegin { tick: 10, .. }));
+        assert!(matches!(recs[1], Record::ThreadExit { .. }));
+    }
+
+    #[test]
+    fn census_counts_completed_zones_per_callsite() {
+        let words = [
+            header(BEGIN, 1, 0, 1),
+            0,
+            header(BEGIN, 1, 1, 2),
+            10,
+            header(END, 1, 1, 0),
+            14,
+            header(BEGIN, 1, 1, 2),
+            20,
+            header(END, 1, 1, 0),
+            26,
+            header(END, 1, 0, 0),
+            40,
+            header(END, 1, 0, 0), // лишний конец — не учитывается
+            41,
+        ];
+        let mut t = Transcoder::new(1);
+        t.set_census(true);
+        let mut out = Out(Vec::new());
+        t.transcode(&words[..], 0, words.len(), &mut out);
+        let mut got = Vec::new();
+        t.take_census(|id, n, ticks| got.push((id.raw(), n, ticks)));
+        got.sort_unstable();
+        assert_eq!(got, vec![(1, 1, 40), (2, 2, 10)]);
+        let mut again = 0;
+        t.take_census(|_, _, _| again += 1);
+        assert_eq!(again, 0, "перепись забрана");
     }
 }

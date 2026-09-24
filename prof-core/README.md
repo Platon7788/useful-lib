@@ -59,7 +59,7 @@ guard. Enabled: a TSC read and two relaxed + one release store into the
 thread's own ring; arguments are formatted straight into the ring.
 
 **Threads and memory.** Every OS thread writes into its own SPSC ring
-(`ring::ThreadRing`, `Box<[AtomicU64]>`, 256 KiB by default). The
+(`ring::ThreadRing`, one `Arc<[AtomicU64]>`, 256 KiB by default). The
 collector reads the published part of *every* ring at any time: the tail of
 an idle or exited thread is never lost. Rings come from a budget
 (`memory_budget`, 64 MiB, shared with sink backlogs); under pressure a new
@@ -85,6 +85,41 @@ a file without the footer still loads).
 living across `.await` on a single-threaded executor — the zone would then
 cover the wait and unrelated tasks. Use `#[profile]` on the `async fn` or
 the `tracing` adapter (feature `tracing`) — both record one zone per poll.
+
+**Fast front-end (feature `fast`).** Flip one feature and the installed
+profiler records through the `prof-fast` lane: no `RefCell`, no binding
+lookup, no bounds checks, `rdtsc` directly. Rings, the collector, the stream
+format and analysis are unchanged; this crate stays
+`forbid(unsafe_code)` — the audited `unsafe` lives in `prof-fast` (miri,
+loom). `ProfilerBuilder::fast_path(false)` opts out at run time,
+`Profiler::uses_fast_path()` tells which path records. Numbers: SPEC §14
+«Фаза 1b — итог».
+
+**Recording volume (SPEC §4.6).** Every callsite has a state — on, off or
+sampled 1-in-N — checked with one more relaxed load after the callsite id
+(process-wide, like the callsite interner):
+
+```rust
+use prof_core::{AutoMute, CallsiteState, Profiler, set_callsite_state_by_name};
+
+let profiler = Profiler::builder()
+    .min_zone_ns(200)            // leaf zones < 200 ns → FilteredZones aggregate, not the stream
+    .auto_mute(AutoMute::default()) // > 1 M calls/s and cheap → sampled, reported in the stream
+    .on_demand(true)             // record only while a sink (viewer, file, Collector) is attached
+    .build();
+set_callsite_state_by_name("alloc*", CallsiteState::Off);        // now and future callsites
+set_callsite_state_by_name("parse::token", CallsiteState::Sampled(64));
+# prof_core::clear_callsite_rules();
+# drop(profiler);
+```
+
+`min_zone_ns` works in the collector while transcoding: the hot path costs
+the same, the stream, file and `Capture` shrink, and the dropped leaves are
+counted per callsite (`FilteredZones`: count, total, max). Auto-mute counts
+zones per callsite in the collector too. State changes, filter settings
+and filtered aggregates are service records in the stream
+(`control::ControlRecord`, kinds `0x67`–`0x69`), and a late sink gets the
+current states in its prelude — captures are self-describing.
 
 ## Read
 
@@ -119,11 +154,58 @@ sum of any run of zones in O(64) (chunked prefix sums), `retain_since` /
 `enforce(Retention)` drop old zones with `drain`, and a long outer zone
 crossing the cut keeps its self time while its old children are freed.
 Statistics: count, total (recursion counted once), self, min, max,
-p50/p95/p99 (log histogram, ≤ 6.25 % error), per thread, per frame. The
+p50/p90/p95/p99 (log histogram, 16 buckets per octave, ≤ 3.125 % error;
+`Capture::history_histogram` gives any quantile), exact stddev, per thread,
+per frame. The
 whole-history call tree is maintained incrementally at ingest and
 retention. Frame sets are continuous (`FrameMark`) or discontinuous
 (`FrameStart`/`FrameEnd`); plots carry `PlotDef` (units, style, color);
 annotations, app info and clock calibration pairs are kept too.
+
+## Analyze
+
+`analysis` and `insights` (SPEC §5–§6) are plain functions over a
+`Capture` — the viewer runs them on a background thread, the `prof` CLI
+(`prof-cli`) and CI call them directly.
+
+```rust
+use prof_core::analysis::synth::{SynthConfig, synth_capture};
+use prof_core::analysis::{
+    CompareOptions, FindQuery, FrameOptions, ZoneMatcher, analyze_frames, compare, find_zones,
+};
+use prof_core::insights::{self, Budgets, FrameBudget};
+
+// Deterministic synthetic game loop: 600 frames, a hitch every 97th frame.
+let capture = synth_capture(&SynthConfig::default());
+let frames = capture.main_frames().unwrap();
+let fa = analyze_frames(&capture, frames, &FrameOptions { budget_ns: Some(20_000_000), ..Default::default() });
+assert_eq!(fa.hitches.len(), 6);                        // > budget or > 2 × rolling median
+let culprit = fa.hitches[0].culprits[0].location;       // self time above its median
+assert_eq!(capture.location(culprit).unwrap().name, "narrowphase");
+
+let draws = find_zones(&capture, &FindQuery::new(ZoneMatcher::Name("draw".into())));
+assert_eq!(draws.hits.len(), 600 * 20);                 // exact p50/p99, groups, navigation
+
+let slower = synth_capture(&SynthConfig { seed: 7, slow: vec![("draw".into(), 1.5)], ..Default::default() });
+let diff = compare(&capture, &slower, &CompareOptions::default());
+assert!(diff.regressions().any(|r| r.key.name == "draw")); // bootstrap noise, 3σ, 10 %
+
+let mut budgets = Budgets::default();
+budgets.frame.insert("main".into(), FrameBudget { max_ms: Some(20.0), ..Default::default() });
+let report = insights::run(&slower, &budgets, Some(&capture));
+assert!(report.has_errors());                            // frame.budget, zone.regression
+```
+
+| Module | What |
+|---|---|
+| `analysis::analyze_frames` | frame distribution (exact median/p90/p95/p99, jitter), hitches (budget or `k ×` rolling median, `k = 2`, 120 frames), worst frames, per-hitch culprits |
+| `analysis::FrameTable`, `per_frame_stats` | sparse callsite × frame table: calls, self and inclusive time per frame |
+| `analysis::thread_usage`, `thread_stats` | busy/idle per thread (prefix sums, `O(log n)`), stats per thread |
+| `analysis::find_zones` | all instances of a callsite / name / substring: exact summary, log and linear histograms, groups by thread/parent/text, next/prev, longest |
+| `analysis::overhead`, `data_loss` | instrumentation cost from the calibrated pair cost (`StreamInfo::zone_pair_ns`), flagged callsites; drops, `Gap` records (`Capture::gaps`), lost blocks |
+| `analysis::compare` | two captures matched by `(name, file, function)`: Δ time per frame or per call, bootstrap / Welch noise, symmetric significance |
+| `analysis::synth` | deterministic synthetic captures written through the real wire format (tests, benches) |
+| `insights::run`, `Rule`, `Budgets` | rules `frame.hitch`, `frame.budget`, `zone.budget`, `zone.regression`, `overhead.*`, `data.loss`, `thread.idle_main`, `zone.noisy`; reserved `alloc.*`, `lock.*`, `thread.starved`; `Report` with evidence links |
 
 ## Stream format and files
 
@@ -149,6 +231,8 @@ dump (golden tests in `tests/golden/`). `export::write_chrome_trace`
 | `compress` | yes     | lz4 segments in files (`lz4_flex`, safe mode) |
 | `chrome`   | yes     | `export::write_chrome_trace` |
 | `tracing`  | no      | `tracing::ProfLayer`: spans → zones, fields → zone text, events → messages |
+| `serde`    | no      | `Deserialize` for `insights::Budgets` (TOML in `prof-cli`), `Serialize` for `insights::Report` |
+| `fast`     | no      | The installed profiler records through `prof-fast` (thread-local lane without `RefCell`, unchecked ring stores, raw `rdtsc`; all `unsafe` lives there). Same macros, API and stream |
 
 ## Verification
 
@@ -158,7 +242,8 @@ cargo test -p prof-core --no-default-features
 RUSTFLAGS="--cfg loom" cargo test -p prof-core --test loom --release
 cargo test -p prof-core --release --test stress -- --ignored --nocapture
 cargo +nightly fuzz run decode_block    # also decode_stream, load_capture (prof-core/fuzz)
-cargo bench -p prof-core
+cargo bench -p prof-core                           # recording (scope) + analysis on 1M/10M zones
+cargo test -p prof-cli                              # the `prof` CLI: golden outputs, exit codes
 ```
 
 ## Not here

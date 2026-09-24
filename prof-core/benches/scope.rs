@@ -1,6 +1,11 @@
 //! Бенчмарки записи и анализа: `cargo bench -p prof-core [--no-default-features
 //! --features enabled]` (без `tsc` — часы `Instant`).
 //!
+//! Быстрый путь `prof-fast` (Фаза 1b): `cargo bench -p prof-core --features
+//! fast`. Тот же бинарь с `PROF_FAST_PATH=0` пишет безопасным путём —
+//! сравнение двух передних краёв без пересборки (в конце прогона печатается,
+//! какой путь мерили).
+//!
 //! Запись идёт в установленный профайлер с фоновым коллектором (1 мс):
 //! перекодирование в wire-формат идёт в потоке `prof-collector`, а не в
 //! замере. Синков нет — слитые блоки выбрасываются. Кольцо потока — 16 МиБ
@@ -9,15 +14,20 @@
 //!
 //! # Пороги (SPEC §1.4; x86-64, release)
 //!
-//! | Бенч | Порог | Фаза 0 |
-//! |---|---|---|
-//! | `scope_disabled` | ≤ 1 нс | 1,4 нс |
-//! | `scope_enabled` (1 поток, TSC) | ≤ 25 нс (цель 20) | 17,9 нс |
-//! | `scope_enabled` (1 поток, `Instant`) | ≤ 60 нс | 53 нс |
-//! | `scope_enabled_text` (≤ 32 байт) | ≤ 45 нс | — |
-//! | `plot`, `frame_mark` | ≤ 15 нс | — |
-//! | `transcode_1m_records` | ≥ 50 млн записей/с | — |
-//! | `capture_window_query` (10 млн зон) | ≤ 1 мс | 3,8 мкс |
+//! | Бенч | Порог | Фаза 0 | Фаза 1b: безопасный / `fast` |
+//! |---|---|---|---|
+//! | `scope_disabled` | ≤ 1 нс | 1,4 нс | < 0,01 / < 0,01 нс (одна загрузка и ветка; ниже разрешения divan, см. `baseline_empty`) |
+//! | `scope_enabled` (1 поток, TSC) | ≤ 25 нс (цель 20; `fast` — 10–15) | 17,9 нс | 17–18 / 12,7–13,9 нс |
+//! | `scope_enabled` (8 / 32 потока, медиана) | — | 35 / 67 нс | 19–32 / 21–23 нс; 32–34 / 21–24 нс |
+//! | `scope_enabled` (1 поток, `Instant`) | ≤ 60 нс | 53 нс | — |
+//! | `scope_enabled_text` (≤ 32 байт) | ≤ 45 нс | — | 31–32 / 39–43 нс |
+//! | `plot`, `frame_mark` | ≤ 15 нс | — | 8,6–9,8 и 7,1–7,6 / 8,6–9,8 и 7,5–8,6 нс |
+//! | `transcode_1m_records` | ≥ 50 млн записей/с | — | — |
+//! | `capture_window_query` (10 млн зон) | ≤ 1 мс | 3,8 мкс | — |
+//!
+//! Пол пары зон на этой машине (i7-11700) — два `rdtsc`, 11,1–12,3 нс
+//! (`cargo bench -p prof-fast` → `tsc_pair`); быстрый путь добавляет к нему
+//! ≈ 1–1,5 нс.
 //!
 //! Регрессия больше 10 % относительно прошлого прогона — повод
 //! разбираться (SPEC §11). На 8/32 потоках коллектор один: при записи
@@ -40,8 +50,13 @@ fn main() {
     global().shutdown();
     let stats = global().recorder_stats();
     eprintln!(
-        "часы: {:?}; потеряно событий: {} (0 — все замеры на пути записи)",
+        "часы: {:?}; путь записи: {}; потеряно событий: {} (0 — все замеры на пути записи)",
         global().stream_info().clock,
+        if stats.fast_path {
+            "prof-fast"
+        } else {
+            "безопасный prof-core"
+        },
         stats.dropped_events
     );
 }
@@ -49,10 +64,13 @@ fn main() {
 fn global() -> &'static Profiler {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
+        // `PROF_FAST_PATH=0` — безопасный путь даже с фичей `fast`.
+        let fast = std::env::var("PROF_FAST_PATH").map_or(true, |v| v != "0");
         let p = Profiler::builder()
             .clock(ClockSource::default())
             .memory_budget(1 << 30)
             .ring_bytes(16 << 20)
+            .fast_path(fast)
             .background_collector()
             .build();
         let _ = install(p);
@@ -73,6 +91,12 @@ fn report_drops(name: &str) {
 }
 
 // ── Запись ──────────────────────────────────────────────────────────────
+
+/// Пол измерения: пустое тело с тем же `black_box` (накладные divan).
+#[divan::bench]
+fn baseline_empty(b: Bencher) {
+    b.bench(|| black_box(()));
+}
 
 #[divan::bench]
 fn scope_disabled(b: Bencher) {
@@ -105,7 +129,7 @@ fn scope_enabled_arg(b: Bencher) {
     report_drops("scope_enabled_arg");
 }
 
-#[divan::bench(sample_size = 2000)]
+#[divan::bench(threads = [1, 8, 32], sample_size = 2000)]
 fn scope_enabled_text(b: Bencher) {
     global().set_enabled(true);
     b.bench(|| {

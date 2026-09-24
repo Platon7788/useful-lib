@@ -34,12 +34,22 @@ compress = ["dep:lz4_flex"]
 chrome   = []
 # `tracing_subscriber::Layer`: спаны → зоны, события → сообщения.
 tracing  = ["dep:tracing-core", "dep:tracing-subscriber"]
+# Быстрый передний край `prof-fast` для установленного профайлера (макросы
+# и его методы): полоса потока без `RefCell`, запись без проверок границ,
+# прямой `rdtsc`. Весь `unsafe` — в prof-fast, этот крейт остаётся
+# `forbid(unsafe_code)`. Поток и API те же — переключается одной фичей.
+fast     = ["dep:prof-fast"]
+# serde для `insights::Budgets` (Deserialize, TOML в prof-cli) и отчётов
+# `insights::Report` (Serialize, `prof check --json`).
+serde    = ["dep:serde"]
 
 [dependencies]
 foldhash           = { workspace = true }
 lz4_flex           = { version = "0.13", optional = true, default-features = false, features = ["safe-encode", "safe-decode", "checked-decode"] }
 prof-core-macros   = { path = "../prof-core-macros", optional = true }
+prof-fast          = { path = "../prof-fast", optional = true }
 quanta             = { version = "0.12", optional = true, default-features = false }
+serde              = { workspace = true, optional = true }
 # Id потока ОС для `DefThread` (внутри — вызов ОС, наружу безопасный API).
 thread-id          = "5"
 tracing-core       = { version = "0.1.33", optional = true }
@@ -57,6 +67,10 @@ tracing-subscriber = { version = "0.3.19", default-features = false, features = 
 
 [[bench]]
 name    = "scope"
+harness = false
+
+[[bench]]
+name    = "analysis"
 harness = false
 
 [lints.rust]

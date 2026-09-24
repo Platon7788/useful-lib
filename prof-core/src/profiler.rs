@@ -3,7 +3,7 @@
 //! # Устройство
 //!
 //! Каждый поток ОС пишет **сырые записи** ([`crate::raw`]) в собственное
-//! SPSC-кольцо ([`crate::ring`]) на `Box<[AtomicU64]>`. Запись события —
+//! SPSC-кольцо ([`crate::ring`]) на `Arc<[AtomicU64]>`. Запись события —
 //! пара `Relaxed`-сохранений и одно `Release`-сохранение головы; на x86 это
 //! обычные `mov`, без блокировок и без `unsafe`. Коллектор (фоновый поток
 //! `prof-collector` или [`Profiler::drain_now`] / [`Profiler::sync`])
@@ -19,8 +19,30 @@
 //! отстал) — событие теряется и считается; при возобновлении в поток
 //! пишется `Gap`. Потерянное начало зоны не записывает и её конец — пары
 //! не рвутся.
+//!
+//! # Быстрый передний край (фича `fast`)
+//!
+//! С фичей `fast` **установленный** профайлер ([`install`]) пишет через
+//! полосу потока `prof-fast`: `thread_local!` без `RefCell` и без списка
+//! привязок, запись в кольцо без проверок границ, прямой `rdtsc`. Кольцо,
+//! раскладка сырых записей, коллектор и поток — те же; все записи
+//! установленного профайлера на потоке (зоны, текст, графики, сообщения,
+//! расширения) идут в одно кольцо, так что порядок и глубина согласованы.
+//! Остальные профайлеры (тесты, изоляция) пишут прежним безопасным путём.
+//! Если поток писал в профайлер до его установки, его кольцо и глубина
+//! открытых зон переходят в полосу без разрыва потока.
+//!
+//! # Управление объёмом (§4.6)
+//!
+//! Состояние колсайта ([`crate::control`]: вкл / выкл / выборка 1/N)
+//! проверяется одной загрузкой после id колсайта; фильтр коротких зон
+//! ([`ProfilerConfig::min_zone_ns`]) и авто-приглушение
+//! ([`ProfilerConfig::auto_mute`]) работают в коллекторе; режим «по
+//! требованию» ([`ProfilerConfig::on_demand`]) держит запись выключенной,
+//! пока нет ни одного синка.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt::{self, Display, Write as _};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -29,6 +51,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::clock::{Clock, ClockSource};
+use crate::control::{self, AutoMute, CallsiteState, ControlRecord, MutedCallsite, StateReason};
 use crate::format::{
     BlockWriter, ClockKind, Level, MAX_ARG_BYTES, MAX_BLOCK_BYTES, MAX_MESSAGE_BYTES, PlotDef,
     StreamInfo, ZoneValue, wire_color,
@@ -38,6 +61,39 @@ use crate::raw::{self, Transcoder};
 use crate::ring::{Budget, RingReader, RingWriter, ThreadRing};
 use crate::sink::{Sink, SinkId};
 use crate::snapshot::{Snapshot, ThreadDef};
+
+#[cfg(all(feature = "fast", not(loom)))]
+use prof_fast::lane as fast;
+
+// Сырые записи быстрого пути — те же, что у ядра: расхождение не
+// соберётся.
+#[cfg(all(feature = "fast", not(loom)))]
+const _: () = {
+    assert!(prof_fast::raw::BEGIN == raw::BEGIN);
+    assert!(prof_fast::raw::END == raw::END);
+    assert!(prof_fast::raw::GAP == raw::GAP);
+    assert!(prof_fast::raw::END_UNTERMINATED == raw::END_UNTERMINATED);
+    assert!(prof_fast::raw::GAP_WORDS == GAP_WORDS);
+    assert!(prof_fast::raw::header(7, 1, 2, 3) == raw::header(7, 1, 2, 3));
+};
+
+/// Выполнить тело на полосе записи профайлера: полоса `prof-fast` для
+/// установленного профайлера с фичей `fast`, иначе безопасная привязка.
+/// Тело раскрывается для обоих типов полосы (методы [`LaneOps`]).
+macro_rules! with_lane {
+    ($profiler:expr, |$b:ident| $body:expr) => {{
+        let profiler: &Profiler = $profiler;
+        #[cfg(all(feature = "fast", not(loom)))]
+        let result = if profiler.fast_route() {
+            with_fast_lane(profiler, |$b: &mut prof_fast::LaneRef<'_>| $body)
+        } else {
+            with_binding(profiler, |$b: &mut Binding| $body)
+        };
+        #[cfg(not(all(feature = "fast", not(loom))))]
+        let result = with_binding(profiler, |$b: &mut Binding| $body);
+        result
+    }};
+}
 
 /// Кольцо потока по умолчанию (256 КиБ = 32 Ki слов, §4.3).
 pub const DEFAULT_RING_BYTES: usize = 256 << 10;
@@ -79,8 +135,24 @@ pub struct ProfilerConfig {
     /// вручную ([`Profiler::drain_now`], [`crate::Collector::update`]).
     pub collector_interval: Option<Duration>,
     /// Измерить накладные расходы пары begin/end при создании
-    /// (`StreamInfo::zone_pair_ns`, ~2 мс).
+    /// (`StreamInfo::zone_pair_ns`, ~2 мс). С фичей `fast` меряется быстрый
+    /// путь (если часы — TSC).
     pub calibrate_overhead: bool,
+    /// Фильтр коротких зон (§4.6): листовые зоны короче порога не попадают
+    /// в поток, а учитываются агрегатом `FilteredZones`. Работает при
+    /// перекодировании в коллекторе — горячий путь не дешевеет, меньше
+    /// становятся поток, файл и `Capture`. 0 — фильтра нет.
+    pub min_zone_ns: u64,
+    /// Авто-приглушение шумных колсайтов (`None` — выключено, по
+    /// умолчанию).
+    pub auto_mute: Option<AutoMute>,
+    /// Режим «по требованию» (как on-demand в Tracy): запись идёт, только
+    /// пока подключён хотя бы один синк (вьюер, файл, `Collector`).
+    pub on_demand: bool,
+    /// Установленный профайлер пишет быстрым путём `prof-fast` (есть только
+    /// с фичей `fast`; по умолчанию да). `false` — безопасным путём даже с
+    /// фичей (сравнение, отладка).
+    pub fast_path: bool,
 }
 
 impl Default for ProfilerConfig {
@@ -96,6 +168,10 @@ impl Default for ProfilerConfig {
             app_info: String::new(),
             collector_interval: None,
             calibrate_overhead: false,
+            min_zone_ns: 0,
+            auto_mute: None,
+            on_demand: false,
+            fast_path: true,
         }
     }
 }
@@ -187,6 +263,31 @@ impl ProfilerBuilder {
         self
     }
 
+    /// Фильтр коротких зон, нс ([`ProfilerConfig::min_zone_ns`]).
+    pub fn min_zone_ns(mut self, ns: u64) -> Self {
+        self.config.min_zone_ns = ns;
+        self
+    }
+
+    /// Авто-приглушение шумных колсайтов ([`AutoMute`]).
+    pub fn auto_mute(mut self, config: AutoMute) -> Self {
+        self.config.auto_mute = Some(config);
+        self
+    }
+
+    /// Режим «по требованию» ([`ProfilerConfig::on_demand`]).
+    pub fn on_demand(mut self, on: bool) -> Self {
+        self.config.on_demand = on;
+        self
+    }
+
+    /// Быстрый путь `prof-fast` для установленного профайлера
+    /// ([`ProfilerConfig::fast_path`]).
+    pub fn fast_path(mut self, on: bool) -> Self {
+        self.config.fast_path = on;
+        self
+    }
+
     /// Настройки.
     #[must_use]
     pub fn config(&self) -> &ProfilerConfig {
@@ -224,16 +325,28 @@ pub struct RecorderStats {
     pub overcommitted_rings: usize,
     /// Всего потеряно событий за жизнь профайлера.
     pub dropped_events: u64,
+    /// Зон, выброшенных фильтром `min_zone_ns` (учтены агрегатом
+    /// `FilteredZones`).
+    pub filtered_zones: u64,
+    /// Колсайтов, приглушённых авто-приглушением (в процессе).
+    pub muted_callsites: usize,
+    /// Установленный профайлер пишет быстрым путём `prof-fast`.
+    pub fast_path: bool,
 }
 
 static NEXT_PROFILER: AtomicU64 = AtomicU64::new(1);
 static NEXT_THREAD: AtomicU32 = AtomicU32::new(1);
 
 /// Быстрый флаг макросов на своей кэш-линии: читают все потоки на каждом
-/// колсайте, пишут только `set_enabled`/`install`.
+/// колсайте, пишут только `set_enabled`/`install`/синки в режиме «по
+/// требованию».
 #[repr(align(64))]
 struct Armed(AtomicBool);
 static ARMED: Armed = Armed(AtomicBool::new(false));
+/// Установленный профайлер пишет быстрым путём (фича `fast`): макросам не
+/// нужно разыменовывать профайлер, чтобы это узнать.
+#[cfg(all(feature = "fast", not(loom)))]
+static FAST_ROUTE: AtomicBool = AtomicBool::new(false);
 static INSTALL: Mutex<()> = Mutex::new(());
 static GLOBAL: OnceLock<Profiler> = OnceLock::new();
 
@@ -242,8 +355,12 @@ static GLOBAL: OnceLock<Profiler> = OnceLock::new();
 #[derive(Debug)]
 struct Hot {
     id: u64,
+    /// Действующее включение: запрошено и (не «по требованию» или есть
+    /// синк).
     enabled: AtomicBool,
     clock: Clock,
+    /// Этот профайлер пишет быстрым путём (установлен, фича `fast`).
+    fast: AtomicBool,
 }
 
 /// Кольцо потока с его именем.
@@ -255,10 +372,29 @@ struct RingEntry {
     name: Mutex<Arc<str>>,
 }
 
+/// Настройки записи, меняемые на ходу (§4.6).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+struct Settings {
+    min_zone_ns: u64,
+    auto_mute: Option<AutoMute>,
+    on_demand: bool,
+}
+
+impl Settings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 struct Shared {
     hot: Hot,
     info: Arc<StreamInfo>,
     installed: AtomicBool,
+    /// Запись запрошена ([`Profiler::set_enabled`]).
+    requested: AtomicBool,
+    /// Быстрый путь разрешён настройкой ([`ProfilerConfig::fast_path`]).
+    #[cfg_attr(not(all(feature = "fast", not(loom))), allow(dead_code))]
+    fast_allowed: bool,
     budget: Arc<Budget>,
     ring_words: usize,
     min_ring_words: usize,
@@ -267,12 +403,20 @@ struct Shared {
     /// Потери, уже учтённые коллектором (производитель считает только
     /// в своём кольце — без общего счётчика на горячем пути).
     dropped_total: AtomicU64,
+    /// Зоны, выброшенные фильтром `min_zone_ns`.
+    filtered_total: AtomicU64,
     /// Кольца, зарегистрированные писателями и ещё не подхваченные
     /// коллектором.
     new_rings: Mutex<Vec<Arc<RingEntry>>>,
     app_info: Mutex<Vec<String>>,
+    settings: Mutex<Settings>,
+    /// Растёт при каждом изменении `settings` (коллектор сверяет без
+    /// блокировки).
+    settings_gen: AtomicU64,
     consumer: Mutex<Consumer>,
     sinks: Mutex<SinkSet>,
+    /// Синков сейчас (для режима «по требованию» без блокировки синков).
+    sink_count: AtomicUsize,
     collector: Mutex<Option<CollectorThread>>,
 }
 
@@ -298,6 +442,14 @@ struct Consumer {
     last_calib: Option<Instant>,
     threads: Arc<[ThreadDef]>,
     threads_dirty: bool,
+    /// Номер журнала состояний колсайтов, до которого всё записано.
+    control_sent: u64,
+    /// Применённые настройки и их поколение.
+    settings: Settings,
+    settings_seen: u64,
+    /// Перепись колсайтов текущего окна авто-приглушения.
+    census: HashMap<u32, (u64, u64)>,
+    census_since: Option<Instant>,
     /// Слив для [`Profiler::drain_now`].
     snapshot: Snapshot,
 }
@@ -307,6 +459,7 @@ struct RingState {
     reader: RingReader,
     transcoder: Transcoder,
     dropped_seen: u64,
+    filtered_seen: u64,
     announced: Option<Arc<str>>,
     /// Поток завершён и слит целиком (`ThreadExit` записан).
     done: bool,
@@ -382,7 +535,7 @@ impl Profiler {
         info.app_version = config.app_version.clone().into();
         info.app_info = config.app_info.clone().into();
         if config.calibrate_overhead {
-            info.zone_pair_ns = calibrate(config.clock);
+            info.zone_pair_ns = calibrate(config.clock, config.fast_path);
         }
         let ring_words = (config.ring_bytes / 8)
             .max(crate::ring::MIN_RING_WORDS)
@@ -391,23 +544,35 @@ impl Profiler {
             .max(crate::ring::MIN_RING_WORDS)
             .next_power_of_two()
             .min(ring_words);
+        let settings = Settings {
+            min_zone_ns: config.min_zone_ns,
+            auto_mute: config.auto_mute,
+            on_demand: config.on_demand,
+        };
         let profiler = Self {
             shared: Arc::new(Shared {
                 hot: Hot {
                     id: NEXT_PROFILER.fetch_add(1, Ordering::Relaxed),
-                    enabled: AtomicBool::new(config.enabled),
+                    // Без синков «по требованию» не пишет.
+                    enabled: AtomicBool::new(config.enabled && !config.on_demand),
                     clock,
+                    fast: AtomicBool::new(false),
                 },
                 info: Arc::new(info),
                 installed: AtomicBool::new(false),
+                requested: AtomicBool::new(config.enabled),
+                fast_allowed: config.fast_path,
                 budget: Arc::new(Budget::new(config.memory_budget)),
                 ring_words,
                 min_ring_words,
                 reduced_rings: AtomicUsize::new(0),
                 threads: AtomicUsize::new(0),
                 dropped_total: AtomicU64::new(0),
+                filtered_total: AtomicU64::new(0),
                 new_rings: Mutex::new(Vec::new()),
                 app_info: Mutex::new(Vec::new()),
+                settings: Mutex::new(settings),
+                settings_gen: AtomicU64::new(1),
                 consumer: Mutex::new(Consumer {
                     rings: Vec::new(),
                     callsites_sent: 0,
@@ -418,12 +583,18 @@ impl Profiler {
                     last_calib: None,
                     threads: Arc::from([]),
                     threads_dirty: false,
+                    control_sent: control::log_end(),
+                    settings: Settings::default(),
+                    settings_seen: 0,
+                    census: HashMap::new(),
+                    census_since: None,
                     snapshot: Snapshot::new(),
                 }),
                 sinks: Mutex::new(SinkSet {
                     next_id: 1,
                     list: Vec::new(),
                 }),
+                sink_count: AtomicUsize::new(0),
                 collector: Mutex::new(None),
             }),
         };
@@ -461,32 +632,39 @@ impl Profiler {
         &self.shared.budget
     }
 
-    /// Пишет ли профайлер события.
+    /// Пишет ли профайлер события сейчас: запись запрошена
+    /// ([`Profiler::set_enabled`]) и — в режиме «по требованию» — есть
+    /// хотя бы один синк.
     #[inline]
     #[must_use]
     pub fn is_enabled(&self) -> bool {
         self.shared.hot.enabled.load(Ordering::Relaxed)
     }
 
+    /// Запрошена ли запись ([`Profiler::set_enabled`]), независимо от
+    /// режима «по требованию».
+    #[must_use]
+    pub fn is_enabled_requested(&self) -> bool {
+        self.shared.requested.load(Ordering::Relaxed)
+    }
+
     /// Включить или выключить запись.
     ///
     /// Уже открытая зона всё равно закроется. Для установленного
-    /// ([`install`]) профайлера переключает и быстрый флаг макросов.
+    /// ([`install`]) профайлера переключает и быстрый флаг макросов. В
+    /// режиме «по требованию» запись фактически идёт, только пока есть
+    /// синк.
     pub fn set_enabled(&self, on: bool) {
         let _gate = install_lock();
-        let installed = self.shared.installed.load(Ordering::Relaxed);
-        if on {
-            self.shared.hot.enabled.store(true, Ordering::Release);
-            if installed {
-                ARMED.0.store(true, Ordering::Release);
-            }
-        } else {
-            // Сначала гасим флаг макросов, потом свой.
-            if installed {
-                ARMED.0.store(false, Ordering::Release);
-            }
-            self.shared.hot.enabled.store(false, Ordering::Release);
-        }
+        self.shared.requested.store(on, Ordering::Relaxed);
+        self.shared.update_armed();
+    }
+
+    /// Пишет ли установленный профайлер быстрым путём `prof-fast`.
+    #[inline]
+    #[must_use]
+    pub fn uses_fast_path(&self) -> bool {
+        self.shared.hot.fast.load(Ordering::Relaxed)
     }
 
     /// Сдвинуть ручные часы. `false` на реальных.
@@ -520,6 +698,9 @@ impl Profiler {
             reduced_rings: s.reduced_rings.load(Ordering::Relaxed),
             overcommitted_rings: s.budget.overcommitted(),
             dropped_events: self.pending_dropped(),
+            filtered_zones: s.filtered_total.load(Ordering::Relaxed),
+            muted_callsites: control::muted_callsites().len(),
+            fast_path: self.uses_fast_path(),
         }
     }
 
@@ -547,6 +728,81 @@ impl Profiler {
     /// Оформление графика колсайта `id` (единицы, стиль, цвет).
     pub fn define_plot(&self, id: LocationId, def: PlotDef) {
         location::define_plot(id, def);
+    }
+
+    // ── Управление объёмом (§4.6) ───────────────────────────────────────
+
+    /// Изменить настройки записи (коллектор применит их при следующем
+    /// сливе и запишет в поток `RecordingConfig`).
+    fn update_settings(&self, f: impl FnOnce(&mut Settings)) {
+        let s = &self.shared;
+        {
+            let mut settings = lock(&s.settings);
+            f(&mut settings);
+        }
+        s.settings_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Порог фильтра коротких зон, нс ([`ProfilerConfig::min_zone_ns`];
+    /// 0 — выключить).
+    pub fn set_min_zone_ns(&self, ns: u64) {
+        self.update_settings(|s| s.min_zone_ns = ns);
+    }
+
+    /// Порог фильтра коротких зон, нс.
+    #[must_use]
+    pub fn min_zone_ns(&self) -> u64 {
+        lock(&self.shared.settings).min_zone_ns
+    }
+
+    /// Включить (`Some`) или выключить авто-приглушение шумных колсайтов.
+    pub fn set_auto_mute(&self, config: Option<AutoMute>) {
+        self.update_settings(|s| s.auto_mute = config);
+    }
+
+    /// Настройки авто-приглушения.
+    #[must_use]
+    pub fn auto_mute(&self) -> Option<AutoMute> {
+        lock(&self.shared.settings).auto_mute
+    }
+
+    /// Режим «по требованию»: писать, только пока есть синк.
+    pub fn set_on_demand(&self, on: bool) {
+        let _gate = install_lock();
+        self.update_settings(|s| s.on_demand = on);
+        self.shared.update_armed();
+    }
+
+    /// Включён ли режим «по требованию».
+    #[must_use]
+    pub fn is_on_demand(&self) -> bool {
+        lock(&self.shared.settings).on_demand
+    }
+
+    /// Состояние колсайта `id` ([`crate::control::set_callsite_state`];
+    /// действует на все профайлеры процесса, как интернер колсайтов).
+    pub fn set_callsite_state(&self, id: LocationId, state: CallsiteState) {
+        control::set_callsite_state(id, state);
+    }
+
+    /// Состояние колсайтов по маске имени
+    /// ([`crate::control::set_callsite_state_by_name`]). Возвращает число
+    /// уже известных подошедших колсайтов.
+    #[allow(clippy::must_use_candidate)]
+    pub fn set_callsite_state_by_name(&self, pattern: &str, state: CallsiteState) -> usize {
+        control::set_callsite_state_by_name(pattern, state)
+    }
+
+    /// Состояние колсайта `id`.
+    #[must_use]
+    pub fn callsite_state(&self, id: LocationId) -> CallsiteState {
+        control::callsite_state(id)
+    }
+
+    /// Колсайты, приглушённые авто-приглушением.
+    #[must_use]
+    pub fn muted_callsites(&self) -> Vec<MutedCallsite> {
+        control::muted_callsites()
     }
 
     // ── Зоны ────────────────────────────────────────────────────────────
@@ -617,15 +873,52 @@ impl Profiler {
         self.end(token.depth);
     }
 
+    /// Пишет ли этот профайлер быстрым путём (установлен, фича `fast`).
+    #[inline(always)]
+    fn fast_route(&self) -> bool {
+        #[cfg(all(feature = "fast", not(loom)))]
+        {
+            self.shared.hot.fast.load(Ordering::Relaxed)
+        }
+        #[cfg(not(all(feature = "fast", not(loom))))]
+        {
+            false
+        }
+    }
+
     /// Начало зоны без проверки `enabled` (макросы уже проверили
-    /// [`is_armed`]).
+    /// [`is_armed`]). Учитывает состояние колсайта (§4.6).
     #[doc(hidden)]
     #[inline]
     pub fn begin(&self, id: LocationId) -> Guard<'_> {
+        let state = control::raw_state(id);
+        if state != 0 {
+            return self.begin_controlled(id, state);
+        }
+        self.begin_sampled(id, 0)
+    }
+
+    /// Колсайт не во «вкл»: выключен — ничего, выборка — 1 из N.
+    #[cold]
+    #[inline(never)]
+    fn begin_controlled(&self, id: LocationId, state: u16) -> Guard<'_> {
+        match CallsiteState::from_raw(state) {
+            CallsiteState::Off => Guard::disabled(),
+            CallsiteState::On => self.begin_sampled(id, 0),
+            CallsiteState::Sampled(n) => self.begin_sampled(id, n),
+        }
+    }
+
+    #[inline(always)]
+    fn begin_sampled(&self, id: LocationId, sample: u16) -> Guard<'_> {
+        #[cfg(all(feature = "fast", not(loom)))]
+        if self.fast_route() {
+            return fast_guard(fast_open(Some(self), id, sample));
+        }
         let clock = &self.shared.hot.clock;
         let depth = with_binding(self, |b| {
             let depth = b.depth;
-            if depth == u16::MAX {
+            if depth == u16::MAX || !b.sample(sample) {
                 return None;
             }
             let time = clock.now();
@@ -637,11 +930,7 @@ impl Profiler {
             Some(depth)
         });
         match depth {
-            Some(depth) => Guard {
-                profiler: Some(self),
-                depth,
-                _unsend: PhantomData,
-            },
+            Some(depth) => Guard::safe(self, depth),
             None => Guard::disabled(),
         }
     }
@@ -649,14 +938,21 @@ impl Profiler {
     #[inline]
     #[doc(hidden)]
     pub fn begin_arg(&self, id: LocationId, arg: &dyn Display) -> Guard<'_> {
+        let sample = match CallsiteState::from_raw(control::raw_state(id)) {
+            CallsiteState::Off => return Guard::disabled(),
+            CallsiteState::On => 0,
+            CallsiteState::Sampled(n) => n,
+        };
         let clock = &self.shared.hot.clock;
-        let depth = with_binding(self, |b| {
-            let depth = b.depth;
-            if depth == u16::MAX {
+        let fast = self.fast_route();
+        let depth = with_lane!(self, |b| {
+            let depth = b.depth();
+            if depth == u16::MAX || !b.sample(sample) {
                 return None;
             }
             let time = clock.now();
-            if !b.push_text(
+            if !push_text(
+                b,
                 raw::BEGIN_TEXT,
                 depth,
                 id.raw(),
@@ -667,21 +963,31 @@ impl Profiler {
             ) {
                 return None;
             }
-            b.depth = depth + 1;
+            b.set_depth(depth + 1);
             Some(depth)
         });
         match depth {
-            Some(depth) => Guard {
-                profiler: Some(self),
-                depth,
-                _unsend: PhantomData,
-            },
+            Some(depth) if fast => Guard::fast(depth),
+            Some(depth) => Guard::safe(self, depth),
             None => Guard::disabled(),
         }
     }
 
-    #[inline]
+    /// Конец зоны. Не встраивается: `drop` гарда остаётся крошечным и
+    /// встраивается сам — у выключенного гарда он сворачивается в ничто, а
+    /// у быстрого это один вызов `prof_fast::lane::zone_end`.
+    #[inline(never)]
     fn end(&self, depth: u16) {
+        #[cfg(all(feature = "fast", not(loom)))]
+        if self.fast_route() {
+            // Зона могла открыться безопасным путём до установки: первая
+            // запись полосы перенесёт кольцо и глубину.
+            if fast::state() == fast::State::Unbound {
+                self.bind_fast();
+            }
+            fast::zone_end(depth);
+            return;
+        }
         let clock = &self.shared.hot.clock;
         let time = clock.now();
         with_binding(self, |b| {
@@ -724,8 +1030,9 @@ impl Profiler {
     }
 
     /// Применить к зоне глубины `depth` (гард) или к верхней (`None`).
-    fn top_matches(b: &Binding, depth: Option<u16>) -> bool {
-        b.depth > 0 && depth.is_none_or(|d| d + 1 == b.depth)
+    fn top_matches<L: LaneOps + ?Sized>(b: &L, depth: Option<u16>) -> bool {
+        let top = b.depth();
+        top > 0 && depth.is_none_or(|d| d + 1 == top)
     }
 
     fn zone_text_at(&self, depth: Option<u16>, text: &dyn Display) {
@@ -733,14 +1040,16 @@ impl Profiler {
             return;
         }
         let clock = &self.shared.hot.clock;
-        with_binding(self, |b| {
+        with_lane!(self, |b| {
             if !Self::top_matches(b, depth) {
                 return None;
             }
             let time = clock.now();
-            b.push_text(
+            let d = b.depth() - 1;
+            push_text(
+                b,
                 raw::ZONE_TEXT,
-                b.depth - 1,
+                d,
                 0,
                 time,
                 &[],
@@ -756,14 +1065,15 @@ impl Profiler {
             return;
         }
         let clock = &self.shared.hot.clock;
-        with_binding(self, |b| {
+        with_lane!(self, |b| {
             if !Self::top_matches(b, depth) {
                 return None;
             }
             let time = clock.now();
             let (tag, bits) = value.to_raw();
-            let d = b.depth - 1;
-            b.push_words(
+            let d = b.depth() - 1;
+            push_words(
+                b,
                 &[
                     raw::header(raw::ZONE_VALUE, 2, d, u32::from(tag)),
                     time,
@@ -780,12 +1090,12 @@ impl Profiler {
             return;
         }
         let clock = &self.shared.hot.clock;
-        with_binding(self, |b| {
+        with_lane!(self, |b| {
             if !Self::top_matches(b, depth) {
                 return None;
             }
             let time = clock.now();
-            let d = b.depth - 1;
+            let d = b.depth() - 1;
             b.push2(
                 raw::header(raw::ZONE_COLOR, 1, d, rgb & 0x00FF_FFFF),
                 time,
@@ -798,10 +1108,17 @@ impl Profiler {
     // ── Отметки ─────────────────────────────────────────────────────────
 
     fn mark(&self, kind: u8, id: LocationId) {
-        if !self.is_enabled() {
+        // Выборка кадры не прореживает (границы кадров), «выкл» — глушит.
+        if !self.is_enabled() || control::raw_state(id) == 1 {
             return;
         }
         let clock = &self.shared.hot.clock;
+        #[cfg(all(feature = "fast", not(loom)))]
+        if self.fast_route() {
+            let time = clock.now();
+            self.fast_write(&[raw::header(kind, 1, 0, id.raw()), time], time);
+            return;
+        }
         with_binding(self, |b| {
             let time = clock.now();
             b.push2(raw::header(kind, 1, 0, id.raw()), time, time)
@@ -851,13 +1168,23 @@ impl Profiler {
     }
 
     fn value(&self, kind: u8, id: LocationId, value: f64) {
-        if !self.is_enabled() {
+        // Выборка графики и счётчики не прореживает (сумма приростов),
+        // «выкл» — глушит.
+        if !self.is_enabled() || control::raw_state(id) == 1 {
             return;
         }
         let clock = &self.shared.hot.clock;
+        #[cfg(all(feature = "fast", not(loom)))]
+        if self.fast_route() {
+            let time = clock.now();
+            let words = [raw::header(kind, 2, 0, id.raw()), time, value.to_bits()];
+            self.fast_write(&words, time);
+            return;
+        }
         with_binding(self, |b| {
             let time = clock.now();
-            b.push_words(
+            push_words(
+                b,
                 &[raw::header(kind, 2, 0, id.raw()), time, value.to_bits()],
                 time,
             )
@@ -879,13 +1206,14 @@ impl Profiler {
         color: Option<u32>,
         text: impl Display,
     ) {
-        if !self.is_enabled() {
+        if !self.is_enabled() || control::raw_state(id) == 1 {
             return;
         }
         let clock = &self.shared.hot.clock;
-        with_binding(self, |b| {
+        with_lane!(self, |b| {
             let time = clock.now();
-            b.push_text(
+            push_text(
+                b,
                 raw::MESSAGE,
                 level as u16,
                 id.raw(),
@@ -904,8 +1232,9 @@ impl Profiler {
         if !self.is_enabled() {
             return;
         }
-        with_binding(self, |b| {
-            b.push_text(
+        with_lane!(self, |b| {
+            push_text(
+                b,
                 raw::ANNOTATION,
                 0,
                 0,
@@ -937,10 +1266,9 @@ impl Profiler {
             return false;
         }
         let clock = &self.shared.hot.clock;
-        with_binding(self, |b| {
+        with_lane!(self, |b| {
             let time = clock.now();
-            b.push_ext(u16::from(wire_kind), u32::from(timed), time, payload)
-                .then_some(())
+            push_ext(b, u16::from(wire_kind), u32::from(timed), time, payload).then_some(())
         })
         .is_some()
     }
@@ -948,16 +1276,24 @@ impl Profiler {
     // ── Синки и коллектор ───────────────────────────────────────────────
 
     /// Добавить синк. Первым он получит преамбулу со всеми определениями.
+    /// В режиме «по требованию» первый синк включает запись.
     #[allow(clippy::must_use_candidate)]
     pub fn add_sink(&self, sink: Box<dyn Sink>) -> SinkId {
-        let mut sinks = lock(&self.shared.sinks);
-        let id = SinkId(sinks.next_id);
-        sinks.next_id += 1;
-        sinks.list.push(SinkSlot {
-            id,
-            sink,
-            fresh: true,
-        });
+        let id = {
+            let mut sinks = lock(&self.shared.sinks);
+            let id = SinkId(sinks.next_id);
+            sinks.next_id += 1;
+            sinks.list.push(SinkSlot {
+                id,
+                sink,
+                fresh: true,
+            });
+            self.shared
+                .sink_count
+                .store(sinks.list.len(), Ordering::Relaxed);
+            id
+        };
+        self.shared.rearm();
         id
     }
 
@@ -966,11 +1302,7 @@ impl Profiler {
     #[allow(clippy::must_use_candidate)]
     pub fn remove_sink(&self, id: SinkId) -> bool {
         self.drain_now();
-        let slot = {
-            let mut sinks = lock(&self.shared.sinks);
-            let at = sinks.list.iter().position(|s| s.id == id);
-            at.map(|at| sinks.list.remove(at))
-        };
+        let slot = self.shared.take_sink(id);
         match slot {
             Some(mut slot) => {
                 slot.sink.on_close();
@@ -983,9 +1315,7 @@ impl Profiler {
     /// Убрать синк без слива и без `Sink::on_close` и вернуть его.
     #[allow(clippy::must_use_candidate)]
     pub fn detach_sink(&self, id: SinkId) -> Option<Box<dyn Sink>> {
-        let mut sinks = lock(&self.shared.sinks);
-        let at = sinks.list.iter().position(|s| s.id == id)?;
-        Some(sinks.list.remove(at).sink)
+        self.shared.take_sink(id).map(|slot| slot.sink)
     }
 
     /// Синков сейчас.
@@ -1055,7 +1385,12 @@ impl Profiler {
     pub fn shutdown(&self) {
         self.stop_collector();
         self.drain_now();
-        let slots = std::mem::take(&mut lock(&self.shared.sinks).list);
+        let slots = {
+            let mut sinks = lock(&self.shared.sinks);
+            self.shared.sink_count.store(0, Ordering::Relaxed);
+            std::mem::take(&mut sinks.list)
+        };
+        self.shared.rearm();
         for mut slot in slots {
             slot.sink.on_close();
         }
@@ -1083,6 +1418,79 @@ impl Profiler {
         let mut consumer = lock(&self.shared.consumer);
         self.shared.drain(&mut consumer, out);
     }
+
+    // ── Быстрый путь (фича `fast`) ──────────────────────────────────────
+
+    /// Запись без пользовательского кода (отметки, графики) на полосу
+    /// `prof-fast`: одно обращение, без отметки «занята». `false` —
+    /// потеряна или полоса недоступна.
+    #[cfg(all(feature = "fast", not(loom)))]
+    #[inline]
+    fn fast_write(&self, words: &[u64], time: u64) -> bool {
+        match fast::write(words, time) {
+            Ok(written) => written,
+            Err(fast::State::Unbound) if self.bind_fast() => {
+                fast::write(words, time).unwrap_or(false)
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Привязать полосу `prof-fast` текущего потока к кольцу этого
+    /// (установленного) профайлера. Безопасная привязка потока к нему,
+    /// если была, передаёт полосе своё кольцо и глубину открытых зон —
+    /// поток ОС остаётся одним потоком записи. `false` — полоса занята или
+    /// поток завершается.
+    #[cfg(all(feature = "fast", not(loom)))]
+    #[cold]
+    #[inline(never)]
+    fn bind_fast(&self) -> bool {
+        if fast::state() != fast::State::Unbound {
+            return false;
+        }
+        let id = self.id();
+        let migrated = LOCAL
+            .try_with(|local| {
+                let mut local = local.try_borrow_mut().ok()?;
+                let at = local.bindings.iter().position(|b| b.id == id)?;
+                let b = local.bindings.remove(at);
+                Some((b.entry, b.writer.into_ring(), b.depth))
+            })
+            .ok()
+            .flatten();
+        let (entry, ring, depth) = match migrated {
+            Some(m) => m,
+            None => {
+                let entry = self.shared.register_ring();
+                let ring = Arc::clone(&entry.ring);
+                (entry, ring, 0)
+            }
+        };
+        let Some(producer) = ring.fast_producer() else {
+            // Раскладка кольца не подошла (не бывает): кольцо закрываем,
+            // коллектор его дочитает.
+            ring.close();
+            return false;
+        };
+        let clock = if self.shared.hot.clock.kind() == ClockKind::Tsc && prof_fast::tsc::NATIVE {
+            prof_fast::Clock::Tsc
+        } else {
+            prof_fast::Clock::Func(installed_now)
+        };
+        if fast::bind(producer, clock).is_err() {
+            // Производитель уничтожен — кольцо закрыто.
+            return false;
+        }
+        if depth > 0 {
+            let _ = fast::with(|lane| lane.set_depth(depth));
+        }
+        let _ = LOCAL.try_with(|local| {
+            if let Ok(mut local) = local.try_borrow_mut() {
+                local.fast_entry = Some(entry);
+            }
+        });
+        true
+    }
 }
 
 impl Default for Profiler {
@@ -1090,6 +1498,109 @@ impl Default for Profiler {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Часы полосы `prof-fast` без TSC: часы установленного профайлера.
+#[cfg(all(feature = "fast", not(loom)))]
+fn installed_now() -> u64 {
+    installed().map_or(0, Profiler::now_ticks)
+}
+
+/// Открыть зону быстрым путём; глубина или `None`. `profiler` — `None` из
+/// макросов (гард быстрого пути профайлер не хранит). Все ветки отдают
+/// `Option<u16>` в регистре, гард собирается в одном месте — у места
+/// вызова он раскладывается по регистрам, без копий через стек.
+#[cfg(all(feature = "fast", not(loom)))]
+#[inline(always)]
+fn fast_open(profiler: Option<&Profiler>, id: LocationId, sample: u16) -> Option<u16> {
+    // Одна проверка на горячем пути; остальное — в холодной ветке.
+    match fast::zone_begin(id.raw(), sample) {
+        fast::Begin::Open(depth) => Some(depth),
+        other => fast_open_other(profiler, id, sample, other),
+    }
+}
+
+/// Зона не открылась: первая запись потока — привязать полосу и
+/// повторить; иначе (выборка, потеря, повторный вход) — ничего.
+#[cfg(all(feature = "fast", not(loom)))]
+#[cold]
+#[inline(never)]
+fn fast_open_other(
+    profiler: Option<&Profiler>,
+    id: LocationId,
+    sample: u16,
+    begin: fast::Begin,
+) -> Option<u16> {
+    if begin != fast::Begin::Unbound {
+        return None;
+    }
+    let profiler = match profiler {
+        Some(p) => p,
+        None => installed()?,
+    };
+    if !profiler.bind_fast() {
+        return None;
+    }
+    match fast::zone_begin(id.raw(), sample) {
+        fast::Begin::Open(depth) => Some(depth),
+        _ => None,
+    }
+}
+
+/// Гард быстрого пути по результату открытия.
+#[cfg(all(feature = "fast", not(loom)))]
+#[inline(always)]
+fn fast_guard(depth: Option<u16>) -> Guard<'static> {
+    match depth {
+        Some(depth) => Guard::fast(depth),
+        None => Guard::disabled(),
+    }
+}
+
+/// Пишет ли установленный профайлер быстрым путём (одна `Relaxed`-загрузка
+/// статического флага, профайлер не разыменовывается).
+#[inline(always)]
+pub(crate) fn fast_route_installed() -> bool {
+    #[cfg(all(feature = "fast", not(loom)))]
+    {
+        FAST_ROUTE.load(Ordering::Relaxed)
+    }
+    #[cfg(not(all(feature = "fast", not(loom))))]
+    {
+        false
+    }
+}
+
+/// Зона макроса на быстром пути (после [`is_armed`] и
+/// [`fast_route_installed`]): состояние колсайта и полоса потока.
+#[cfg(all(feature = "fast", not(loom)))]
+#[inline(always)]
+pub(crate) fn fast_scope(id: LocationId) -> Guard<'static> {
+    let state = control::raw_state(id);
+    let depth = if state == 0 {
+        fast_open(None, id, 0)
+    } else {
+        fast_open_controlled(id, state)
+    };
+    fast_guard(depth)
+}
+
+#[cfg(all(feature = "fast", not(loom)))]
+#[cold]
+#[inline(never)]
+fn fast_open_controlled(id: LocationId, state: u16) -> Option<u16> {
+    match CallsiteState::from_raw(state) {
+        CallsiteState::Off => None,
+        CallsiteState::On => fast_open(None, id, 0),
+        CallsiteState::Sampled(n) => fast_open(None, id, n),
+    }
+}
+
+/// Без фичи `fast` быстрого пути нет ([`fast_route_installed`] — `false`).
+#[cfg(not(all(feature = "fast", not(loom))))]
+#[inline(always)]
+pub(crate) fn fast_scope(_id: LocationId) -> Guard<'static> {
+    Guard::disabled()
 }
 
 fn collector_loop(weak: &Weak<Shared>, stop: &AtomicBool, interval: Duration) {
@@ -1126,8 +1637,14 @@ fn collector_loop(weak: &Weak<Shared>, stop: &AtomicBool, interval: Duration) {
 }
 
 /// Калибровка накладных расходов: медиана пары begin/end пустой зоны
-/// на изолированном профайлере с теми же часами, нс.
-fn calibrate(clock: ClockSource) -> f64 {
+/// на изолированном профайлере с теми же часами, нс. С фичей `fast` и
+/// TSC — пара быстрого пути (если полоса потока свободна).
+fn calibrate(clock: ClockSource, fast_path: bool) -> f64 {
+    #[cfg(all(feature = "fast", not(loom)))]
+    if fast_path && let Some(ns) = calibrate_fast(clock) {
+        return ns;
+    }
+    let _ = fast_path;
     const ROUNDS: usize = 7;
     const PAIRS: u32 = 4096;
     static SLOT: LocationSlot = LocationSlot::new();
@@ -1155,7 +1672,102 @@ fn calibrate(clock: ClockSource) -> f64 {
     samples[ROUNDS / 2]
 }
 
+/// Калибровка быстрого пути: полоса потока временно привязывается к
+/// отдельному кольцу. `None` — не TSC или полоса уже занята.
+#[cfg(all(feature = "fast", not(loom)))]
+fn calibrate_fast(clock: ClockSource) -> Option<f64> {
+    const ROUNDS: usize = 7;
+    const PAIRS: u32 = 4096;
+    if Clock::new(clock).kind() != ClockKind::Tsc
+        || !prof_fast::tsc::NATIVE
+        || fast::state() != fast::State::Unbound
+    {
+        return None;
+    }
+    let ring = Arc::new(ThreadRing::new(1 << 17));
+    let mut reader = RingReader::new(Arc::clone(&ring));
+    fast::bind(ring.fast_producer()?, prof_fast::Clock::Tsc).ok()?;
+    let mut samples = Vec::with_capacity(ROUNDS);
+    for _ in 0..ROUNDS {
+        let start = Instant::now();
+        for _ in 0..PAIRS {
+            if let fast::Begin::Open(depth) = fast::zone_begin(1, 0) {
+                fast::zone_end(depth);
+            }
+        }
+        samples.push(start.elapsed().as_nanos() as f64 / f64::from(PAIRS));
+        let n = crate::raw::Words::len(&reader.view());
+        reader.consume(n);
+    }
+    drop(fast::unbind());
+    samples.sort_by(f64::total_cmp);
+    Some(samples[ROUNDS / 2])
+}
+
 impl Shared {
+    /// Включить запись, если она запрошена и (не «по требованию» или есть
+    /// синк); для установленного — и флаг макросов. Под `install_lock`.
+    fn update_armed(&self) {
+        let on_demand = lock(&self.settings).on_demand;
+        let on = self.requested.load(Ordering::Relaxed)
+            && (!on_demand || self.sink_count.load(Ordering::Relaxed) > 0);
+        let installed = self.installed.load(Ordering::Relaxed);
+        if on {
+            self.hot.enabled.store(true, Ordering::Release);
+            if installed {
+                ARMED.0.store(true, Ordering::Release);
+            }
+        } else {
+            // Сначала гасим флаг макросов, потом свой.
+            if installed {
+                ARMED.0.store(false, Ordering::Release);
+            }
+            self.hot.enabled.store(false, Ordering::Release);
+        }
+    }
+
+    /// Пересчитать включение после изменения числа синков.
+    fn rearm(&self) {
+        let _gate = install_lock();
+        self.update_armed();
+    }
+
+    /// Убрать синк `id` из списка.
+    fn take_sink(&self, id: SinkId) -> Option<SinkSlot> {
+        let slot = {
+            let mut sinks = lock(&self.sinks);
+            let at = sinks.list.iter().position(|s| s.id == id)?;
+            let slot = sinks.list.remove(at);
+            self.sink_count.store(sinks.list.len(), Ordering::Relaxed);
+            slot
+        };
+        self.rearm();
+        Some(slot)
+    }
+
+    /// Новое кольцо текущего потока из бюджета; коллектор подхватит его
+    /// при следующем сливе.
+    fn register_ring(&self) -> Arc<RingEntry> {
+        let thread_id = current_thread_id();
+        let ring = Arc::new(ThreadRing::with_budget(
+            &self.budget,
+            self.ring_words,
+            self.min_ring_words,
+        ));
+        if ring.capacity() < self.ring_words {
+            self.reduced_rings.fetch_add(1, Ordering::Relaxed);
+        }
+        let entry = Arc::new(RingEntry {
+            ring,
+            thread_id,
+            os_tid: thread_id::get() as u64,
+            name: Mutex::new(thread_label(thread_id)),
+        });
+        lock(&self.new_rings).push(Arc::clone(&entry));
+        self.threads.fetch_add(1, Ordering::Relaxed);
+        entry
+    }
+
     /// Слив во внутренний снимок.
     fn drain_internal(&self) -> bool {
         let mut consumer = lock(&self.consumer);
@@ -1182,6 +1794,73 @@ impl Shared {
         bytes
     }
 
+    /// Настроить перекодировщик потока по настройкам записи.
+    fn configure(&self, settings: &Settings, t: &mut Transcoder) {
+        t.set_min_zone_ticks(if settings.min_zone_ns == 0 {
+            0
+        } else {
+            self.info.ns_to_ticks(settings.min_zone_ns).max(1)
+        });
+        t.set_census(settings.auto_mute.is_some());
+    }
+
+    /// Запись `RecordingConfig` по настройкам.
+    fn config_record(&self, settings: &Settings) -> ControlRecord {
+        ControlRecord::RecordingConfig {
+            tick: self.hot.clock.now(),
+            min_zone_ns: settings.min_zone_ns,
+            on_demand: settings.on_demand,
+            auto_mute: settings.auto_mute,
+        }
+    }
+
+    /// Авто-приглушение: окно переписи закрыто — решить по нему.
+    fn evaluate_mute(&self, c: &mut Consumer) {
+        let Some(config) = c.settings.auto_mute else {
+            c.census.clear();
+            c.census_since = None;
+            return;
+        };
+        let now = Instant::now();
+        let since = *c.census_since.get_or_insert(now);
+        let elapsed = now.duration_since(since);
+        if elapsed < config.window {
+            return;
+        }
+        let secs = elapsed.as_secs_f64();
+        let max_mean = config
+            .max_mean_ns
+            .unwrap_or(if self.info.zone_pair_ns > 0.0 {
+                5.0 * self.info.zone_pair_ns
+            } else {
+                100.0
+            });
+        let mut census: Vec<_> = c.census.drain().collect();
+        census.sort_unstable_by_key(|(id, _)| *id);
+        for (id, (count, ticks)) in census {
+            let rate = count as f64 / secs;
+            let mean_ns = self.info.span_to_ns(ticks) as f64 / count.max(1) as f64;
+            if rate <= config.max_rate as f64 || mean_ns >= max_mean {
+                continue;
+            }
+            let state = if config.off {
+                CallsiteState::Off
+            } else {
+                match CallsiteState::sampled_to(rate, config.target_rate as f64) {
+                    CallsiteState::On => continue,
+                    s => s,
+                }
+            };
+            control::auto_mute(MutedCallsite {
+                callsite: LocationId::from_raw(id),
+                state,
+                rate,
+                mean_ns,
+            });
+        }
+        c.census_since = Some(now);
+    }
+
     fn drain(&self, c: &mut Consumer, out: &mut Snapshot) {
         // Преамбула для новых синков — из определений, объявленных **до**
         // этого слива: новые придут в самом сливе, в порядке появления.
@@ -1190,15 +1869,30 @@ impl Shared {
             .iter()
             .any(|s| s.fresh)
             .then(|| self.prelude(c));
+        // Настройки записи изменились — применить ко всем потокам.
+        let generation = self.settings_gen.load(Ordering::Acquire);
+        let mut config_changed = false;
+        if generation != c.settings_seen {
+            let settings = *lock(&self.settings);
+            config_changed = settings != c.settings;
+            c.settings = settings;
+            c.settings_seen = generation;
+            for r in &mut c.rings {
+                self.configure(&settings, &mut r.transcoder);
+            }
+        }
         // Новые кольца.
         {
             let mut new = lock(&self.new_rings);
             for entry in new.drain(..) {
+                let mut transcoder = Transcoder::new(entry.thread_id);
+                self.configure(&c.settings, &mut transcoder);
                 c.rings.push(RingState {
                     reader: RingReader::new(Arc::clone(&entry.ring)),
-                    transcoder: Transcoder::new(entry.thread_id),
+                    transcoder,
                     entry,
                     dropped_seen: 0,
+                    filtered_seen: 0,
                     announced: None,
                     done: false,
                 });
@@ -1223,6 +1917,9 @@ impl Shared {
                 })
                 .collect();
         }
+        // Авто-приглушение по переписи прошлых сливов: изменения попадут
+        // в этот же слив через журнал.
+        self.evaluate_mute(c);
         let locations = location::locations();
         let plots = location::plot_defs();
         out.reset_tables(
@@ -1232,7 +1929,8 @@ impl Shared {
             Arc::clone(&c.threads),
         );
 
-        // Системный блок: новые определения и калибровка часов.
+        // Системный блок: новые определения, настройки записи, состояния
+        // колсайтов и калибровка часов.
         let mut sys = SysBlock::default();
         for (index, loc) in locations.iter().enumerate().skip(c.callsites_sent) {
             sys.writer(c, out).def_callsite(location_id(index), loc);
@@ -1262,6 +1960,33 @@ impl Shared {
             }
             c.app_info_sent = infos.len();
         }
+        if config_changed {
+            let (kind, payload) = self.config_record(&c.settings).encode();
+            sys.writer(c, out).raw(kind, &payload);
+        }
+        if control::log_end() != c.control_sent {
+            let mut changes = Vec::new();
+            let tick = self.hot.clock.now();
+            match control::changes_since(c.control_sent, &mut changes) {
+                Ok(end) => {
+                    c.control_sent = end;
+                    for ch in changes {
+                        let (kind, payload) =
+                            state_record(tick, ch.callsite, ch.state, ch.reason, ch.stats).encode();
+                        sys.writer(c, out).raw(kind, &payload);
+                    }
+                }
+                Err(end) => {
+                    // Журнал ушёл вперёд — снимок текущего состояния.
+                    c.control_sent = end;
+                    for (id, state) in control::callsite_states() {
+                        let (kind, payload) =
+                            state_record(tick, id, state, StateReason::Snapshot, None).encode();
+                        sys.writer(c, out).raw(kind, &payload);
+                    }
+                }
+            }
+        }
         if self.hot.clock.kind() == ClockKind::Tsc
             && c.last_calib.is_none_or(|t| t.elapsed() >= CALIB_PERIOD)
         {
@@ -1274,9 +1999,22 @@ impl Shared {
 
         // Кольца потоков.
         let mut finished = false;
+        let census = c.settings.auto_mute.is_some();
+        let mut filtered = 0;
         for r in &mut c.rings {
             finished |= drain_ring(r, out);
+            filtered += r.transcoder.filtered_zones() - r.filtered_seen;
+            r.filtered_seen = r.transcoder.filtered_zones();
+            if census {
+                let acc = &mut c.census;
+                r.transcoder.take_census(|id, n, ticks| {
+                    let e = acc.entry(id.raw()).or_insert((0, 0));
+                    e.0 += n;
+                    e.1 = e.1.saturating_add(ticks);
+                });
+            }
         }
+        self.filtered_total.fetch_add(filtered, Ordering::Relaxed);
         self.dropped_total
             .fetch_add(out.dropped_events, Ordering::Relaxed);
         if finished {
@@ -1314,7 +2052,8 @@ impl Shared {
     }
 
     /// Преамбула позднего синка: все уже объявленные определения
-    /// системными блоками.
+    /// системными блоками, настройки записи и текущие состояния
+    /// колсайтов.
     fn prelude(&self, c: &Consumer) -> Snapshot {
         let locations = location::locations();
         let plots = location::plot_defs();
@@ -1358,11 +2097,43 @@ impl Shared {
             roll(&mut w, &mut out, &mut open);
             w.app_info(text);
         }
+        if !c.settings.is_default() {
+            roll(&mut w, &mut out, &mut open);
+            let (kind, payload) = self.config_record(&c.settings).encode();
+            w.raw(kind, &payload);
+        }
+        let tick = self.hot.clock.now();
+        for (id, state) in control::callsite_states() {
+            if id.index().is_some_and(|i| i < c.callsites_sent) {
+                roll(&mut w, &mut out, &mut open);
+                let (kind, payload) =
+                    state_record(tick, id, state, StateReason::Snapshot, None).encode();
+                w.raw(kind, &payload);
+            }
+        }
         if open {
             let (bytes, meta) = w.finish_with_meta();
             crate::raw::BlockSink::block(&mut out, 0, bytes, meta);
         }
         out
+    }
+}
+
+/// Запись смены состояния колсайта.
+fn state_record(
+    tick: u64,
+    callsite: LocationId,
+    state: CallsiteState,
+    reason: StateReason,
+    stats: Option<(f64, f64)>,
+) -> ControlRecord {
+    ControlRecord::CallsiteState {
+        tick,
+        callsite,
+        state,
+        reason,
+        rate: stats.map(|s| s.0),
+        mean_ns: stats.map(|s| s.1),
     }
 }
 
@@ -1475,53 +2246,96 @@ impl ZoneToken {
 /// конец отбрасывается.
 #[must_use = "привяжите гард: `let _zone = ...`, иначе зона закроется сразу"]
 pub struct Guard<'a> {
+    /// Профайлер безопасного пути (`None` — выключенный или быстрый гард).
     profiler: Option<&'a Profiler>,
     depth: u16,
+    /// Зона открыта быстрым путём `prof-fast` установленного профайлера.
+    fast: bool,
     _unsend: PhantomData<*const ()>,
 }
 
-impl Guard<'_> {
+impl<'a> Guard<'a> {
     /// Гард, который ничего не пишет.
     #[inline(always)]
     pub const fn disabled() -> Guard<'static> {
         Guard {
             profiler: None,
             depth: 0,
+            fast: false,
             _unsend: PhantomData,
         }
+    }
+
+    /// Гард безопасного пути.
+    #[inline(always)]
+    const fn safe(profiler: &'a Profiler, depth: u16) -> Self {
+        Guard {
+            profiler: Some(profiler),
+            depth,
+            fast: false,
+            _unsend: PhantomData,
+        }
+    }
+
+    /// Гард быстрого пути (профайлер — установленный).
+    #[cfg(all(feature = "fast", not(loom)))]
+    #[inline(always)]
+    const fn fast(depth: u16) -> Guard<'static> {
+        Guard {
+            profiler: None,
+            depth,
+            fast: true,
+            _unsend: PhantomData,
+        }
+    }
+
+    /// Без фичи `fast` быстрых гардов не бывает.
+    #[cfg(not(all(feature = "fast", not(loom))))]
+    #[inline(always)]
+    const fn fast(_depth: u16) -> Guard<'static> {
+        Guard::disabled()
     }
 
     /// `true`, если гард закроет записанную зону.
     #[inline]
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        self.profiler.is_some()
+        self.profiler.is_some() || self.fast
+    }
+
+    /// Профайлер зоны гарда.
+    fn owner(&self) -> Option<&Profiler> {
+        if self.fast {
+            installed()
+        } else {
+            self.profiler
+        }
     }
 
     /// Дописать текст к зоне гарда (`ZoneText`). Действует, только пока
     /// зона гарда — самая внутренняя открытая.
     pub fn text(&self, text: impl Display) {
-        if let Some(p) = self.profiler {
+        if let Some(p) = self.owner() {
             p.zone_text_at(Some(self.depth), &text);
         }
     }
 
     /// Число к зоне гарда (`ZoneValue`).
     pub fn value(&self, value: impl Into<ZoneValue>) {
-        if let Some(p) = self.profiler {
+        if let Some(p) = self.owner() {
             p.zone_value_at(Some(self.depth), value.into());
         }
     }
 
     /// Цвет `0xRRGGBB` зоны гарда (`ZoneColor`).
     pub fn color(&self, rgb: u32) {
-        if let Some(p) = self.profiler {
+        if let Some(p) = self.owner() {
             p.zone_color_at(Some(self.depth), rgb);
         }
     }
 
     fn token(&self) -> Option<ZoneToken> {
-        self.profiler.map(|_| ZoneToken { depth: self.depth })
+        self.is_active().then_some(ZoneToken { depth: self.depth })
     }
 }
 
@@ -1529,14 +2343,20 @@ impl fmt::Debug for Guard<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Guard")
             .field("active", &self.is_active())
+            .field("fast", &self.fast)
             .field("depth", &self.depth)
             .finish()
     }
 }
 
 impl Drop for Guard<'_> {
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
+        #[cfg(all(feature = "fast", not(loom)))]
+        if self.fast {
+            fast::zone_end(self.depth);
+            return;
+        }
         if let Some(profiler) = self.profiler {
             profiler.end(self.depth);
         }
@@ -1582,21 +2402,26 @@ impl Drop for FrameGuard<'_> {
 
 /// Установить `profiler` целью макросов.
 ///
-/// Удаётся один раз на процесс. Возвращает дескриптор установленного.
+/// Удаётся один раз на процесс. Возвращает дескриптор установленного. С
+/// фичей `fast` установленный профайлер пишет быстрым путём `prof-fast`
+/// (если не выключено [`ProfilerConfig::fast_path`]).
 ///
 /// # Errors
 ///
 /// Если профайлер уже установлен, возвращает отвергнутый.
 pub fn install(profiler: Profiler) -> Result<Profiler, Profiler> {
     let _gate = install_lock();
-    let enabled = profiler.is_enabled();
     let handle = profiler.clone();
     match GLOBAL.set(profiler) {
         Ok(()) => {
-            handle.shared.installed.store(true, Ordering::Release);
-            if enabled {
-                ARMED.0.store(true, Ordering::Release);
+            let shared = &handle.shared;
+            #[cfg(all(feature = "fast", not(loom)))]
+            if shared.fast_allowed {
+                shared.hot.fast.store(true, Ordering::Release);
+                FAST_ROUTE.store(true, Ordering::Release);
             }
+            shared.installed.store(true, Ordering::Release);
+            shared.update_armed();
             Ok(handle)
         }
         Err(rejected) => Err(rejected),
@@ -1628,6 +2453,9 @@ pub fn set_thread_name(name: impl AsRef<str>) {
             for binding in &local.bindings {
                 *lock(&binding.entry.name) = Arc::clone(&name);
             }
+            if let Some(entry) = &local.fast_entry {
+                *lock(&entry.name) = Arc::clone(&name);
+            }
         }
     });
 }
@@ -1658,7 +2486,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // ── Поток-локальная сторона ─────────────────────────────────────────────
 
 thread_local! {
-    static LOCAL: RefCell<Local> = const { RefCell::new(Local { bindings: Vec::new() }) };
+    static LOCAL: RefCell<Local> = const {
+        RefCell::new(Local {
+            bindings: Vec::new(),
+            fast_entry: None,
+        })
+    };
     static THREAD_ID: Cell<u32> = const { Cell::new(0) };
     static LABEL: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
 }
@@ -1666,6 +2499,9 @@ thread_local! {
 struct Local {
     /// Привязки к профайлерам; активная — первая.
     bindings: Vec<Binding>,
+    /// Кольцо полосы `prof-fast` установленного профайлера (для имени
+    /// потока; саму полосу держит `prof-fast`).
+    fast_entry: Option<Arc<RingEntry>>,
 }
 
 impl Local {
@@ -1680,37 +2516,32 @@ impl Local {
         // Мёртвые профайлеры больше не нужны: их кольца закроются.
         self.bindings.retain(|b| b.shared.strong_count() > 0);
         let shared = &profiler.shared;
-        let thread_id = current_thread_id();
-        let ring = Arc::new(ThreadRing::with_budget(
-            &shared.budget,
-            shared.ring_words,
-            shared.min_ring_words,
-        ));
-        if ring.capacity() < shared.ring_words {
-            shared.reduced_rings.fetch_add(1, Ordering::Relaxed);
-        }
-        let entry = Arc::new(RingEntry {
-            ring: Arc::clone(&ring),
-            thread_id,
-            os_tid: thread_id::get() as u64,
-            name: Mutex::new(thread_label(thread_id)),
-        });
-        lock(&shared.new_rings).push(Arc::clone(&entry));
-        shared.threads.fetch_add(1, Ordering::Relaxed);
+        let entry = shared.register_ring();
+        let writer = RingWriter::new(Arc::clone(&entry.ring));
         self.bindings.insert(
             0,
             Binding {
                 id,
                 shared: Arc::downgrade(shared),
                 entry,
-                writer: RingWriter::new(ring),
+                writer,
                 depth: 0,
                 pending_drop: 0,
                 drop_from: 0,
+                rng: seed_rng(id),
             },
         );
         self.bindings.first_mut()
     }
+}
+
+/// Засев генератора выборки привязки (не ноль).
+fn seed_rng(profiler: u64) -> u32 {
+    let mut z = profiler
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(u64::from(current_thread_id()));
+    z = (z ^ (z >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (z >> 32) as u32 | 1
 }
 
 /// Отвязать текущий поток от профайлера `id` (его кольцо закроется).
@@ -1754,8 +2585,155 @@ fn with_binding<R>(profiler: &Profiler, body: impl FnOnce(&mut Binding) -> Optio
         .flatten()
 }
 
+/// Выполнить `body` на полосе `prof-fast` текущего потока (привязав её
+/// при первом обращении). `None` — полоса занята (повторный вход из
+/// `Display`), поток завершается или `body` вернул `None`.
+#[cfg(all(feature = "fast", not(loom)))]
+fn with_fast_lane<R>(
+    profiler: &Profiler,
+    body: impl FnOnce(&mut prof_fast::LaneRef<'_>) -> Option<R>,
+) -> Option<R> {
+    let mut body = Some(body);
+    let mut run = |lane: &mut prof_fast::LaneRef<'_>| body.take().and_then(|f| f(lane));
+    match fast::with(&mut run) {
+        Ok(r) => r,
+        Err(fast::State::Unbound) if profiler.bind_fast() => fast::with(run).ok().flatten(),
+        Err(_) => None,
+    }
+}
+
 /// Сырых слов записи `GAP`.
 const GAP_WORDS: usize = 4;
+
+/// Полоса записи потока: безопасная привязка ([`Binding`]) или полоса
+/// `prof-fast` (`LaneRef`). Общие записи (текст, расширения, числа)
+/// пишутся через этот трейт.
+trait LaneOps {
+    /// Глубина следующей зоны.
+    fn depth(&self) -> u16;
+    /// Установить глубину.
+    fn set_depth(&mut self, depth: u16);
+    /// Выбрать событие с вероятностью ≈ 1/`n` (0 и 1 — всегда).
+    fn sample(&mut self, n: u16) -> bool;
+    /// Запись из двух слов. `false` — потеряна.
+    fn push2(&mut self, w0: u64, w1: u64, time: u64) -> bool;
+    /// Готовая запись целиком (после потерь — сначала `GAP`). `false` —
+    /// потеряна (посчитано).
+    fn write(&mut self, words: &[u64], time: u64) -> bool;
+    /// Запись с текстом ([`TextRecord`]); `args` форматируются прямо в
+    /// слова записи.
+    fn write_text(&mut self, rec: TextRecord<'_>, args: fmt::Arguments<'_>) -> bool;
+    /// Запись расширения: заголовок, время, длина, байты.
+    fn write_ext(&mut self, aux: u16, id: u32, time: u64, bytes: &[u8]) -> bool;
+}
+
+/// Шапка записи с текстом: заголовок, время, `extra`, длина, байты.
+#[derive(Copy, Clone)]
+struct TextRecord<'a> {
+    kind: u8,
+    aux: u16,
+    id: u32,
+    time: u64,
+    extra: &'a [u64],
+    /// Длиннее — обрезается по границе символа.
+    max_bytes: usize,
+}
+
+impl TextRecord<'_> {
+    /// Слов до текста (заголовок, время, `extra`, длина).
+    fn fixed(&self) -> usize {
+        2 + self.extra.len() + 1
+    }
+
+    /// Предел текста, байт (запись не длиннее `MAX_RECORD_WORDS`).
+    fn limit(&self) -> usize {
+        self.max_bytes
+            .min((raw::MAX_RECORD_WORDS - self.fixed()) * 8)
+    }
+
+    /// Самая длинная запись, слов.
+    fn max_words(&self) -> usize {
+        self.fixed() + raw::text_words(self.limit())
+    }
+}
+
+/// Куда кладутся слова записи.
+trait WordSink {
+    /// Слово `index` записи.
+    fn set(&mut self, index: usize, word: u64);
+}
+
+/// Прямо в кольцо безопасной привязки (после `reserve`).
+struct RingSink<'w>(&'w RingWriter);
+
+impl WordSink for RingSink<'_> {
+    #[inline]
+    fn set(&mut self, index: usize, word: u64) {
+        self.0.put(index, word);
+    }
+}
+
+impl WordSink for Vec<u64> {
+    #[inline]
+    fn set(&mut self, index: usize, word: u64) {
+        if index >= self.len() {
+            self.resize(index + 1, 0);
+        }
+        self[index] = word;
+    }
+}
+
+/// Сложить запись с текстом в `sink`. Возвращает её длину, слов.
+fn fill_text<S: WordSink>(sink: &mut S, rec: TextRecord<'_>, args: fmt::Arguments<'_>) -> usize {
+    let fixed = rec.fixed();
+    let mut text = RingText {
+        sink: &mut *sink,
+        word: fixed,
+        acc: 0,
+        acc_len: 0,
+        written: 0,
+        limit: rec.limit(),
+    };
+    let _ = text.write_fmt(args);
+    let text_len = text.finish();
+    let len = fixed - 1 + raw::text_words(text_len);
+    sink.set(
+        0,
+        raw::header(
+            rec.kind,
+            u8::try_from(len).unwrap_or(u8::MAX),
+            rec.aux,
+            rec.id,
+        ),
+    );
+    sink.set(1, rec.time);
+    for (i, word) in rec.extra.iter().enumerate() {
+        sink.set(2 + i, *word);
+    }
+    sink.set(fixed - 1, text_len as u64);
+    1 + len
+}
+
+/// Сложить запись расширения в `sink`. `None` — длиннее одной записи.
+fn fill_ext<S: WordSink>(
+    sink: &mut S,
+    aux: u16,
+    id: u32,
+    time: u64,
+    bytes: &[u8],
+) -> Option<usize> {
+    let words = 3 + raw::text_words(bytes.len());
+    let len = u8::try_from(words - 1).ok()?;
+    sink.set(0, raw::header(raw::EXT, len, aux, id));
+    sink.set(1, time);
+    sink.set(2, bytes.len() as u64);
+    for (i, chunk) in bytes.chunks(8).enumerate() {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        sink.set(3 + i, u64::from_le_bytes(word));
+    }
+    Some(words)
+}
 
 struct Binding {
     id: u64,
@@ -1770,93 +2748,15 @@ struct Binding {
     pending_drop: u64,
     /// Тик первой потери серии.
     drop_from: u64,
+    /// xorshift32 выборки (§4.6), не ноль.
+    rng: u32,
 }
 
 impl Binding {
-    /// Запись из двух слов — горячий путь зон. `false` — событие потеряно.
-    #[inline(always)]
-    fn push2(&mut self, w0: u64, w1: u64, time: u64) -> bool {
-        if self.pending_drop == 0 && self.writer.try_push2(w0, w1) {
-            return true;
-        }
-        self.push_words(&[w0, w1], time)
-    }
-
-    /// Запись произвольной длины (не горячий путь).
     #[cold]
     #[inline(never)]
-    fn push_words(&mut self, words: &[u64], time: u64) -> bool {
-        if !self.reserve(words.len(), time) {
-            return false;
-        }
-        for (offset, word) in words.iter().enumerate() {
-            self.writer.put(offset, *word);
-        }
-        self.writer.publish(words.len());
-        true
-    }
-
-    /// Запись с текстом: заголовок, время, `extra`, длина, байты. Текст
-    /// форматируется прямо в кольцо; длиннее `max_bytes` — обрезается по
-    /// границе символа.
-    #[allow(clippy::too_many_arguments)]
-    fn push_text(
-        &mut self,
-        kind: u8,
-        aux: u16,
-        id: u32,
-        time: u64,
-        extra: &[u64],
-        max_bytes: usize,
-        args: fmt::Arguments<'_>,
-    ) -> bool {
-        let fixed = 2 + extra.len() + 1;
-        if !self.reserve(fixed + raw::text_words(max_bytes), time) {
-            return false;
-        }
-        let mut text = RingText {
-            writer: &self.writer,
-            word: fixed,
-            acc: 0,
-            acc_len: 0,
-            written: 0,
-            limit: max_bytes,
-        };
-        let _ = text.write_fmt(args);
-        let text_len = text.finish();
-        let len = fixed - 1 + raw::text_words(text_len);
-        self.writer.put(
-            0,
-            raw::header(kind, u8::try_from(len).unwrap_or(u8::MAX), aux, id),
-        );
-        self.writer.put(1, time);
-        for (i, word) in extra.iter().enumerate() {
-            self.writer.put(2 + i, *word);
-        }
-        self.writer.put(fixed - 1, text_len as u64);
-        self.writer.publish(1 + len);
-        true
-    }
-
-    /// Запись расширения: заголовок, время, длина, байты.
-    fn push_ext(&mut self, aux: u16, id: u32, time: u64, bytes: &[u8]) -> bool {
-        let words = 3 + raw::text_words(bytes.len());
-        let Ok(len) = u8::try_from(words - 1) else {
-            return false;
-        };
-        if !self.reserve(words, time) {
-            return false;
-        }
-        self.writer.put(0, raw::header(raw::EXT, len, aux, id));
-        self.writer.put(1, time);
-        self.writer.put(2, bytes.len() as u64);
-        for (i, chunk) in bytes.chunks(8).enumerate() {
-            let mut word = [0u8; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.writer.put(3 + i, u64::from_le_bytes(word));
-        }
-        self.writer.publish(words);
-        true
+    fn push2_slow(&mut self, w0: u64, w1: u64, time: u64) -> bool {
+        LaneOps::write(self, &[w0, w1], time)
     }
 
     /// Гарантировать `words` свободных слов (плюс место под `Gap`, если
@@ -1888,10 +2788,169 @@ impl Binding {
     }
 }
 
-/// `fmt::Write` прямо в слова кольца: байты копятся в `u64` и
-/// сохраняются по восемь.
-struct RingText<'w> {
-    writer: &'w RingWriter,
+impl LaneOps for Binding {
+    #[inline]
+    fn depth(&self) -> u16 {
+        self.depth
+    }
+    #[inline]
+    fn set_depth(&mut self, depth: u16) {
+        self.depth = depth;
+    }
+    /// Выбор 1/`n` генератором привязки (xorshift32).
+    #[inline]
+    fn sample(&mut self, n: u16) -> bool {
+        if n <= 1 {
+            return true;
+        }
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = x;
+        (u64::from(x) * u64::from(n)) >> 32 == 0
+    }
+    /// Горячий путь зон: без потерь в серии — сразу в кольцо.
+    #[inline(always)]
+    fn push2(&mut self, w0: u64, w1: u64, time: u64) -> bool {
+        if self.pending_drop == 0 && self.writer.try_push2(w0, w1) {
+            return true;
+        }
+        self.push2_slow(w0, w1, time)
+    }
+    fn write(&mut self, words: &[u64], time: u64) -> bool {
+        if !self.reserve(words.len(), time) {
+            return false;
+        }
+        for (offset, word) in words.iter().enumerate() {
+            self.writer.put(offset, *word);
+        }
+        self.writer.publish(words.len());
+        true
+    }
+    /// Текст — прямо в кольцо: место под самую длинную запись
+    /// резервируется заранее, публикуется только записанное. Повторный вход
+    /// из `Display` сюда не попадает (привязка занята — `RefCell`).
+    fn write_text(&mut self, rec: TextRecord<'_>, args: fmt::Arguments<'_>) -> bool {
+        if !self.reserve(rec.max_words(), rec.time) {
+            return false;
+        }
+        let words = fill_text(&mut RingSink(&self.writer), rec, args);
+        self.writer.publish(words);
+        true
+    }
+    fn write_ext(&mut self, aux: u16, id: u32, time: u64, bytes: &[u8]) -> bool {
+        let words = 3 + raw::text_words(bytes.len());
+        if words > raw::MAX_RECORD_WORDS || !self.reserve(words, time) {
+            return false;
+        }
+        match fill_ext(&mut RingSink(&self.writer), aux, id, time, bytes) {
+            Some(words) => {
+                self.writer.publish(words);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+#[cfg(all(feature = "fast", not(loom)))]
+thread_local! {
+    /// Буфер записей с текстом быстрого пути: текст форматируется сюда (там
+    /// работает чужой `Display`), потом запись целиком уходит в полосу
+    /// одним обращением. Память переиспользуется.
+    static SCRATCH: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Сложить запись в буфер потока и записать её в полосу.
+#[cfg(all(feature = "fast", not(loom)))]
+fn write_via_scratch(
+    lane: &mut prof_fast::LaneRef<'_>,
+    time: u64,
+    fill: impl FnOnce(&mut Vec<u64>) -> Option<usize>,
+) -> bool {
+    SCRATCH
+        .try_with(|cell| {
+            let mut buf = cell.try_borrow_mut().ok()?;
+            buf.clear();
+            let words = fill(&mut buf)?;
+            Some(prof_fast::LaneRef::write(lane, &buf[..words], time))
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+/// Полоса `prof-fast`: каждый метод — одно короткое обращение к полосе.
+#[cfg(all(feature = "fast", not(loom)))]
+impl LaneOps for prof_fast::LaneRef<'_> {
+    #[inline]
+    fn depth(&self) -> u16 {
+        prof_fast::LaneRef::depth(self)
+    }
+    #[inline]
+    fn set_depth(&mut self, depth: u16) {
+        prof_fast::LaneRef::set_depth(self, depth);
+    }
+    #[inline]
+    fn sample(&mut self, n: u16) -> bool {
+        prof_fast::LaneRef::sample(self, n)
+    }
+    #[inline]
+    fn push2(&mut self, w0: u64, w1: u64, time: u64) -> bool {
+        prof_fast::LaneRef::push2(self, w0, w1, time)
+    }
+    #[inline]
+    fn write(&mut self, words: &[u64], time: u64) -> bool {
+        prof_fast::LaneRef::write(self, words, time)
+    }
+    fn write_text(&mut self, rec: TextRecord<'_>, args: fmt::Arguments<'_>) -> bool {
+        write_via_scratch(self, rec.time, |buf| Some(fill_text(buf, rec, args)))
+    }
+    fn write_ext(&mut self, aux: u16, id: u32, time: u64, bytes: &[u8]) -> bool {
+        write_via_scratch(self, time, |buf| fill_ext(buf, aux, id, time, bytes))
+    }
+}
+
+/// Запись произвольной длины.
+#[inline]
+fn push_words<L: LaneOps + ?Sized>(lane: &mut L, words: &[u64], time: u64) -> bool {
+    lane.write(words, time)
+}
+
+/// Запись с текстом: заголовок, время, `extra`, длина, байты; длиннее
+/// `max_bytes` — обрезается по границе символа.
+#[allow(clippy::too_many_arguments)]
+fn push_text<L: LaneOps + ?Sized>(
+    lane: &mut L,
+    kind: u8,
+    aux: u16,
+    id: u32,
+    time: u64,
+    extra: &[u64],
+    max_bytes: usize,
+    args: fmt::Arguments<'_>,
+) -> bool {
+    let rec = TextRecord {
+        kind,
+        aux,
+        id,
+        time,
+        extra,
+        max_bytes,
+    };
+    lane.write_text(rec, args)
+}
+
+/// Запись расширения: заголовок, время, длина, байты.
+fn push_ext<L: LaneOps + ?Sized>(lane: &mut L, aux: u16, id: u32, time: u64, bytes: &[u8]) -> bool {
+    lane.write_ext(aux, id, time, bytes)
+}
+
+/// `fmt::Write` в слова записи: байты копятся в `u64` и сохраняются по
+/// восемь.
+struct RingText<'s, S: WordSink> {
+    sink: &'s mut S,
     word: usize,
     acc: u64,
     acc_len: u32,
@@ -1899,10 +2958,10 @@ struct RingText<'w> {
     limit: usize,
 }
 
-impl RingText<'_> {
+impl<S: WordSink> RingText<'_, S> {
     #[inline]
     fn flush(&mut self) {
-        self.writer.put(self.word, self.acc);
+        self.sink.set(self.word, self.acc);
         self.word += 1;
         self.acc = 0;
         self.acc_len = 0;
@@ -1916,7 +2975,7 @@ impl RingText<'_> {
     }
 }
 
-impl fmt::Write for RingText<'_> {
+impl<S: WordSink> fmt::Write for RingText<'_, S> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let room = self.limit - self.written;
         let take = if s.len() <= room {
@@ -1928,7 +2987,7 @@ impl fmt::Write for RingText<'_> {
         // Выровненный путь: целые слова без побайтового цикла.
         if self.acc_len == 0 {
             while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
-                self.writer.put(self.word, u64::from_le_bytes(*chunk));
+                self.sink.set(self.word, u64::from_le_bytes(*chunk));
                 self.word += 1;
                 rest = tail;
             }

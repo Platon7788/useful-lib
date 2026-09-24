@@ -284,6 +284,9 @@ impl Registry {
         let Ok(raw) = u32::try_from(self.list.len() + 1) else {
             return LocationId(u32::MAX);
         };
+        // Правила по имени (SPEC §4.6) — до публикации id: первая же запись
+        // колсайта видит его состояние. Порядок блокировок: реестр → правила.
+        crate::control::on_intern(LocationId(raw), &location);
         self.list.push(location);
         REGISTRY_LEN.store(raw, Ordering::Release);
         LocationId(raw)

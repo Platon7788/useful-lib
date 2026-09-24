@@ -169,6 +169,16 @@ impl FrameSet {
         Some(TimeRange::new(start, end))
     }
 
+    /// Поток, записавший кадр `i` (отметку начала или `FrameStart`).
+    #[must_use]
+    pub fn frame_thread(&self, i: usize) -> Option<u32> {
+        if self.discontinuous {
+            self.span_threads.get(i).copied()
+        } else {
+            self.mark_threads.get(i).copied()
+        }
+    }
+
     /// Длительность кадра `i`.
     #[must_use]
     pub fn duration(&self, i: usize) -> Option<u64> {

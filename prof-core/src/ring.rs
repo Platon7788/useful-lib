@@ -14,9 +14,13 @@
 //! считает потерю ([`RingWriter::add_dropped`]), а при возобновлении пишет
 //! сырую запись `GAP` ([`crate::raw::GAP`]).
 //!
-//! Модуль публичный ради будущего `prof-fast` (Фаза 1b): быстрый передний
-//! край с `unsafe` TLS заменяет только привязку потока, а кольцо, раскладку
-//! сырых записей ([`crate::raw`]) и перекодировщик берёт отсюда.
+//! Память кольца — один `Arc<[AtomicU64]>`: в начале управляющие слова
+//! (голова, хвост, счётчик потерь, флаг закрытия; голова и хвост — на
+//! разных кэш-линиях), с [`DATA_OFFSET`] — данные. Такую память можно
+//! отдать быстрому переднему краю `prof-fast` (фича `fast`), не раскрывая
+//! ему типов prof-core: он пишет в те же слова по той же раскладке и тому
+//! же протоколу, а потребитель, раскладка сырых записей ([`crate::raw`]) и
+//! перекодировщик остаются здесь.
 //!
 //! Под `--cfg loom` атомики — модельные (`tests/loom.rs`).
 
@@ -24,7 +28,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::raw::Words;
-use crate::sync::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::{AtomicU64, AtomicUsize, Ordering};
 
 /// Наименьшая ёмкость кольца в словах (больше самой длинной сырой записи).
 #[cfg(not(loom))]
@@ -35,9 +39,17 @@ pub const MIN_RING_WORDS: usize = 512;
 #[cfg(loom)]
 pub const MIN_RING_WORDS: usize = 4;
 
-/// Отдельная кэш-линия: `head` пишет производитель, `tail` — потребитель.
-#[repr(align(64))]
-struct Padded<T>(T);
+/// Индекс головы (пишет производитель) в памяти кольца.
+const HEAD: usize = 0;
+/// Индекс хвоста (пишет потребитель): 64 байта от головы — другая линия.
+const TAIL: usize = 8;
+/// Индекс счётчика потерь (пишет производитель, только при потерях).
+const DROPPED: usize = 16;
+/// Индекс флага закрытия (0 / 1).
+const CLOSED: usize = 17;
+/// Начало данных в памяти кольца: управляющие слова не делят кэш-линию с
+/// данными.
+pub const DATA_OFFSET: usize = 24;
 
 /// Бюджет памяти колец и бэклога синков (§4.3).
 ///
@@ -151,11 +163,9 @@ impl fmt::Debug for Budget {
 
 /// Кольцо слов одного потока ОС.
 pub struct ThreadRing {
-    head: Padded<AtomicU64>,
-    tail: Padded<AtomicU64>,
-    dropped: AtomicU64,
-    closed: AtomicBool,
-    words: Box<[AtomicU64]>,
+    /// Управляющие слова (`HEAD`, `TAIL`, `DROPPED`, `CLOSED`) и с
+    /// [`DATA_OFFSET`] — `mask + 1` слов данных.
+    mem: Arc<[AtomicU64]>,
     mask: usize,
     budget: Option<Arc<Budget>>,
 }
@@ -178,70 +188,100 @@ impl ThreadRing {
 
     fn alloc(words: usize, budget: Option<Arc<Budget>>) -> Self {
         Self {
-            head: Padded(AtomicU64::new(0)),
-            tail: Padded(AtomicU64::new(0)),
-            dropped: AtomicU64::new(0),
-            closed: AtomicBool::new(false),
-            words: (0..words).map(|_| AtomicU64::new(0)).collect(),
+            mem: (0..DATA_OFFSET + words)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
             mask: words - 1,
             budget,
         }
+    }
+
+    #[inline(always)]
+    fn head(&self) -> &AtomicU64 {
+        &self.mem[HEAD]
+    }
+
+    #[inline(always)]
+    fn tail(&self) -> &AtomicU64 {
+        &self.mem[TAIL]
+    }
+
+    /// Слово данных для позиции `pos` (счёт слов за жизнь кольца).
+    #[inline(always)]
+    fn slot(&self, pos: usize) -> &AtomicU64 {
+        &self.mem[DATA_OFFSET + (pos & self.mask)]
     }
 
     /// Ёмкость, слов.
     #[inline]
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.words.len()
+        self.mask + 1
     }
 
-    /// Память кольца, байт.
+    /// Память данных кольца, байт (её и считает бюджет; управляющие 192
+    /// байта не в счёт).
     #[inline]
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.words.len() * 8
+        self.capacity() * 8
     }
 
     /// Производитель ушёл (выход потока): всё записанное до этого видно
     /// потребителю, который прочитал `true` из [`ThreadRing::is_closed`].
     #[inline]
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.mem[CLOSED].store(1, Ordering::Release);
     }
 
     /// Производитель закрыл кольцо.
     #[inline]
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.mem[CLOSED].load(Ordering::Acquire) != 0
     }
 
     /// Потеряно событий за жизнь кольца (пишет производитель).
     #[inline]
     #[must_use]
     pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.mem[DROPPED].load(Ordering::Relaxed)
     }
 
     /// Опубликовано слов за жизнь кольца.
     #[inline]
     #[must_use]
     pub fn published(&self) -> u64 {
-        self.head.0.load(Ordering::Acquire)
+        self.head().load(Ordering::Acquire)
     }
 
     /// Прочитано потребителем слов за жизнь кольца.
     #[inline]
     #[must_use]
     pub fn consumed(&self) -> u64 {
-        self.tail.0.load(Ordering::Acquire)
+        self.tail().load(Ordering::Acquire)
+    }
+
+    /// Производитель `prof-fast` (фича `fast`) на этой памяти: пишет те же
+    /// слова по той же раскладке и протоколу, закрывает кольцо при `drop`.
+    /// Второй производитель на кольцо — ошибка вызывающего.
+    #[cfg(all(feature = "fast", not(loom)))]
+    pub(crate) fn fast_producer(&self) -> Option<prof_fast::Producer> {
+        let layout = prof_fast::Layout {
+            head: HEAD,
+            tail: TAIL,
+            dropped: DROPPED,
+            closed: CLOSED,
+            data: DATA_OFFSET,
+        };
+        prof_fast::Producer::new(Arc::clone(&self.mem), layout).ok()
     }
 }
 
 impl Drop for ThreadRing {
     fn drop(&mut self) {
         if let Some(budget) = &self.budget {
-            budget.release(self.words.len() * 8);
+            budget.release(self.bytes());
         }
     }
 }
@@ -264,8 +304,9 @@ pub struct RingWriter {
     head: u64,
     cached_tail: u64,
     cap: u64,
-    mask: usize,
     dropped: u64,
+    /// Закрыть кольцо при `drop` (снимается [`RingWriter::into_ring`]).
+    close_on_drop: bool,
 }
 
 impl RingWriter {
@@ -273,17 +314,26 @@ impl RingWriter {
     /// использования (данные перемешаются, но без UB и паник).
     #[must_use]
     pub fn new(ring: Arc<ThreadRing>) -> Self {
-        let head = ring.head.0.load(Ordering::Acquire);
-        let cached_tail = ring.tail.0.load(Ordering::Acquire);
-        let dropped = ring.dropped.load(Ordering::Relaxed);
+        let head = ring.head().load(Ordering::Acquire);
+        let cached_tail = ring.tail().load(Ordering::Acquire);
+        let dropped = ring.dropped();
         Self {
             cap: ring.capacity() as u64,
-            mask: ring.mask,
             ring,
             head,
             cached_tail,
             dropped,
+            close_on_drop: true,
         }
+    }
+
+    /// Отдать кольцо, **не** закрывая его: запись продолжит другой
+    /// производитель (например, `prof-fast` после установки профайлера),
+    /// который прочитает голову и счётчик потерь из памяти кольца.
+    #[must_use]
+    pub fn into_ring(mut self) -> Arc<ThreadRing> {
+        self.close_on_drop = false;
+        Arc::clone(&self.ring)
     }
 
     /// Кольцо.
@@ -300,12 +350,13 @@ impl RingWriter {
         if head.wrapping_sub(self.cached_tail) + 2 > self.cap && !self.refresh(2) {
             return false;
         }
-        let words = &self.ring.words;
         let at = head as usize;
-        words[at & self.mask].store(w0, Ordering::Relaxed);
-        words[at.wrapping_add(1) & self.mask].store(w1, Ordering::Relaxed);
+        self.ring.slot(at).store(w0, Ordering::Relaxed);
+        self.ring
+            .slot(at.wrapping_add(1))
+            .store(w1, Ordering::Relaxed);
         self.head = head + 2;
-        self.ring.head.0.store(self.head, Ordering::Release);
+        self.ring.head().store(self.head, Ordering::Release);
         true
     }
 
@@ -319,35 +370,37 @@ impl RingWriter {
     #[cold]
     #[inline(never)]
     fn refresh(&mut self, need: u64) -> bool {
-        self.cached_tail = self.ring.tail.0.load(Ordering::Acquire);
+        self.cached_tail = self.ring.tail().load(Ordering::Acquire);
         self.head.wrapping_sub(self.cached_tail) + need <= self.cap
     }
 
     /// Записать слово `offset` от текущей головы (после [`RingWriter::reserve`]).
     #[inline]
     pub fn put(&self, offset: usize, word: u64) {
-        let at = (self.head as usize).wrapping_add(offset) & self.mask;
-        self.ring.words[at].store(word, Ordering::Relaxed);
+        let at = (self.head as usize).wrapping_add(offset);
+        self.ring.slot(at).store(word, Ordering::Relaxed);
     }
 
     /// Опубликовать `words` записанных слов.
     #[inline]
     pub fn publish(&mut self, words: usize) {
         self.head += words as u64;
-        self.ring.head.0.store(self.head, Ordering::Release);
+        self.ring.head().store(self.head, Ordering::Release);
     }
 
     /// Учесть `n` потерянных событий (счётчик кольца для потребителя).
     #[inline]
     pub fn add_dropped(&mut self, n: u64) {
         self.dropped += n;
-        self.ring.dropped.store(self.dropped, Ordering::Relaxed);
+        self.ring.mem[DROPPED].store(self.dropped, Ordering::Relaxed);
     }
 }
 
 impl Drop for RingWriter {
     fn drop(&mut self) {
-        self.ring.close();
+        if self.close_on_drop {
+            self.ring.close();
+        }
     }
 }
 
@@ -372,7 +425,7 @@ impl RingReader {
     /// Читатель кольца.
     #[must_use]
     pub fn new(ring: Arc<ThreadRing>) -> Self {
-        let tail = ring.tail.0.load(Ordering::Acquire);
+        let tail = ring.tail().load(Ordering::Acquire);
         Self { ring, tail }
     }
 
@@ -386,13 +439,12 @@ impl RingReader {
     /// Опубликованные и ещё не прочитанные слова.
     #[must_use]
     pub fn view(&self) -> RingView<'_> {
-        let head = self.ring.head.0.load(Ordering::Acquire);
+        let head = self.ring.head().load(Ordering::Acquire);
         let len = usize::try_from(head.wrapping_sub(self.tail))
             .unwrap_or(usize::MAX)
             .min(self.ring.capacity());
         RingView {
-            words: &self.ring.words,
-            mask: self.ring.mask,
+            ring: &self.ring,
             base: self.tail as usize,
             len,
         }
@@ -401,21 +453,20 @@ impl RingReader {
     /// Вернуть производителю `words` прочитанных слов.
     pub fn consume(&mut self, words: usize) {
         self.tail += words as u64;
-        self.ring.tail.0.store(self.tail, Ordering::Release);
+        self.ring.tail().store(self.tail, Ordering::Release);
     }
 
     /// Всё опубликованное прочитано.
     #[must_use]
     pub fn is_drained(&self) -> bool {
-        self.ring.head.0.load(Ordering::Acquire) == self.tail
+        self.ring.head().load(Ordering::Acquire) == self.tail
     }
 }
 
 /// Окно опубликованных слов кольца (индексы с нуля).
 #[derive(Clone, Copy)]
 pub struct RingView<'a> {
-    words: &'a [AtomicU64],
-    mask: usize,
+    ring: &'a ThreadRing,
     base: usize,
     len: usize,
 }
@@ -428,7 +479,9 @@ impl Words for RingView<'_> {
 
     #[inline]
     fn at(&self, i: usize) -> u64 {
-        self.words[self.base.wrapping_add(i) & self.mask].load(Ordering::Relaxed)
+        self.ring
+            .slot(self.base.wrapping_add(i))
+            .load(Ordering::Relaxed)
     }
 }
 
@@ -477,5 +530,24 @@ mod tests {
         assert_eq!(budget.overcommitted(), 1);
         drop((a, b, c));
         assert_eq!(budget.used(), 0);
+    }
+
+    /// Производитель `prof-fast` пишет в ту же память, читатель prof-core
+    /// видит его записи, `drop` производителя закрывает кольцо.
+    #[cfg(feature = "fast")]
+    #[test]
+    fn fast_producer_shares_the_memory_and_protocol() {
+        let ring = Arc::new(ThreadRing::new(MIN_RING_WORDS));
+        let mut r = RingReader::new(Arc::clone(&ring));
+        let mut p = ring.fast_producer().expect("раскладка подходит");
+        assert_eq!(p.capacity(), ring.capacity());
+        assert!(p.try_push2(5, 6));
+        p.add_dropped(2);
+        let view = r.view();
+        assert_eq!((view.len(), view.at(0), view.at(1)), (2, 5, 6));
+        r.consume(2);
+        assert_eq!(ring.dropped(), 2);
+        drop(p);
+        assert!(ring.is_closed() && r.is_drained());
     }
 }

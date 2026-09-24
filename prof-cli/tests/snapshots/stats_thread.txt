@@ -1,0 +1,18 @@
+base.prof: 141000 zones, 3 threads, whole capture, sorted by total, calls/frame of 'frame'
+
+thread 1 'main'
+  name    count   total     self   self%     mean      p50      p95      p99      max  calls/frame
+  render    600  2.91 s  90.1 ms   1.6 %  4.85 ms  4.85 ms  4.85 ms  4.85 ms  4.95 ms          1.0
+  update    600  2.75 s  61.2 ms   1.1 %  4.59 ms  4.33 ms  4.33 ms  4.33 ms  43.4 ms          1.0
+  draw    12000  1.80 s   1.80 s  31.8 %   150 us   152 us   157 us   157 us   157 us         20.0
+  … 7 more
+
+thread 2 'worker 0'
+  name        count   total    self   self%     mean      p50      p95      p99      max  calls/frame
+  worker_job    600  1.50 s  301 ms  20.0 %  2.50 ms  2.56 ms  2.56 ms  2.56 ms  2.61 ms          1.0
+  decode        600  1.20 s  1.20 s  80.0 %  2.00 ms  2.00 ms  2.06 ms  2.10 ms  2.10 ms          1.0
+
+thread 3 'worker 1'
+  name        count   total    self   self%     mean      p50      p95      p99      max  calls/frame
+  worker_job    600  1.50 s  300 ms  20.0 %  2.50 ms  2.56 ms  2.56 ms  2.56 ms  2.61 ms          1.0
+  decode        600  1.20 s  1.20 s  80.0 %  2.00 ms  2.00 ms  2.06 ms  2.10 ms  2.10 ms          1.0

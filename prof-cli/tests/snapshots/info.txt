@@ -1,0 +1,19 @@
+file       base.prof (1.02 MiB)
+app        synth 1.0 (pid 4242)
+system     synthetic, 8 logical cores
+clock      manual, 1.000 ns/tick
+overhead   zone pair 20.0 ns; instrumentation ~0.033 % of busy time (2.82 ms), 1 flagged callsite(s)
+span       10.2 s
+zones      141000 in 3 threads, 12 zone callsites, max depth 3
+other      6 messages, 1 series, 0 annotations
+integrity  complete
+
+frame sets
+  name   kind        frames     mean      p50      p95      p99      max  hitches
+  frame  continuous     600  17.0 ms  16.7 ms  16.7 ms  16.7 ms  48.4 ms        6
+
+threads
+  id  name       zones    busy    util  dropped  state
+  1   main      138600  5.66 s  55.6 %        0  alive
+  2   worker 0    1200  1.50 s  14.7 %        0  exited
+  3   worker 1    1200  1.50 s  14.7 %        0  exited

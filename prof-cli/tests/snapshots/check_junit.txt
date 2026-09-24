@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="prof check slow.prof" tests="10" failures="5">
+  <testcase classname="prof" name="data.loss"/>
+  <testcase classname="prof" name="overhead.profiler"/>
+  <testcase classname="prof" name="frame.hitch">
+    <failure message="frame: 6 hitches in 600 frames (1.0 %), worst 50.1 ms (3.0x median)">median frame 16.7 ms, p99 16.7 ms, hitch = &gt; 20.0 ms or &gt; 2x rolling median (120 frames)
+frame #484 50.1 ms (median 16.7 ms): narrowphase +39.4 ms self (41.0 ms vs typical 1.60 ms)
+frame #387 49.0 ms (median 16.7 ms): narrowphase +38.3 ms self (39.9 ms vs typical 1.60 ms)
+frame #193 48.5 ms (median 16.7 ms): narrowphase +37.8 ms self (39.4 ms vs typical 1.60 ms)</failure>
+  </testcase>
+  <testcase classname="prof" name="frame.budget">
+    <failure message="frame set &apos;frame&apos;: max 50.1 ms &gt; budget 30.0 ms">600 frames, mean 17.0 ms, p95 16.7 ms, p99 16.7 ms, max 50.1 ms, 6 over 20.0 ms</failure>
+  </testcase>
+  <testcase classname="prof" name="zone.budget">
+    <failure message="submit: mean 999 us &gt; budget 500 us">600 calls, mean 999 us, p95 1.04 ms, p99 1.05 ms, max 1.05 ms</failure>
+    <failure message="draw: p95 235 us &gt; budget 100 us">12000 calls, mean 225 us, p95 235 us, p99 236 us, max 236 us</failure>
+    <failure message="draw: calls/frame 20.0 &gt; budget 10.0">12000 calls, mean 225 us, p95 235 us, p99 236 us, max 236 us</failure>
+    <system-out>[warn] budget for unknown zone &apos;ghost&apos;</system-out>
+  </testcase>
+  <testcase classname="prof" name="zone.regression">
+    <failure message="draw: regression +1.50 ms/frame (+50.1 %) vs baseline">3.00 ms -&gt; 4.50 ms/frame; mean/call +75.1 us, p95 +76.0 us, calls +0; noise sigma 1.42 us (z = 1058.3)</failure>
+    <failure message="render: regression +1.50 ms/frame (+31.0 %) vs baseline">4.85 ms -&gt; 6.35 ms/frame; mean/call +1.50 ms, p95 +1.57 ms, calls +0; noise sigma 2.68 us (z = 561.7)</failure>
+  </testcase>
+  <testcase classname="prof" name="overhead.instrumentation">
+    <failure message="instrumentation ~0.030 % of busy time &gt; budget 0.01 %">141000 zones x 20.0 ns/pair = 2.82 ms of 9.56 s busy</failure>
+    <system-out>[warn] tiny: instrumentation ~0.087 % of parent (120000 calls, mean 30 ns)</system-out>
+  </testcase>
+  <testcase classname="prof" name="thread.idle_main"/>
+  <testcase classname="prof" name="zone.noisy"/>
+  <testcase classname="prof" name="reserved"/>
+</testsuite>

@@ -1,0 +1,19 @@
+prof check base.prof with budgets budgets_ok.toml: 0 error(s), 2 warning(s), 0 info
+
+WARN  frame.hitch              frame: 6 hitches in 600 frames (1.0 %), worst 48.4 ms (2.9x median)
+      median frame 16.7 ms, p99 16.7 ms, hitch = > 60.0 ms or > 2x rolling median (120 frames)
+      frame #193 48.4 ms (median 16.7 ms): narrowphase +39.1 ms self (40.7 ms vs typical 1.60 ms)
+      frame #387 48.2 ms (median 16.7 ms): narrowphase +38.9 ms self (40.5 ms vs typical 1.60 ms)
+      frame #581 47.8 ms (median 16.7 ms): narrowphase +38.6 ms self (40.2 ms vs typical 1.60 ms)
+      -> frame #193 at 3.247 s (48.4 ms)
+      -> frame #387 at 6.543 s (48.2 ms)
+      -> frame #581 at 9.838 s (47.8 ms)
+      -> frame #290 at 4.895 s (47.8 ms)
+      -> frame #484 at 8.190 s (47.3 ms)
+      -> … 2 more
+
+WARN  overhead.instrumentation tiny: instrumentation ~0.087 % of parent (120000 calls, mean 30 ns)
+      zone is barely longer than the instrumentation: 120000 calls x 20.0 ns/pair = 2.40 ms; candidate for sampling or removal
+      -> callsite tiny
+
+result: ok

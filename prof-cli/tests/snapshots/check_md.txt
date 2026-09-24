@@ -1,0 +1,16 @@
+### prof check `slow.prof` — FAIL
+
+8 error(s), 2 warning(s), 0 info with budgets budgets_bad.toml vs baseline base.prof
+
+| severity | rule | finding | where |
+|---|---|---|---|
+| error | `frame.hitch` | frame: 6 hitches in 600 frames (1.0 %), worst 50.1 ms (3.0x median) | frame #484 at 8.194 s (50.1 ms); frame #387 at 6.545 s (49.0 ms); frame #193 at 3.248 s (48.5 ms) |
+| error | `frame.budget` | frame set 'frame': max 50.1 ms > budget 30.0 ms | frame #484 at 8.194 s (50.1 ms) |
+| error | `zone.budget` | submit: mean 999 us > budget 500 us | callsite submit; zone on thread 1, depth 1, at 5.404 s |
+| error | `zone.budget` | draw: p95 235 us > budget 100 us | callsite draw; zone on thread 1, depth 1, at 3.535 s |
+| error | `zone.budget` | draw: calls/frame 20.0 > budget 10.0 | callsite draw; zone on thread 1, depth 1, at 3.535 s |
+| error | `zone.regression` | draw: regression +1.50 ms/frame (+50.1 %) vs baseline | callsite draw |
+| error | `zone.regression` | render: regression +1.50 ms/frame (+31.0 %) vs baseline | callsite render |
+| error | `overhead.instrumentation` | instrumentation ~0.030 % of busy time > budget 0.01 % |  |
+| warn | `zone.budget` | budget for unknown zone 'ghost' |  |
+| warn | `overhead.instrumentation` | tiny: instrumentation ~0.087 % of parent (120000 calls, mean 30 ns) | callsite tiny |
