@@ -7,8 +7,10 @@
 //! двоичным поиском; статистика и дерево вызовов всей истории ведутся
 //! инкрементально.
 
+mod chunked;
 mod control;
 mod lane;
+mod lod;
 mod series;
 mod stats;
 mod tree;
@@ -26,8 +28,9 @@ use crate::format::{
 use crate::location::{Location, LocationId};
 use crate::snapshot::Snapshot;
 
+pub use chunked::{ChunkIter, ChunkSlice, Zones};
 pub use control::{CallsiteControl, FilteredZones, RecordingSettings, StateChange};
-pub use lane::{Lane, MessageEvent, OPEN, Zone};
+pub use lane::{Lane, LodRun, MessageEvent, OPEN, Zone};
 pub use series::{FrameSet, Series, SeriesKind};
 pub use stats::{Histogram, ScopeStats, StatsOrder, StatsScratch};
 
@@ -179,6 +182,31 @@ impl Integrity {
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.dropped_events == 0 && self.malformed_records == 0 && self.lost_blocks == 0
+    }
+}
+
+/// Оценка памяти истории ([`Capture::memory`]), байт — по ёмкостям
+/// контейнеров, без накладных расходов аллокатора.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemoryUsage {
+    /// Зоны.
+    pub zones: usize,
+    /// Индексы: узлы дерева вызовов, префиксные суммы, дерево всей
+    /// истории, статистика колсайтов.
+    pub indexes: usize,
+    /// LOD-пирамида.
+    pub lod: usize,
+    /// Текст: приписки зон, строки, сообщения.
+    pub text: usize,
+    /// Кадры, графики, прочее.
+    pub other: usize,
+}
+
+impl MemoryUsage {
+    /// Всего, байт.
+    #[must_use]
+    pub const fn total(&self) -> usize {
+        self.zones + self.indexes + self.lod + self.text + self.other
     }
 }
 
@@ -494,6 +522,25 @@ impl Capture {
     #[must_use]
     pub fn recording_settings(&self) -> Option<RecordingSettings> {
         self.control.settings()
+    }
+
+    /// Оценка занятой памяти по частям (`O(потоки × глубины + наборы)`).
+    #[must_use]
+    pub fn memory(&self) -> MemoryUsage {
+        let mut m = MemoryUsage::default();
+        for lane in &self.lanes {
+            let (zones, index, lod, text) = lane.heap_bytes();
+            m.zones += zones;
+            m.indexes += index;
+            m.lod += lod;
+            m.text += text;
+        }
+        m.indexes += self.tree.heap_bytes() + self.totals.capacity() * std::mem::size_of::<Acc>();
+        m.other += self.frames.iter().map(FrameSet::heap_bytes).sum::<usize>()
+            + self.series.iter().map(Series::heap_bytes).sum::<usize>()
+            + self.gaps.capacity() * std::mem::size_of::<GapEvent>()
+            + self.locations.capacity() * std::mem::size_of::<Location>();
+        m
     }
 
     /// Самый ранний хранимый момент.
@@ -1050,7 +1097,7 @@ impl Capture {
             *active = active.saturating_sub(1);
         }
         if let Some(sums) = l.sums.get_mut(depth) {
-            sums.on_close(duration);
+            sums.on_close(zone.start_ns, zone.end_ns);
         }
         if let Some(&node) = l.nodes.get(depth).and_then(|v| v.last()) {
             self.tree.add(node, duration, self_ns);
@@ -1118,12 +1165,12 @@ impl Capture {
             let lane = &mut self.lanes[lane_index];
             let mut removed_lane = 0usize;
             for depth in 0..lane.depths.len() {
-                let zones = &lane.depths[depth];
+                let zones = lane.depths[depth].view();
                 let k = zones.partition_point(|z| z.end_ns < cut_ns);
                 if k == 0 {
                     continue;
                 }
-                for (i, zone) in zones[..k].iter().enumerate() {
+                for (i, zone) in zones.slice(0..k).iter().enumerate() {
                     let duration = zone.end_ns - zone.start_ns;
                     let total = if zone.is_recursive() { 0 } else { duration };
                     let self_ns = duration.saturating_sub(zone.child_ns);
@@ -1143,12 +1190,13 @@ impl Capture {
                         lane.dead_text += text.len as usize;
                     }
                 }
-                lane.depths[depth].drain(..k);
+                lane.depths[depth].drain_front(k);
                 if let Some(nodes) = lane.nodes.get_mut(depth) {
-                    nodes.drain(..k.min(nodes.len()));
+                    nodes.drain_front(k);
                 }
+                let first_start = lane.depths[depth].first().map(|z| z.start_ns);
                 if let Some(sums) = lane.sums.get_mut(depth) {
-                    sums.on_drain(k);
+                    sums.on_drain(k, first_start);
                 }
                 removed_lane += k;
             }
@@ -1225,7 +1273,7 @@ impl Capture {
         self.lanes
             .iter()
             .flat_map(|l| l.depths.iter())
-            .map(|zones| zones.partition_point(|z| z.end_ns < t))
+            .map(|zones| zones.view().partition_point(|z| z.end_ns < t))
             .sum()
     }
 

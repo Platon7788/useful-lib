@@ -347,6 +347,12 @@ pub(crate) struct HistoryTree {
 }
 
 impl HistoryTree {
+    /// Оценка занятой кучи, байт.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.nodes.capacity() * std::mem::size_of::<CallNode>()
+            + self.lookup.capacity() * (std::mem::size_of::<((u32, u32), u32)>() + 1)
+    }
+
     /// Узел колсайта `location` под `parent` (создаётся по требованию).
     pub(crate) fn child(&mut self, parent: u32, location: LocationId, depth: usize) -> u32 {
         let key = (parent, location.raw());

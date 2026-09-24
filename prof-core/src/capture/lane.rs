@@ -15,6 +15,8 @@ use crate::format::{Level, ZoneValue};
 use crate::location::LocationId;
 
 use super::TimeRange;
+use super::chunked::{ChunkedVec, Zones};
+use super::lod::{Lod, Run};
 
 /// Конец открытой зоны.
 pub const OPEN: u64 = u64::MAX;
@@ -177,6 +179,9 @@ pub struct MessageEvent {
 /// [`CHUNK`] зон: точная сумма любого отрезка за `O(CHUNK)` при 8 байт на
 /// 64 зоны. Номера зон — логические (с начала записи), удаление старых
 /// сдвигает `base`.
+///
+/// Здесь же — LOD-пирамида глубины ([`Lane::lod_runs`]): участки ведутся
+/// при закрытии зон и срезаются удержанием вместе с суммами.
 #[derive(Clone, Debug)]
 pub(crate) struct DepthSums {
     /// Логический номер зоны `zones[0]`.
@@ -188,6 +193,8 @@ pub(crate) struct DepthSums {
     /// `chunks[j - chunk_base]` = сумма зон `[0, CHUNK * j)`.
     chunks: VecDeque<u64>,
     chunk_base: u64,
+    /// LOD-пирамида (слитые участки по уровням).
+    lod: Lod,
 }
 
 impl Default for DepthSums {
@@ -198,12 +205,15 @@ impl Default for DepthSums {
             total: 0,
             chunks: VecDeque::from([0]),
             chunk_base: 0,
+            lod: Lod::default(),
         }
     }
 }
 
 impl DepthSums {
-    pub(crate) fn on_close(&mut self, duration: u64) {
+    pub(crate) fn on_close(&mut self, start_ns: u64, end_ns: u64) {
+        let duration = end_ns.saturating_sub(start_ns);
+        self.lod.on_close(start_ns, end_ns);
         self.total = self.total.saturating_add(duration);
         self.closed += 1;
         if self.closed.is_multiple_of(CHUNK) {
@@ -211,13 +221,20 @@ impl DepthSums {
         }
     }
 
-    pub(crate) fn on_drain(&mut self, k: usize) {
+    /// Удалены первые `k` зон; `first_start` — начало новой первой.
+    pub(crate) fn on_drain(&mut self, k: usize, first_start: Option<u64>) {
         self.base += k as u64;
+        self.lod.on_drain(self.base, first_start);
         let keep_from = self.base / CHUNK;
         while self.chunk_base < keep_from && self.chunks.len() > 1 {
             self.chunks.pop_front();
             self.chunk_base += 1;
         }
+    }
+
+    /// Память `(префиксные суммы, LOD-пирамида)`, байт.
+    pub(crate) fn heap_bytes(&self) -> (usize, usize) {
+        (self.chunks.capacity() * 8, self.lod.heap_bytes())
     }
 
     fn chunk(&self, j: u64) -> Option<u64> {
@@ -226,13 +243,18 @@ impl DepthSums {
     }
 
     /// Сумма закрытых зон `[0, l)` (логически), `base <= l <= closed`.
-    fn prefix(&self, zones: &[Zone], l: u64) -> u64 {
+    fn prefix(&self, zones: Zones<'_>, l: u64) -> u64 {
         let dur = |from: u64, to: u64| -> u64 {
             let a = usize::try_from(from - self.base).unwrap_or(usize::MAX);
             let b = usize::try_from(to - self.base).unwrap_or(usize::MAX);
+            if a > b || b > zones.len() {
+                return 0;
+            }
             zones
-                .get(a..b)
-                .map_or(0, |s| s.iter().map(|z| z.end_ns - z.start_ns).sum())
+                .slice(a..b)
+                .iter()
+                .map(|z| z.end_ns - z.start_ns)
+                .sum()
         };
         let j = l / CHUNK;
         if j * CHUNK >= self.base
@@ -250,14 +272,27 @@ impl DepthSums {
     }
 }
 
+/// Слитый участок LOD ([`Lane::lod_runs`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LodRun {
+    /// Начало первой зоны, нс.
+    pub start_ns: u64,
+    /// Самый поздний конец зон участка, нс.
+    pub end_ns: u64,
+    /// Зоны участка — индексы в [`Lane::zones`] той же глубины.
+    pub zones: Range<usize>,
+    /// Одна длинная зона: рисуется отдельно, соседи к ней не прилипают.
+    pub long: bool,
+}
+
 /// Дорожка одного потока ОС.
 #[derive(Clone, Debug)]
 pub struct Lane {
     pub(crate) thread_id: u32,
     pub(crate) name: Arc<str>,
-    pub(crate) depths: Vec<Vec<Zone>>,
+    pub(crate) depths: Vec<ChunkedVec<Zone>>,
     /// Узлы дерева вызовов всей истории, параллельно `depths`.
-    pub(crate) nodes: Vec<Vec<u32>>,
+    pub(crate) nodes: Vec<ChunkedVec<u32>>,
     /// Префиксные суммы длительностей, параллельно `depths`.
     pub(crate) sums: Vec<DepthSums>,
     /// Открытых зон (глубина следующей).
@@ -368,10 +403,16 @@ impl Lane {
     }
 
     /// Все зоны глубины `depth`, по возрастанию начала (и конца).
+    ///
+    /// Вид на кусочное хранилище ([`Zones`]): индексация, `iter`,
+    /// `partition_point`, `slice` — как у среза, но без сплошной памяти
+    /// (история растёт и срезается без копирования).
     #[inline]
     #[must_use]
-    pub fn zones(&self, depth: usize) -> &[Zone] {
-        self.depths.get(depth).map_or(&[], Vec::as_slice)
+    pub fn zones(&self, depth: usize) -> Zones<'_> {
+        self.depths
+            .get(depth)
+            .map_or(Zones::empty(), ChunkedVec::view)
     }
 
     /// Индексы зон глубины `depth`, пересекающих окно `range`.
@@ -391,16 +432,19 @@ impl Lane {
             let end = z.end_ns;
             end < range.start_ns || (end == range.start_ns && z.start_ns < end)
         });
-        let to = from + zones[from..].partition_point(|z| z.start_ns < range.end_ns);
+        let to = from
+            + zones
+                .tail(from)
+                .partition_point(|z| z.start_ns < range.end_ns);
         from..to
     }
 
     /// Зоны глубины `depth`, пересекающие окно.
     #[inline]
     #[must_use]
-    pub fn zones_in(&self, depth: usize, range: TimeRange) -> &[Zone] {
+    pub fn zones_in(&self, depth: usize, range: TimeRange) -> Zones<'_> {
         let r = self.zone_range(depth, range);
-        &self.zones(depth)[r]
+        self.zones(depth).slice(r)
     }
 
     /// Точная сумма длительностей зон `zones(depth)[range]` (открытая — до
@@ -429,9 +473,53 @@ impl Lane {
         sums.prefix(zones, lb) - sums.prefix(zones, la) + extra
     }
 
+    /// LOD: слитые участки закрытых зон глубины `depth`, пересекающие
+    /// окно `range`, для масштаба, где зона короче `max_merged_ns` не
+    /// видна отдельно (обычно `lod_px × нс на пиксель`).
+    ///
+    /// Участок — либо одна длинная зона ([`LodRun::long`], рисуется как
+    /// есть), либо подряд идущие короткие зоны (`< max_merged_ns`) с
+    /// промежутками меньше `max_merged_ns / 2`. Обход — последовательное
+    /// чтение пирамиды, без обращений к самим зонам. Открытая зона (всегда
+    /// последняя на глубине) в участки не входит.
+    ///
+    /// `None` — пирамида для такого масштаба не нужна или не ведётся (зоны
+    /// разрежены: участков почти столько же, сколько зон); тогда обход по
+    /// зонам с [`Lane::skip_until`] дёшев.
+    #[must_use]
+    pub fn lod_runs(
+        &self,
+        depth: usize,
+        range: TimeRange,
+        max_merged_ns: u64,
+    ) -> Option<impl Iterator<Item = LodRun> + '_> {
+        let sums = self.sums.get(depth)?;
+        let (runs, cur) = sums.lod.level_for(max_merged_ns)?;
+        let base = sums.base;
+        let from = runs.partition_point(|r| r.end_ns <= range.start_ns);
+        Some(
+            runs.range(from..)
+                .copied()
+                .chain(cur.filter(|r| r.end_ns > range.start_ns))
+                .take_while(move |r| r.start_ns < range.end_ns)
+                .filter(|r| r.count > 0)
+                .map(move |r: Run| {
+                    let a = usize::try_from(r.first - base).unwrap_or(usize::MAX);
+                    LodRun {
+                        start_ns: r.start_ns,
+                        end_ns: r.end_ns,
+                        zones: a..a.saturating_add(usize::try_from(r.count).unwrap_or(usize::MAX)),
+                        long: r.long,
+                    }
+                }),
+        )
+    }
+
     /// Первая зона глубины `depth` с индексом `>= from`, у которой конец
     /// позже `t` — «перепрыгнуть» плотный участок при LOD. Галопирующий
-    /// поиск: `O(log k)`, где `k` — сколько зон пропущено.
+    /// поиск: `O(log k)`, где `k` — сколько зон пропущено. На крупном
+    /// масштабе таймлайн берёт участки из пирамиды ([`Lane::lod_runs`]) и
+    /// сюда не приходит.
     #[must_use]
     pub fn skip_until(&self, depth: usize, from: usize, t: u64) -> usize {
         let zones = self.zones(depth);
@@ -447,7 +535,7 @@ impl Lane {
             step = step.saturating_mul(2);
         }
         let hi = hi.min(zones.len());
-        lo + zones[lo..hi].partition_point(|z| z.end_ns <= t)
+        lo + zones.slice(lo..hi).partition_point(|z| z.end_ns <= t)
     }
 
     fn extra(&self, zone: &Zone) -> Option<&ZoneExtra> {
@@ -527,7 +615,7 @@ impl Lane {
         let zones = self.zones(depth);
         let index = zones.partition_point(|z| z.start_ns <= t);
         let index = index.checked_sub(1)?;
-        let zone = &zones[index];
+        let zone = zones.get(index)?;
         (t < zone.end_or(now_ns) || (zone.start_ns == t)).then_some((index, zone))
     }
 
@@ -637,11 +725,37 @@ impl Lane {
         self.active.get_mut(index)
     }
 
+    /// Оценка занятой кучи, байт (по ёмкостям): зоны, индексы (узлы
+    /// дерева, суммы), LOD-пирамида, текст (приписки, строки, сообщения).
+    pub(crate) fn heap_bytes(&self) -> (usize, usize, usize, usize) {
+        use std::mem::size_of;
+        let zones = self.depths.capacity() * size_of::<ChunkedVec<Zone>>()
+            + self
+                .depths
+                .iter()
+                .map(ChunkedVec::heap_bytes)
+                .sum::<usize>();
+        let mut index = self.nodes.capacity() * size_of::<ChunkedVec<u32>>()
+            + self.nodes.iter().map(ChunkedVec::heap_bytes).sum::<usize>()
+            + self.sums.capacity() * size_of::<DepthSums>()
+            + self.active.capacity() * 2;
+        let mut lod = 0;
+        for s in &self.sums {
+            let (sums, pyramid) = s.heap_bytes();
+            index += sums;
+            lod += pyramid;
+        }
+        let text = self.text.capacity()
+            + self.extras.capacity() * size_of::<ZoneExtra>()
+            + self.messages.capacity() * size_of::<MessageEvent>();
+        (zones, index, lod, text)
+    }
+
     /// Добавить глубину (зоны, узлы, суммы — параллельно).
     pub(crate) fn ensure_depth(&mut self, depth: usize) {
         while self.depths.len() <= depth {
-            self.depths.push(Vec::new());
-            self.nodes.push(Vec::new());
+            self.depths.push(ChunkedVec::default());
+            self.nodes.push(ChunkedVec::default());
             self.sums.push(DepthSums::default());
         }
     }
@@ -661,10 +775,11 @@ mod tests {
             z.end_ns = t + i % 7 + 1;
             t = z.end_ns + 3;
             lane.depths[0].push(z);
-            lane.sums[0].on_close(z.end_ns - z.start_ns);
+            lane.sums[0].on_close(z.start_ns, z.end_ns);
         }
         let naive = |lane: &Lane, a: usize, b: usize| -> u64 {
-            lane.zones(0)[a..b]
+            lane.zones(0)
+                .slice(a..b)
                 .iter()
                 .map(|z| z.end_ns - z.start_ns)
                 .sum()
@@ -683,8 +798,8 @@ mod tests {
                 "{a}..{b}"
             );
         }
-        lane.depths[0].drain(..130);
-        lane.sums[0].on_drain(130);
+        lane.depths[0].drain_front(130);
+        lane.sums[0].on_drain(130, None);
         let n = lane.zones(0).len();
         for (a, b) in [(0, n), (1, 2), (0, 60), (10, 500), (n - 3, n)] {
             assert_eq!(
@@ -702,5 +817,86 @@ mod tests {
             lane.duration_sum(0, n - 2..n, t + 50),
             naive(&lane, n - 2, n - 1) + 50
         );
+    }
+
+    #[test]
+    fn skip_until_matches_naive_across_drains_and_open_tail() {
+        let naive = |lane: &Lane, from: usize, t: u64| -> usize {
+            let z = lane.zones(0);
+            (from..z.len())
+                .find(|&i| z[i].end_ns > t)
+                .unwrap_or(z.len())
+        };
+        let mut lane = Lane::new(1, Arc::from("t"));
+        lane.ensure_depth(0);
+        let mut t = 0u64;
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let push = |lane: &mut Lane, t: &mut u64, len: u64, gap: u64| {
+            let mut z = Zone::new(*t, LocationId::from_raw(1));
+            z.end_ns = *t + len;
+            *t = z.end_ns + gap;
+            lane.depths[0].push(z);
+            lane.sums[0].on_close(z.start_ns, z.end_ns);
+        };
+        for _ in 0..2_000 {
+            let (len, gap) = (next() % 50, next() % 3);
+            push(&mut lane, &mut t, len, gap);
+        }
+        let check = |lane: &Lane, next: &mut dyn FnMut() -> u64| {
+            let n = lane.zones(0).len();
+            let end = lane.zones(0).last().map_or(0, |z| z.end_ns.min(t));
+            let start = lane.zones(0).first().map_or(0, |z| z.start_ns);
+            for _ in 0..3_000 {
+                let from = usize::try_from(next() % (n as u64 + 2)).unwrap();
+                let q = start.saturating_sub(5) + next() % (end - start + 10);
+                assert_eq!(
+                    lane.skip_until(0, from, q),
+                    naive(lane, from.min(n), q).max(from.min(n)),
+                    "from {from}, t {q}"
+                );
+            }
+            // Границы: до всего, после всего, ровно концы групп.
+            for i in (0..n).step_by(16).chain([n.saturating_sub(1)]) {
+                let e = lane.zones(0)[i].end_ns;
+                for q in [e.saturating_sub(1), e, e + 1] {
+                    assert_eq!(lane.skip_until(0, 0, q), naive(lane, 0, q), "t {q}");
+                }
+            }
+        };
+        check(&lane, &mut next);
+        // Удержание посреди группы.
+        lane.depths[0].drain_front(37);
+        lane.sums[0].on_drain(37, None);
+        check(&lane, &mut next);
+        lane.depths[0].drain_front(16 * 5);
+        lane.sums[0].on_drain(16 * 5, None);
+        check(&lane, &mut next);
+        // Незакрытый хвост и открытая зона.
+        for _ in 0..7 {
+            push(&mut lane, &mut t, 3, 1);
+        }
+        let mut open = Zone::new(t, LocationId::from_raw(1));
+        open.end_ns = OPEN;
+        lane.depths[0].push(open);
+        let n = lane.zones(0).len();
+        for q in [t - 1, t, t + 1_000, u64::MAX - 1] {
+            assert_eq!(lane.skip_until(0, 0, q), naive(&lane, 0, q), "t {q}");
+            assert_eq!(
+                lane.skip_until(0, n - 3, q),
+                naive(&lane, n - 3, q),
+                "t {q}"
+            );
+        }
+        // Всё удалено — индекс пуст, поиск по хвосту.
+        let k = lane.zones(0).len() - 1;
+        lane.depths[0].drain_front(k);
+        lane.sums[0].on_drain(k, None);
+        assert_eq!(lane.skip_until(0, 0, 0), 0);
     }
 }

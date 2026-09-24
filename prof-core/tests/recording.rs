@@ -438,7 +438,11 @@ fn analysis_requests_duration_sum_stats_for_and_history_tree() {
     let mut cap = capture_of(&p);
     let lane = cap.lanes().next().unwrap();
     let naive = |d: usize, r: std::ops::Range<usize>| -> u64 {
-        lane.zones(d)[r].iter().map(|z| z.end_ns - z.start_ns).sum()
+        lane.zones(d)
+            .slice(r)
+            .iter()
+            .map(|z| z.end_ns - z.start_ns)
+            .sum()
     };
     for r in [0..500, 3..4, 63..130, 100..900] {
         let r = r.start.min(1000)..r.end.min(1000);

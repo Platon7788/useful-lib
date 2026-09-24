@@ -426,3 +426,20 @@ impl Series {
         }
     }
 }
+
+impl FrameSet {
+    /// Оценка занятой кучи, байт.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.marks.capacity() * 8
+            + self.mark_threads.capacity() * 4
+            + self.spans.capacity() * 16
+            + self.span_threads.capacity() * 4
+    }
+}
+
+impl Series {
+    /// Оценка занятой кучи, байт.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.points.capacity() * 16 + self.threads.capacity() * 4
+    }
+}
