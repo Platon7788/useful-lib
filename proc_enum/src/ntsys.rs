@@ -20,13 +20,13 @@
 #![cfg(windows)]
 #![allow(non_snake_case, non_camel_case_types)]
 
+pub use syscalls::{CLIENT_ID, HANDLE, OBJECT_ATTRIBUTES, PVOID, ULONG, UNICODE_STRING};
 pub use syscalls::{PROCESS_QUERY_LIMITED_INFORMATION, STATUS_INFO_LENGTH_MISMATCH};
 pub use syscalls::{
     nt_close as NtClose, nt_open_process as NtOpenProcess,
     nt_query_information_process as NtQueryInformationProcess,
     nt_query_system_information as NtQuerySystemInformation,
 };
-pub use syscalls::{CLIENT_ID, HANDLE, OBJECT_ATTRIBUTES, PVOID, ULONG, UNICODE_STRING};
 
 // ─── Syscall classes ──────────────────────────────────────────────────────────
 
