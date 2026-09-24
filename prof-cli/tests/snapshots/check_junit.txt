@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<testsuite name="prof check slow.prof" tests="10" failures="5">
+<testsuite name="prof check slow.prof" tests="11" failures="5">
   <testcase classname="prof" name="data.loss"/>
+  <testcase classname="prof" name="data.restricted"/>
   <testcase classname="prof" name="overhead.profiler"/>
   <testcase classname="prof" name="frame.hitch">
     <failure message="frame: 6 hitches in 600 frames (1.0 %), worst 50.1 ms (3.0x median)">median frame 16.7 ms, p99 16.7 ms, hitch = &gt; 20.0 ms or &gt; 2x rolling median (120 frames)

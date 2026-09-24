@@ -7,6 +7,7 @@
 //! двоичным поиском; статистика и дерево вызовов всей истории ведутся
 //! инкрементально.
 
+mod control;
 mod lane;
 mod series;
 mod stats;
@@ -17,6 +18,7 @@ use std::sync::Arc;
 
 use foldhash::fast::FixedState;
 
+use crate::control::CallsiteState;
 use crate::format::{
     BlockReader, FileIndex, FormatError, FrameEvent, PlotDef, Record, STREAM_MAGIC, StreamInfo,
     StreamItem, ZoneValue, read_footer, scan_stream,
@@ -24,6 +26,7 @@ use crate::format::{
 use crate::location::{Location, LocationId};
 use crate::snapshot::Snapshot;
 
+pub use control::{CallsiteControl, FilteredZones, RecordingSettings, StateChange};
 pub use lane::{Lane, MessageEvent, OPEN, Zone};
 pub use series::{FrameSet, Series, SeriesKind};
 pub use stats::{Histogram, ScopeStats, StatsOrder, StatsScratch};
@@ -240,6 +243,7 @@ pub struct Capture {
     app_info: Vec<String>,
     clock_calib: Vec<(u64, u64)>,
     gaps: Vec<GapEvent>,
+    control: control::ControlState,
     totals: Vec<Acc>,
     tree: HistoryTree,
     integrity: Integrity,
@@ -275,6 +279,7 @@ impl Capture {
             app_info: Vec::new(),
             clock_calib: Vec::new(),
             gaps: Vec::new(),
+            control: control::ControlState::default(),
             totals: Vec::new(),
             tree: HistoryTree::default(),
             integrity: Integrity::default(),
@@ -429,6 +434,66 @@ impl Capture {
     #[must_use]
     pub fn gaps(&self) -> &[GapEvent] {
         &self.gaps
+    }
+
+    // ── Управление записью (служебные записи §4.6) ────────────────────
+
+    /// Действующее у производителя состояние колсайта (по последней
+    /// записи `CallsiteState`; нет записей — [`CallsiteState::On`]).
+    #[inline]
+    #[must_use]
+    pub fn callsite_state(&self, callsite: LocationId) -> CallsiteState {
+        self.control.state(callsite)
+    }
+
+    /// Подробности состояния колсайта, отличного от «вкл»: причина,
+    /// момент, частота и средняя при авто-приглушении.
+    #[inline]
+    #[must_use]
+    pub fn callsite_control(&self, callsite: LocationId) -> Option<&CallsiteControl> {
+        self.control.control(callsite)
+    }
+
+    /// Колсайты, которые производитель сейчас не пишет целиком
+    /// (выключены или прорежены), в произвольном порядке.
+    pub fn restricted_callsites(&self) -> impl Iterator<Item = (LocationId, &CallsiteControl)> {
+        self.control.non_default()
+    }
+
+    /// Журнал смен состояния колсайтов по времени (удержание истории
+    /// удаляет старые смены, действующие состояния остаются).
+    #[inline]
+    #[must_use]
+    pub fn state_changes(&self) -> &[StateChange] {
+        self.control.changes()
+    }
+
+    /// Зоны колсайта, выброшенные фильтром `min_zone_ns` (за всё время
+    /// приёма).
+    #[inline]
+    #[must_use]
+    pub fn filtered_zones(&self, callsite: LocationId) -> Option<FilteredZones> {
+        self.control.filtered(callsite)
+    }
+
+    /// Выброшенные фильтром `min_zone_ns` зоны по колсайтам, в
+    /// произвольном порядке.
+    pub fn filtered_zones_all(&self) -> impl Iterator<Item = (LocationId, FilteredZones)> + '_ {
+        self.control.filtered_all()
+    }
+
+    /// Сумма выброшенных фильтром `min_zone_ns` зон по всем колсайтам.
+    #[inline]
+    #[must_use]
+    pub fn filtered_zones_total(&self) -> FilteredZones {
+        self.control.filtered_total()
+    }
+
+    /// Последние известные настройки записи производителя.
+    #[inline]
+    #[must_use]
+    pub fn recording_settings(&self) -> Option<RecordingSettings> {
+        self.control.settings()
     }
 
     /// Самый ранний хранимый момент.
@@ -817,7 +882,21 @@ impl Capture {
                     }
                 }
             }
-            Record::DropReport { .. } | Record::Unknown { .. } => {}
+            Record::Unknown { kind, payload } => {
+                if let Some(record) = crate::control::ControlRecord::decode(kind, payload) {
+                    // Смена состояния — событие во времени (как отметка
+                    // кадра). Снимок состояния, настройки и агрегат
+                    // фильтра — сведения, диапазон истории не расширяют.
+                    if let crate::control::ControlRecord::CallsiteState { tick, reason, .. } =
+                        record
+                        && reason != crate::control::StateReason::Snapshot
+                    {
+                        self.stamp_opt(lane, info.ticks_to_ns(tick));
+                    }
+                    self.control.apply(record, info);
+                }
+            }
+            Record::DropReport { .. } => {}
             Record::ThreadExit { stream_id } => {
                 let lane = lane.unwrap_or_else(|| self.lane_index(stream_id, ""));
                 self.close_lane(lane);
@@ -1105,6 +1184,7 @@ impl Capture {
         self.annotations.retain(|a| a.user || a.end_ns >= cut_ns);
         let k = self.gaps.partition_point(|g| g.to_ns < cut_ns);
         self.gaps.drain(..k);
+        self.control.retain_since(cut_ns);
         self.start_ns = cut_ns.min(self.end_ns);
         self.generation += 1;
     }
@@ -1149,15 +1229,19 @@ impl Capture {
             .sum()
     }
 
-    /// Забыть всё (колсайты, оформление графиков, шапка и сведения о
-    /// приложении остаются).
+    /// Забыть всё (колсайты, оформление графиков, шапка, сведения о
+    /// приложении, действующие состояния колсайтов и настройки записи
+    /// остаются).
     pub fn clear(&mut self) {
         let info = self.info.take();
         let locations = std::mem::take(&mut self.locations);
         let plot_defs = std::mem::take(&mut self.plot_defs);
         let app_info = std::mem::take(&mut self.app_info);
+        let mut control = std::mem::take(&mut self.control);
+        control.clear_history();
         let generation = self.generation;
         *self = Self::new();
+        self.control = control;
         self.info = info;
         self.locations = locations;
         self.plot_defs = plot_defs;

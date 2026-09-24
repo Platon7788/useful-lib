@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::capture::{Capture, Lane, SeriesKind, Zone};
+use crate::control::{CallsiteState, ControlRecord, StateReason};
 use crate::format::{
     BlockMeta, BlockWriter, FOOTER_COMPRESSED, FileIndex, FormatError, FrameEvent, IndexAnnotation,
     IndexBlock, IndexFrame, MAX_BLOCK_BYTES, STREAM_MAGIC, StreamInfo, StreamItem, put_block_frame,
@@ -429,7 +430,9 @@ impl<W: Write + Send> Sink for StreamRecorder<W> {
 /// времени, текст/число/цвет — `ZoneBeginEx`; сообщения, кадры, точки
 /// графиков и программные аннотации — в потоке **своего** потока ОС;
 /// пользовательские аннотации — в индекс. Открытые зоны остаются
-/// открытыми.
+/// открытыми. Служебные записи §4.6 — в системном потоке: настройки
+/// записи, состояние колсайтов на начало истории (снимками), журнал смен,
+/// агрегаты фильтра `min_zone_ns`.
 ///
 /// # Errors
 ///
@@ -483,6 +486,10 @@ pub fn save_capture_with(
     }
     for &(tick, os_ns) in capture.clock_calibration() {
         sys.writer(&mut writer, &mut rec).clock_calib(tick, os_ns);
+    }
+    for record in control_records(capture, &info) {
+        let (kind, payload) = record.encode();
+        sys.writer(&mut writer, &mut rec).raw(kind, &payload);
     }
 
     // События по потокам: кадры, точки, сообщения, аннотации.
@@ -579,6 +586,69 @@ pub fn save_capture_with(
         return Err(err);
     }
     Ok(())
+}
+
+/// Служебные записи §4.6 истории: настройки записи, состояние колсайтов
+/// на начало истории (снимками — заданы раньше), журнал смен, агрегаты
+/// фильтра `min_zone_ns`. Перечитанная история знает то же, что эта.
+fn control_records(capture: &Capture, info: &StreamInfo) -> Vec<ControlRecord> {
+    let span = |ns: u64| info.ns_to_ticks(ns).saturating_sub(info.epoch_ticks);
+    let mut out = Vec::new();
+    if let Some(s) = capture.recording_settings() {
+        out.push(ControlRecord::RecordingConfig {
+            tick: info.ns_to_ticks(s.since_ns),
+            min_zone_ns: s.min_zone_ns,
+            on_demand: s.on_demand,
+            auto_mute: s.auto_mute,
+        });
+    }
+    // Состояние на начало: для колсайтов из журнала — «откуда» их первой
+    // смены, для остальных — текущее.
+    let changes = capture.state_changes();
+    let start = info.ns_to_ticks(capture.start_ns());
+    let snapshot = |callsite, state, stats: Option<(f64, f64)>| ControlRecord::CallsiteState {
+        tick: start,
+        callsite,
+        state,
+        reason: StateReason::Snapshot,
+        rate: stats.map(|s| s.0),
+        mean_ns: stats.map(|s| s.1),
+    };
+    let mut initial = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for c in changes {
+        if seen.insert(c.callsite) && c.from != CallsiteState::On {
+            initial.push((c.callsite, snapshot(c.callsite, c.from, None)));
+        }
+    }
+    for (id, c) in capture.restricted_callsites() {
+        if !seen.contains(&id) {
+            initial.push((id, snapshot(id, c.state, c.rate.zip(c.mean_ns))));
+        }
+    }
+    initial.sort_by_key(|x| x.0.raw());
+    out.extend(initial.into_iter().map(|x| x.1));
+    for c in changes {
+        out.push(ControlRecord::CallsiteState {
+            tick: info.ns_to_ticks(c.time_ns),
+            callsite: c.callsite,
+            state: c.to,
+            reason: c.reason,
+            rate: c.rate,
+            mean_ns: c.mean_ns,
+        });
+    }
+    let mut filtered: Vec<_> = capture.filtered_zones_all().collect();
+    filtered.sort_by_key(|x| x.0.raw());
+    for (callsite, f) in filtered {
+        out.push(ControlRecord::FilteredZones {
+            callsite,
+            count: f.count,
+            total_ticks: span(f.total_ns),
+            max_ticks: span(f.max_ns),
+        });
+    }
+    out
 }
 
 /// Блоки одного потока при сохранении.

@@ -44,7 +44,7 @@ pub use budgets::{
 };
 pub use rules::{
     DataLossRule, FrameBudgetRule, FrameHitchRule, IdleMainRule, InstrumentationRule, NoisyRule,
-    ProfilerRule, RegressionRule, ReservedRule, ZoneBudgetRule, builtin_rules,
+    ProfilerRule, RegressionRule, ReservedRule, RestrictedRule, ZoneBudgetRule, builtin_rules,
 };
 
 /// Серьёзность.
@@ -94,6 +94,9 @@ pub enum InsightKind {
     OverheadProfiler,
     /// `data.loss` — потери событий: выводы по неполным данным.
     DataLoss,
+    /// `data.restricted` — часть колсайтов намеренно не пишется целиком
+    /// (выключены, прорежены, короткие листья отфильтрованы).
+    DataRestricted,
     /// `thread.idle_main` — главный поток простаивает внутри кадров.
     ThreadIdleMain,
     /// `thread.starved` — резерв (`prof-sys`).
@@ -110,7 +113,7 @@ pub enum InsightKind {
 
 impl InsightKind {
     /// Все виды.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::FrameHitch,
         Self::FrameBudget,
         Self::ZoneBudget,
@@ -120,6 +123,7 @@ impl InsightKind {
         Self::OverheadInstrumentation,
         Self::OverheadProfiler,
         Self::DataLoss,
+        Self::DataRestricted,
         Self::ThreadIdleMain,
         Self::ThreadStarved,
         Self::LockHotspot,
@@ -141,6 +145,7 @@ impl InsightKind {
             Self::OverheadInstrumentation => "overhead.instrumentation",
             Self::OverheadProfiler => "overhead.profiler",
             Self::DataLoss => "data.loss",
+            Self::DataRestricted => "data.restricted",
             Self::ThreadIdleMain => "thread.idle_main",
             Self::ThreadStarved => "thread.starved",
             Self::LockHotspot => "lock.hotspot",

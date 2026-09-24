@@ -310,3 +310,316 @@ fn late_sink_prelude_carries_current_states() {
     );
     set_callsite_state(id, CallsiteState::On);
 }
+
+// ── Capture: служебные записи в истории ────────────────────────────────
+
+fn captured(snap: &Snapshot) -> Capture {
+    let mut c = Capture::new();
+    c.ingest(snap);
+    c
+}
+
+#[test]
+fn capture_tracks_callsite_state_and_its_changes() {
+    let p = manual();
+    let slot = LocationSlot::new();
+    let id = slot.get_or_intern(|| at("ctlcap.state"));
+    let mut c = Capture::new();
+
+    p.advance(1_000);
+    set_callsite_state(id, CallsiteState::Off);
+    c.ingest(&p.sync());
+    assert_eq!(c.callsite_state(id), CallsiteState::Off);
+    let ctl = c.callsite_control(id).expect("не «вкл» — есть подробности");
+    assert_eq!(ctl.reason, StateReason::Api);
+    assert_eq!(ctl.since_ns, 1_000);
+    assert!(c.restricted_callsites().any(|(cs, _)| cs == id));
+
+    p.advance(1_000);
+    set_callsite_state(id, CallsiteState::On);
+    c.ingest(&p.sync());
+    assert_eq!(c.callsite_state(id), CallsiteState::On);
+    assert!(c.callsite_control(id).is_none(), "«вкл» — подробностей нет");
+    let mine: Vec<_> = c
+        .state_changes()
+        .iter()
+        .filter(|ch| ch.callsite == id)
+        .map(|ch| (ch.time_ns, ch.from, ch.to))
+        .collect();
+    assert_eq!(
+        mine,
+        [
+            (1_000, CallsiteState::On, CallsiteState::Off),
+            (2_000, CallsiteState::Off, CallsiteState::On),
+        ]
+    );
+}
+
+#[test]
+fn capture_does_not_log_repeated_snapshots_as_changes() {
+    let p = manual();
+    let slot = LocationSlot::new();
+    let id = slot.get_or_intern(|| at("ctlcap.snapshot"));
+    set_callsite_state(id, CallsiteState::Sampled(4));
+    let first = p.sync();
+    // Поздний синк: преамбула повторяет состояние снимком.
+    let (sink, rx) = ChannelSink::new();
+    p.add_sink(Box::new(sink));
+    p.drain_now();
+    let prelude = rx.try_recv().expect("преамбула");
+
+    let mut c = captured(&first);
+    c.ingest(&prelude);
+    c.ingest(&prelude);
+    assert_eq!(c.callsite_state(id), CallsiteState::Sampled(4));
+    assert_eq!(
+        c.state_changes()
+            .iter()
+            .filter(|ch| ch.callsite == id)
+            .count(),
+        1,
+        "снимок известного состояния — не смена"
+    );
+
+    // Вьюер, подключившийся поздно, узнаёт состояние из снимка.
+    let late = captured(&prelude);
+    let ctl = late.callsite_control(id).expect("из преамбулы");
+    assert_eq!(ctl.state, CallsiteState::Sampled(4));
+    assert_eq!(ctl.reason, StateReason::Snapshot);
+    set_callsite_state(id, CallsiteState::On);
+}
+
+#[test]
+fn capture_counts_filtered_zones_and_knows_the_settings() {
+    let p = Profiler::builder()
+        .clock(ClockSource::Manual)
+        .min_zone_ns(100)
+        .enabled(true)
+        .build();
+    let (root, leaf) = (LocationSlot::new(), LocationSlot::new());
+    {
+        let _r = p.zone(&root, at("ctlcapmin.root"));
+        for i in 0..50 {
+            let _l = p.zone(&leaf, at("ctlcapmin.leaf"));
+            p.advance(if i == 7 { 40 } else { 10 });
+        }
+    }
+    let mut c = captured(&p.sync());
+    let leaf_id = leaf.get().unwrap();
+    let f = c.filtered_zones(leaf_id).expect("агрегат фильтра");
+    assert_eq!((f.count, f.total_ns, f.max_ns), (50, 49 * 10 + 40, 40));
+    assert_eq!(c.filtered_zones_total().count, 50);
+    assert!(c.filtered_zones_all().any(|(cs, _)| cs == leaf_id));
+    let s = c.recording_settings().expect("настройки записи");
+    assert_eq!(s.min_zone_ns, 100);
+    assert!(!s.on_demand && s.auto_mute.is_none());
+
+    // Новые настройки заменяют старые.
+    p.advance(10);
+    p.set_min_zone_ns(0);
+    c.ingest(&p.sync());
+    assert_eq!(c.recording_settings().unwrap().min_zone_ns, 0);
+
+    // Удержание не трогает счётчики фильтра; очистка — обнуляет, но
+    // настройки остаются.
+    c.retain_since(c.end_ns());
+    assert_eq!(c.filtered_zones(leaf_id).map(|f| f.count), Some(50));
+    c.clear();
+    assert_eq!(c.filtered_zones(leaf_id), None);
+    assert_eq!(c.filtered_zones_total().count, 0);
+    assert!(c.recording_settings().is_some());
+}
+
+#[test]
+fn capture_retention_drops_old_changes_but_keeps_current_state() {
+    let p = manual();
+    let slot = LocationSlot::new();
+    let id = slot.get_or_intern(|| at("ctlcap.retain"));
+    let mut c = Capture::new();
+    p.advance(100);
+    set_callsite_state(id, CallsiteState::Off);
+    c.ingest(&p.sync());
+    p.advance(10_000);
+    drop(p.zone(&LocationSlot::new(), at("ctlcap.retain.tick")));
+    c.ingest(&p.sync());
+
+    c.retain_since(5_000);
+    assert!(
+        c.state_changes().iter().all(|ch| ch.callsite != id),
+        "старая смена удалена"
+    );
+    assert_eq!(
+        c.callsite_state(id),
+        CallsiteState::Off,
+        "состояние действует"
+    );
+    c.clear();
+    assert_eq!(c.callsite_state(id), CallsiteState::Off, "и после очистки");
+    set_callsite_state(id, CallsiteState::On);
+}
+
+#[test]
+fn capture_sees_auto_mute_rate_and_mean() {
+    let p = Profiler::builder()
+        .clock(ClockSource::Manual)
+        .auto_mute(AutoMute {
+            max_rate: 1_000,
+            max_mean_ns: Some(50.0),
+            target_rate: 100,
+            off: false,
+            window: Duration::from_millis(50),
+        })
+        .enabled(true)
+        .build();
+    let noisy = LocationSlot::new();
+    let id = noisy.get_or_intern(|| at("ctlcapmute.noisy"));
+    let mut c = captured(&p.sync());
+    for _ in 0..20_000 {
+        drop(p.zone(&noisy, at("ctlcapmute.noisy")));
+    }
+    c.ingest(&p.sync());
+    std::thread::sleep(Duration::from_millis(60));
+    c.ingest(&p.sync());
+    let ctl = c.callsite_control(id).expect("приглушён");
+    assert!(matches!(ctl.state, CallsiteState::Sampled(n) if n >= 2));
+    assert_eq!(ctl.reason, StateReason::AutoMute);
+    assert!(ctl.rate.is_some_and(|r| r > 1_000.0));
+    assert!(ctl.mean_ns.is_some_and(|m| m < 50.0));
+    let s = c.recording_settings().expect("настройки");
+    assert_eq!(s.auto_mute.map(|a| a.max_rate), Some(1_000));
+    set_callsite_state(id, CallsiteState::On);
+}
+
+#[test]
+fn insights_report_restricted_callsites_and_filtered_zones() {
+    use prof_core::insights::{self, Budgets, InsightKind, Severity};
+
+    let p = Profiler::builder()
+        .clock(ClockSource::Manual)
+        .min_zone_ns(100)
+        .enabled(true)
+        .build();
+    let (root, leaf, off) = (
+        LocationSlot::new(),
+        LocationSlot::new(),
+        LocationSlot::new(),
+    );
+    let off_id = off.get_or_intern(|| at("ctlins.off"));
+    set_callsite_state(off_id, CallsiteState::Off);
+    {
+        let _r = p.zone(&root, at("ctlins.root"));
+        for _ in 0..3 {
+            let _l = p.zone(&leaf, at("ctlins.leaf"));
+            p.advance(10);
+        }
+        drop(p.zone(&off, at("ctlins.off")));
+        p.advance(1_000);
+    }
+    let c = captured(&p.sync());
+    let report = insights::run(&c, &Budgets::default(), None);
+    let restricted: Vec<_> = report.of_kind(InsightKind::DataRestricted).collect();
+    assert_eq!(restricted.len(), 2, "{restricted:#?}");
+    assert!(restricted.iter().all(|i| i.severity == Severity::Info));
+    assert!(
+        restricted
+            .iter()
+            .any(|i| i.evidence.iter().any(|e| e.callsite_id() == Some(off_id))),
+        "выключенный колсайт — в ссылках"
+    );
+    assert!(
+        restricted
+            .iter()
+            .any(|i| i.detail.contains("ctlins.leaf") && i.detail.contains("min_zone_ns = 100")),
+        "отфильтрованные листья и порог — в подробностях"
+    );
+    assert!(!report.has_errors());
+    set_callsite_state(off_id, CallsiteState::On);
+}
+
+fn roundtrip(c: &Capture) -> Capture {
+    let mut bytes = Vec::new();
+    prof_core::export::save_capture(c, &mut bytes).unwrap();
+    let mut back = Capture::new();
+    back.ingest_stream(&bytes).unwrap();
+    back
+}
+
+#[test]
+fn saved_capture_keeps_control_state() {
+    let p = Profiler::builder()
+        .clock(ClockSource::Manual)
+        .min_zone_ns(100)
+        .enabled(true)
+        .build();
+    let (root, leaf, off) = (
+        LocationSlot::new(),
+        LocationSlot::new(),
+        LocationSlot::new(),
+    );
+    let off_id = off.get_or_intern(|| at("ctlsave.off"));
+    let mut c = Capture::new();
+    p.advance(50);
+    {
+        let _r = p.zone(&root, at("ctlsave.root"));
+        for _ in 0..4 {
+            let _l = p.zone(&leaf, at("ctlsave.leaf"));
+            p.advance(10);
+        }
+    }
+    p.advance(1_000);
+    set_callsite_state(off_id, CallsiteState::Sampled(8));
+    c.ingest(&p.sync());
+    p.advance(1_000);
+    set_callsite_state(off_id, CallsiteState::Off);
+    drop(p.zone(&root, at("ctlsave.root")));
+    c.ingest(&p.sync());
+    let last_change = c.end_ns();
+    p.advance(1_000);
+    {
+        let _r = p.zone(&root, at("ctlsave.root"));
+        p.advance(500);
+    }
+    c.ingest(&p.sync());
+
+    let back = roundtrip(&c);
+    let changes = |c: &Capture| -> Vec<_> {
+        c.state_changes()
+            .iter()
+            .filter(|ch| ch.callsite == off_id)
+            .map(|ch| (ch.time_ns, ch.from, ch.to, ch.reason))
+            .collect()
+    };
+    assert_eq!(changes(&back), changes(&c));
+    assert_eq!(changes(&c).len(), 2);
+    assert_eq!(back.callsite_state(off_id), CallsiteState::Off);
+    assert_eq!(
+        back.filtered_zones(leaf.get().unwrap()),
+        c.filtered_zones(leaf.get().unwrap())
+    );
+    assert_eq!(back.recording_settings(), c.recording_settings());
+    assert!(
+        back.start_ns() >= c.start_ns(),
+        "снимок не расширяет историю назад"
+    );
+    assert_eq!(back.end_ns(), c.end_ns());
+
+    // Удержание срезало журнал: состояние уходит в файл снимком, диапазон
+    // истории не расширяется.
+    let cut = last_change + 1;
+    c.retain_since(cut);
+    assert!(changes(&c).is_empty());
+    let back = roundtrip(&c);
+    assert!(changes(&back).is_empty(), "снимок — не смена");
+    assert_eq!(back.callsite_state(off_id), CallsiteState::Off);
+    assert_eq!(
+        back.callsite_control(off_id).unwrap().reason,
+        StateReason::Snapshot
+    );
+    assert!(
+        back.start_ns() >= c.start_ns(),
+        "снимок не расширяет историю назад"
+    );
+    assert_eq!(back.end_ns(), c.end_ns());
+    assert_eq!(back.zone_count(), 1);
+    set_callsite_state(off_id, CallsiteState::On);
+}

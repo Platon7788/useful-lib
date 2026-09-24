@@ -16,6 +16,7 @@ use super::{Evidence, Insight, InsightCtx, InsightKind, Rule, Severity, ms_to_ns
 pub fn builtin_rules() -> Vec<Box<dyn Rule>> {
     vec![
         Box::new(DataLossRule),
+        Box::new(RestrictedRule),
         Box::new(ProfilerRule),
         Box::new(FrameHitchRule),
         Box::new(FrameBudgetRule),
@@ -511,7 +512,12 @@ impl Rule for InstrumentationRule {
                 .metric(report.share_of_busy * 100.0, Some(max)),
             );
         }
-        for c in report.flagged().take(5) {
+        // Уже выключенные и прореженные колсайты совет «в выборку» не
+        // получают: он выполнен (их видно в `data.restricted`).
+        let open = |c: &&crate::analysis::CallsiteOverhead| {
+            capture.callsite_state(c.location) == crate::control::CallsiteState::On
+        };
+        for c in report.flagged().filter(open).take(5) {
             let why = match c.flag {
                 OverheadFlag::ParentShare => "costs a large share of its parent",
                 OverheadFlag::CheapZone => "zone is barely longer than the instrumentation",
@@ -638,6 +644,117 @@ impl Rule for DataLossRule {
             insight = insight.with(Evidence::range(r));
         }
         vec![insight]
+    }
+}
+
+// ── data.restricted ─────────────────────────────────────────────────────
+
+/// `data.restricted`: колсайты, которые производитель не пишет целиком
+/// (выключены, прорежены — вручную, правилом или авто-приглушением), и
+/// зоны, выброшенные фильтром `min_zone_ns`. `Info`: это не сбой, но
+/// счётчики вызовов этих колсайтов занижены, а их время — в self-времени
+/// родителей.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct RestrictedRule;
+
+impl Rule for RestrictedRule {
+    fn id(&self) -> &'static str {
+        InsightKind::DataRestricted.id()
+    }
+
+    fn evaluate(&self, capture: &Capture, _ctx: &InsightCtx<'_>) -> Vec<Insight> {
+        use crate::control::{CallsiteState, StateReason};
+
+        let mut out = Vec::new();
+        let mut restricted: Vec<_> = capture.restricted_callsites().collect();
+        if !restricted.is_empty() {
+            restricted.sort_by(|a, b| {
+                name_of(capture, a.0)
+                    .cmp(&name_of(capture, b.0))
+                    .then(a.0.raw().cmp(&b.0.raw()))
+            });
+            let (mut off, mut sampled) = (0usize, 0usize);
+            let mut detail = String::from(
+                "call counts of these callsites are understated; their time is in the parents' self time:",
+            );
+            for (id, c) in &restricted {
+                let state = match c.state {
+                    CallsiteState::Off => {
+                        off += 1;
+                        "off".to_owned()
+                    }
+                    CallsiteState::Sampled(n) => {
+                        sampled += 1;
+                        format!("sampled 1/{n}")
+                    }
+                    CallsiteState::On => continue,
+                };
+                let reason = match c.reason {
+                    StateReason::Api => "api",
+                    StateReason::Rule => "name rule",
+                    StateReason::AutoMute => "auto-mute",
+                    StateReason::Snapshot => "set before attach",
+                };
+                let _ = write!(
+                    detail,
+                    "
+{}: {state} ({reason})",
+                    name_of(capture, *id)
+                );
+                if let (Some(rate), Some(mean)) = (c.rate, c.mean_ns) {
+                    let _ = write!(detail, ", {rate:.0} calls/s, mean {}", fmt_ns(mean));
+                }
+            }
+            let mut insight = Insight::new(
+                InsightKind::DataRestricted,
+                Severity::Info,
+                format!("{off} callsite(s) off, {sampled} sampled: their statistics are partial"),
+            )
+            .detail(detail)
+            .metric(restricted.len() as f64, None);
+            for (id, _) in restricted.iter().take(10) {
+                insight = insight.with(Evidence::callsite(capture, *id));
+            }
+            out.push(insight);
+        }
+        let total = capture.filtered_zones_total();
+        if total.count > 0 {
+            let mut per: Vec<_> = capture.filtered_zones_all().collect();
+            per.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(a.0.raw().cmp(&b.0.raw())));
+            let threshold = capture.recording_settings().map_or(String::new(), |s| {
+                format!(" (min_zone_ns = {})", s.min_zone_ns)
+            });
+            let mut detail = format!(
+                "short leaf zones were not recorded{threshold}; their time is in the parents' self time:"
+            );
+            for (id, f) in per.iter().take(10) {
+                let _ = write!(
+                    detail,
+                    "
+{}: {} zones, {} total, max {}",
+                    name_of(capture, *id),
+                    f.count,
+                    fmt_ns(f.total_ns as f64),
+                    fmt_ns(f.max_ns as f64)
+                );
+            }
+            let mut insight = Insight::new(
+                InsightKind::DataRestricted,
+                Severity::Info,
+                format!(
+                    "{} short zone(s) filtered out ({} total)",
+                    total.count,
+                    fmt_ns(total.total_ns as f64)
+                ),
+            )
+            .detail(detail)
+            .metric(total.count as f64, None);
+            for (id, _) in per.iter().take(10) {
+                insight = insight.with(Evidence::callsite(capture, *id));
+            }
+            out.push(insight);
+        }
+        out
     }
 }
 

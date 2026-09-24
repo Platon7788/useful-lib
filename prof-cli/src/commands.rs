@@ -43,6 +43,69 @@ fn to_json(v: &Value) -> String {
 
 // ── info ────────────────────────────────────────────────────────────────
 
+/// Строка `recording`: настройки записи и то, что намеренно не пишется
+/// (SPEC §4.6). `None` — производитель ничего не ограничивал.
+fn recording_line(c: &Capture) -> Option<String> {
+    let settings = c.recording_settings();
+    let (off, sampled) = restricted_counts(c);
+    let filtered = c.filtered_zones_total();
+    let mut parts = Vec::new();
+    if let Some(s) = settings {
+        if s.min_zone_ns > 0 {
+            parts.push(format!("min zone {}", fmt_ns(s.min_zone_ns as f64)));
+        }
+        if s.on_demand {
+            parts.push("on demand".to_owned());
+        }
+        if s.auto_mute.is_some() {
+            parts.push("auto-mute".to_owned());
+        }
+    }
+    if off + sampled > 0 {
+        parts.push(format!("{off} callsite(s) off, {sampled} sampled"));
+    }
+    if filtered.count > 0 {
+        parts.push(format!(
+            "{} short zone(s) filtered ({})",
+            filtered.count,
+            fmt_ns(filtered.total_ns as f64)
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+fn restricted_counts(c: &Capture) -> (usize, usize) {
+    c.restricted_callsites()
+        .fold((0, 0), |(off, sampled), (_, ctl)| match ctl.state {
+            prof_core::CallsiteState::Off => (off + 1, sampled),
+            prof_core::CallsiteState::Sampled(_) => (off, sampled + 1),
+            prof_core::CallsiteState::On => (off, sampled),
+        })
+}
+
+fn recording_json(c: &Capture) -> Value {
+    let settings = c.recording_settings();
+    let filtered = c.filtered_zones_total();
+    let mut restricted: Vec<_> = c.restricted_callsites().collect();
+    restricted.sort_by_key(|(id, _)| id.raw());
+    json!({
+        "min_zone_ns": settings.map(|s| s.min_zone_ns),
+        "on_demand": settings.map(|s| s.on_demand),
+        "auto_mute": settings.map(|s| s.auto_mute.is_some()),
+        "restricted": restricted.iter().map(|(id, ctl)| json!({
+            "callsite": callsite_json(c, *id),
+            "state": match ctl.state {
+                prof_core::CallsiteState::Off => "off".to_owned(),
+                prof_core::CallsiteState::Sampled(n) => format!("sampled 1/{n}"),
+                prof_core::CallsiteState::On => "on".to_owned(),
+            },
+            "reason": format!("{:?}", ctl.reason).to_lowercase(),
+            "since_ns": ctl.since_ns, "rate": ctl.rate, "mean_ns": ctl.mean_ns,
+        })).collect::<Vec<_>>(),
+        "filtered_zones": { "count": filtered.count, "total_ns": filtered.total_ns },
+    })
+}
+
 pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
     let (c, size) = load::capture(path)?;
     let header = c.info().cloned().unwrap_or_default();
@@ -103,6 +166,7 @@ pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
                 "lost_blocks": loss.lost_blocks, "malformed_records": loss.malformed_records,
                 "orphan_zones": loss.orphan_zones, "unmatched_ends": loss.unmatched_ends,
             },
+            "recording": recording_json(&c),
             "overhead": {
                 "zone_pair_ns": oh.zone_pair_ns,
                 "source": format!("{:?}", oh.source).to_lowercase(),
@@ -226,6 +290,9 @@ pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
         )
     };
     kv(&mut out, "integrity", integrity);
+    if let Some(line) = recording_line(&c) {
+        kv(&mut out, "recording", line);
+    }
     if !frames.is_empty() {
         out.push_str("\nframe sets\n");
         let mut t = Table::new(

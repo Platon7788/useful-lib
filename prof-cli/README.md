@@ -17,7 +17,7 @@ cargo install --path prof-cli        # or: cargo run -p prof-cli -- <command>
 
 | Command | What it prints |
 |---|---|
-| `prof info <file>` | header (app, system, clock), zone pair cost and instrumentation overhead, zones/threads/callsites, integrity (drops, gaps, lost blocks), frame sets, per-thread utilization |
+| `prof info <file>` | header (app, system, clock), zone pair cost and instrumentation overhead, zones/threads/callsites, integrity (drops, gaps, lost blocks), recording restrictions (`min_zone_ns`, on-demand, auto-mute, callsites off/sampled, filtered zones — only when present), frame sets, per-thread utilization |
 | `prof stats <file> [--top N] [--thread] [--sort self\|total\|count\|mean\|p95\|max] [--range A..B] [--frame SET]` | per-callsite table: count, total, self, self %, mean, p50/p95/p99, max, calls per frame; `--thread` — one table per thread; `--range` — window in ms from the capture start |
 | `prof hitches <file> [--frame SET] [--budget-ms X] [--k 2] [--window 120] [--top N] [--culprits N]` | frame distribution (mean, median, p95/p99, max, jitter), hitches (frame > budget **or** > k × rolling median) with culprits: callsites whose self time exceeds their median over normal frames |
 | `prof find <file> <name> [--contains] [--thread ID] [--group thread\|parent\|text\|callsite] [--top N]` | all instances of a zone: exact summary, log histogram, groups, longest instances (thread, depth, start) |
@@ -118,6 +118,7 @@ wait_total_pct = 1
 | id | Severity | Fires when |
 |---|---|---|
 | `data.loss` | Warn / Error over `data.max_drop_pct` | the capture has dropped events or `Gap` records — every other insight is then marked "incomplete data" |
+| `data.restricted` | Info | callsites switched off or sampled (API, name rule, auto-mute) and leaf zones dropped by `min_zone_ns` — their counts are partial on purpose |
 | `overhead.profiler` | Warn | blocks lost by the transport/backlog (seq gaps) or malformed records |
 | `frame.hitch` | Warn / Error over `max_hitches`, `max_hitch_pct` | hitches, with the worst frames and their culprits |
 | `frame.budget` | Error; Warn for an unknown set | frame mean/p95/p99/max over the set budget |

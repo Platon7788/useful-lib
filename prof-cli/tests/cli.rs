@@ -59,6 +59,41 @@ const BUDGETS_TYPO: &str = r#"
 budjet_ms = 16
 "#;
 
+/// Захват с ограничениями записи (SPEC §4.6): фильтр коротких зон и
+/// выключенный колсайт.
+fn restricted_capture() -> Vec<u8> {
+    use prof_core::{
+        CallsiteState, Capture, ClockSource, Location, LocationSlot, Profiler, set_callsite_state,
+    };
+    let at = |name: &'static str| Location::new(name, file!(), line!(), "cli");
+    let p = Profiler::builder()
+        .clock(ClockSource::Manual)
+        .min_zone_ns(100)
+        .enabled(true)
+        .build();
+    let (root, leaf, off) = (
+        LocationSlot::new(),
+        LocationSlot::new(),
+        LocationSlot::new(),
+    );
+    let off_id = off.get_or_intern(|| at("cli.off"));
+    set_callsite_state(off_id, CallsiteState::Off);
+    {
+        let _r = p.zone(&root, at("cli.root"));
+        for _ in 0..3 {
+            let _l = p.zone(&leaf, at("cli.leaf"));
+            p.advance(10);
+        }
+        p.advance(1_000);
+    }
+    let mut c = Capture::new();
+    c.ingest(&p.sync());
+    set_callsite_state(off_id, CallsiteState::On);
+    let mut bytes = Vec::new();
+    prof_core::export::save_capture(&c, &mut bytes).unwrap();
+    bytes
+}
+
 /// Каталог с файлами тестов (создаётся один раз).
 fn fixtures() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -84,6 +119,7 @@ fn fixtures() -> &'static Path {
             }),
         );
         write("junk.prof", b"definitely not a capture");
+        write("restricted.prof", &restricted_capture());
         write("budgets_ok.toml", BUDGETS_OK.as_bytes());
         write("budgets_bad.toml", BUDGETS_BAD.as_bytes());
         write("budgets_typo.toml", BUDGETS_TYPO.as_bytes());
@@ -142,6 +178,18 @@ fn info_text() {
     snapshot("info", &ok(&["info", "base.prof"]));
     let loss = ok(&["info", "loss.prof"]);
     assert!(loss.contains("INCOMPLETE: 2000 events dropped"), "{loss}");
+    assert!(!loss.contains("recording"), "без ограничений строки нет");
+    let restricted = ok(&["info", "restricted.prof"]);
+    assert!(
+        restricted.contains(
+            "recording  min zone 100 ns; 1 callsite(s) off, 0 sampled; 3 short zone(s) filtered (30 ns)"
+        ),
+        "{restricted}"
+    );
+    let v: Value = serde_json::from_str(&ok(&["info", "restricted.prof", "--json"])).unwrap();
+    assert_eq!(v["recording"]["min_zone_ns"], 100);
+    assert_eq!(v["recording"]["filtered_zones"]["count"], 3);
+    assert_eq!(v["recording"]["restricted"][0]["state"], "off");
 }
 
 #[test]

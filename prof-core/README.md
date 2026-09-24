@@ -119,7 +119,12 @@ counted per callsite (`FilteredZones`: count, total, max). Auto-mute counts
 zones per callsite in the collector too. State changes, filter settings
 and filtered aggregates are service records in the stream
 (`control::ControlRecord`, kinds `0x67`–`0x69`), and a late sink gets the
-current states in its prelude — captures are self-describing.
+current states in its prelude — captures are self-describing. `Capture`
+reads them back: `callsite_state` / `callsite_control` (who restricted the
+callsite, since when, rate and mean for auto-mute), `restricted_callsites`,
+the `state_changes` journal, `filtered_zones*` and `recording_settings`;
+`export::save_capture` writes them again, and the `data.restricted`
+insight tells that those callsites' counts are partial on purpose.
 
 ## Read
 
@@ -205,7 +210,7 @@ assert!(report.has_errors());                            // frame.budget, zone.r
 | `analysis::overhead`, `data_loss` | instrumentation cost from the calibrated pair cost (`StreamInfo::zone_pair_ns`), flagged callsites; drops, `Gap` records (`Capture::gaps`), lost blocks |
 | `analysis::compare` | two captures matched by `(name, file, function)`: Δ time per frame or per call, bootstrap / Welch noise, symmetric significance |
 | `analysis::synth` | deterministic synthetic captures written through the real wire format (tests, benches) |
-| `insights::run`, `Rule`, `Budgets` | rules `frame.hitch`, `frame.budget`, `zone.budget`, `zone.regression`, `overhead.*`, `data.loss`, `thread.idle_main`, `zone.noisy`; reserved `alloc.*`, `lock.*`, `thread.starved`; `Report` with evidence links |
+| `insights::run`, `Rule`, `Budgets` | rules `frame.hitch`, `frame.budget`, `zone.budget`, `zone.regression`, `overhead.*`, `data.loss`, `data.restricted`, `thread.idle_main`, `zone.noisy`; reserved `alloc.*`, `lock.*`, `thread.starved`; `Report` with evidence links |
 
 ## Stream format and files
 
