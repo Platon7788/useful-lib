@@ -1988,12 +1988,29 @@ pub fn put_block_frame(out: &mut Vec<u8>, block: &[u8]) {
 /// Сжать содержимое сегмента (кадры `BLOCK` подряд) в кадр `LZ4`.
 #[cfg(feature = "compress")]
 pub fn put_lz4_frame(out: &mut Vec<u8>, raw: &[u8]) {
-    let packed = lz4_flex::block::compress(raw);
+    // Сжатие прямо в хвост `out` — без промежуточного буфера на сегмент.
+    let at = out.len();
     out.push(frame_type::LZ4);
-    let len = u32::try_from(packed.len() + 4).unwrap_or(0);
-    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
     out.extend_from_slice(&u32::try_from(raw.len()).unwrap_or(0).to_le_bytes());
-    out.extend_from_slice(&packed);
+    let data = out.len();
+    out.resize(
+        data + lz4_flex::block::get_maximum_output_size(raw.len()),
+        0,
+    );
+    match lz4_flex::block::compress_into(raw, &mut out[data..]) {
+        Ok(n) => {
+            out.truncate(data + n);
+            let len = u32::try_from(n + 4).unwrap_or(0);
+            out[at + 1..at + 5].copy_from_slice(&len.to_le_bytes());
+        }
+        Err(_) => {
+            // Буфер по верхней оценке — сюда не попасть; если всё же
+            // попали, сегмент ложится несжатым (кадры `BLOCK` подряд).
+            out.truncate(at);
+            out.extend_from_slice(raw);
+        }
+    }
 }
 
 /// Распаковать сегмент `LZ4` в `out` (очищается).

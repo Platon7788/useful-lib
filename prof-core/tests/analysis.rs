@@ -509,3 +509,62 @@ fn budgets_validate() {
     let e = b.validate().unwrap_err();
     assert!(e.contains("zone.\"x\".p95_us"), "{e}");
 }
+
+#[test]
+fn retain_toward_in_steps_equals_retain_since_at_once() {
+    use prof_core::Retention;
+    let base = synth_capture(&SynthConfig {
+        frames: 120,
+        ..SynthConfig::default()
+    });
+    let cut = base.start_ns() + (base.end_ns() - base.start_ns()) * 2 / 3;
+    let mut once = base.clone();
+    once.retain_since(cut);
+    let mut steps = base.clone();
+    let mut n = 0;
+    loop {
+        let before = steps.zone_count();
+        let done = steps.retain_toward(cut, 500);
+        n += 1;
+        let removed = before - steps.zone_count();
+        assert!(removed <= 1_000, "шаг ≤ двух порций: {removed}");
+        if done {
+            break;
+        }
+        assert!(removed > 0, "каждый шаг продвигается");
+    }
+    assert!(n > 10, "срез шёл частями: {n}");
+    assert_eq!(steps.zone_count(), once.zone_count());
+    assert_eq!(steps.start_ns(), once.start_ns());
+    assert_eq!(
+        steps.history_stats(StatsOrder::Location),
+        once.history_stats(StatsOrder::Location),
+        "статистика истории та же"
+    );
+    // Политика: срез без удаления и затем шагами — как `enforce`.
+    let retention = Retention {
+        max_age_ns: None,
+        max_zones: Some(base.zone_count() / 3),
+    };
+    let mut enforced = base.clone();
+    let target = enforced
+        .retention_cut(&retention)
+        .expect("есть что удалять");
+    assert_eq!(
+        enforced.zone_count(),
+        base.zone_count(),
+        "retention_cut не удаляет"
+    );
+    let mut stepped = base.clone();
+    while !stepped.retain_toward(target, 1_000) {}
+    enforced.enforce(&retention);
+    assert_eq!(stepped.zone_count(), enforced.zone_count());
+    assert!(stepped.zone_count() <= base.zone_count() / 3);
+    // Порция в одну зону — шаг всё равно продвигается.
+    let before = stepped.zone_count();
+    assert!(!stepped.retain_toward(stepped.end_ns() + 1, 1));
+    assert!(
+        (1..=2).contains(&(before - stepped.zone_count())),
+        "маленький шаг"
+    );
+}

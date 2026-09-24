@@ -608,6 +608,31 @@ impl Capture {
 
     /// Принять слив профайлера.
     pub fn ingest(&mut self, snapshot: &Snapshot) {
+        self.ingest_part(snapshot, 0..snapshot.blocks.len());
+    }
+
+    /// Принять часть слива — блоки `blocks` (по порядку, от `0` до
+    /// `len`): приём порциями, между которыми история доступна читателям
+    /// ([`crate::LiveCollector`] отпускает блокировку). Таблицы колсайтов и
+    /// графиков принимаются с первой порцией (`blocks.start == 0`), имена
+    /// потоков — с последней (`blocks.end == len`). Каждая порция
+    /// увеличивает [`Capture::generation`].
+    pub fn ingest_part(&mut self, snapshot: &Snapshot, blocks: std::ops::Range<usize>) {
+        let end = blocks.end.min(snapshot.blocks.len());
+        let start = blocks.start.min(end);
+        if start == 0 {
+            self.ingest_tables(snapshot);
+        }
+        for block in &snapshot.blocks[start..end] {
+            self.ingest_block(&block.bytes);
+        }
+        if end == snapshot.blocks.len() {
+            self.ingest_thread_names(snapshot);
+        }
+        self.generation += 1;
+    }
+
+    fn ingest_tables(&mut self, snapshot: &Snapshot) {
         self.set_info(&snapshot.info);
         // Колсайты процесса берём таблицей (строки `'static`, без копий);
         // записи `DefCallsite` в системном блоке тогда уже известны.
@@ -618,9 +643,9 @@ impl Capture {
         for (id, def) in snapshot.plots.iter() {
             self.plot_defs.insert(id.raw(), *def);
         }
-        for block in &snapshot.blocks {
-            self.ingest_block(&block.bytes);
-        }
+    }
+
+    fn ingest_thread_names(&mut self, snapshot: &Snapshot) {
         // Имена из таблицы — после блоков: порядок дорожек задают блоки,
         // а таблица чинит имена, если системные блоки потерялись.
         for t in snapshot.threads.iter() {
@@ -632,7 +657,6 @@ impl Capture {
                 }
             }
         }
-        self.generation += 1;
     }
 
     /// Принять байты потока: файл/поток с заголовком (`STREAM_MAGIC`) или
@@ -1242,6 +1266,15 @@ impl Capture {
     /// Предел по числу зон находит срез двоичным поиском по времени:
     /// `O(потоки × глубины × log² n)`, без прохода по истории.
     pub fn enforce(&mut self, retention: &Retention) -> Option<u64> {
+        let cut = self.retention_cut(retention)?;
+        self.retain_since(cut);
+        Some(cut)
+    }
+
+    /// Срез, которого требует политика удержания (ничего не удаляет).
+    /// `None` — удалять нечего. `O(потоки × глубины × log² n)`.
+    #[must_use]
+    pub fn retention_cut(&self, retention: &Retention) -> Option<u64> {
         let mut cut = self.start_ns;
         if let Some(age) = retention.max_age_ns {
             cut = cut.max(self.end_ns.saturating_sub(age));
@@ -1261,10 +1294,55 @@ impl Capture {
             }
             cut = cut.max(lo);
         }
-        (cut > self.start_ns).then(|| {
+        (cut > self.start_ns).then_some(cut)
+    }
+
+    /// Шаг к срезу `cut`: удалить порядка `max_zones` зон (не больше
+    /// удвоенного, кроме случая, когда даже наименьший шаг больше — тогда
+    /// ровно его, чтобы продвинуться). `true` — срез достигнут.
+    ///
+    /// Для живой истории под блокировкой: удержание миллионов зон одним
+    /// [`Capture::retain_since`] — десятки миллисекунд, частями — каждая
+    /// порция коротка, а читатели входят между ними.
+    pub fn retain_toward(&mut self, cut: u64, max_zones: usize) -> bool {
+        if cut <= self.start_ns {
+            return true;
+        }
+        let max_zones = max_zones.max(1);
+        let total = self.zones_ending_before(cut);
+        if total <= max_zones {
             self.retain_since(cut);
-            cut
-        })
+            return true;
+        }
+        // Шаг — интерполяцией по числу зон (история равномерна в
+        // среднем), затем не больше нескольких уточнений: каждый подсчёт
+        // — двоичные поиски по всем дорожкам и глубинам, их немного.
+        let span = cut - self.start_ns;
+        let mut step = ((u128::from(span) * max_zones as u128 / total as u128) as u64).max(1);
+        for _ in 0..8 {
+            let n = self.zones_ending_before(self.start_ns + step);
+            if n <= max_zones * 2 || step == 1 {
+                break;
+            }
+            step = (step / 2).max(1);
+        }
+        let mut t = self.start_ns + step;
+        if self.zones_ending_before(t) == 0 {
+            // Пусто до `t` — до первого момента, где что-то кончилось.
+            let (mut a, mut b) = (t, cut);
+            while a < b {
+                let mid = a + (b - a) / 2;
+                if self.zones_ending_before(mid + 1) > 0 {
+                    b = mid;
+                } else {
+                    a = mid + 1;
+                }
+            }
+            t = a + 1;
+        }
+        let t = t.min(cut);
+        self.retain_since(t);
+        t >= cut
     }
 
     /// Сколько зон кончилось раньше `t`.

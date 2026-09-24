@@ -45,7 +45,7 @@ serde    = ["dep:serde"]
 
 [dependencies]
 foldhash           = { workspace = true }
-lz4_flex           = { version = "0.13", optional = true, default-features = false, features = ["safe-encode", "safe-decode", "checked-decode"] }
+lz4_flex           = { version = "0.14", optional = true, default-features = false, features = ["safe-encode", "safe-decode", "checked-decode"] }
 prof-core-macros   = { path = "../prof-core-macros", optional = true }
 prof-fast          = { path = "../prof-fast", optional = true }
 quanta             = { version = "0.12", optional = true, default-features = false }

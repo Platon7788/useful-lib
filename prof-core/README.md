@@ -81,6 +81,17 @@ definitions. `Profiler::record_to_file(path)` writes a `.prof` file;
 `Profiler::shutdown()` flushes and closes all sinks (call it before exit —
 a file without the footer still loads).
 
+**Live history off the UI thread.** `Collector::update()` ingests on the
+calling (UI) thread — ≈ 90 ns per zone, fine for ordinary loads.
+`LiveCollector` ingests on its own `prof-ingest` thread: slices of at most
+`LiveCollector::INGEST_SLICE` (0.5 ms) under the write lock, readers are
+let in between slices (a waiting reader makes the ingest thread yield —
+OS `RwLock`s do not guarantee that), retention runs in steps of ~5 000
+zones (`Capture::retention_cut` + `Capture::retain_toward`). The UI reads
+with `live.read()` for the duration of a frame. Measured with 8 threads
+recording flat out (≈ 10 M zones/s) and a 1080p panel: frame median
+1.25 ms, worst 5.5–8 ms, 61 fps; `Collector` on the UI thread: 38 ms.
+
 **Guards and async.** `Guard` is `!Send`, but that does not stop it from
 living across `.await` on a single-threaded executor — the zone would then
 cover the wait and unrelated tasks. Use `#[profile]` on the `async fn` or

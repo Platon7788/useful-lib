@@ -10,6 +10,7 @@ pub mod control;
 pub mod export;
 pub mod format;
 pub mod insights;
+mod live;
 mod location;
 mod profiler;
 pub mod raw;
@@ -35,6 +36,7 @@ pub use control::{
 pub use format::{
     ClockKind, FormatError, Level, PlotDef, PlotFormat, PlotStyle, Role, StreamInfo, ZoneValue,
 };
+pub use live::LiveCollector;
 pub use location::{
     Location, LocationId, LocationSlot, define_plot, intern, location, location_count, locations,
     plot_defs, short_function_name, trim_function_name,
@@ -60,8 +62,8 @@ pub const FAST_PATH: bool = cfg!(feature = "fast");
 /// Всё для инструментирования одной строкой: `use prof_core::prelude::*;`.
 pub mod prelude {
     pub use crate::{
-        ClockSource, Collector, Level, PlotDef, PlotFormat, PlotStyle, Profiler, frame_end,
-        frame_mark, frame_scope, frame_start, install, profile_counter, profile_frame,
+        ClockSource, Collector, Level, LiveCollector, PlotDef, PlotFormat, PlotStyle, Profiler,
+        frame_end, frame_mark, frame_scope, frame_start, install, profile_counter, profile_frame,
         profile_function, profile_message, profile_plot, profile_scope, scope, zone_color,
         zone_text, zone_value,
     };

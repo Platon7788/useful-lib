@@ -9,8 +9,12 @@
 //!
 //! Несколько коллекторов на одном профайлере получают одинаковые данные
 //! (раздача всем синкам), но каждый держит свою копию истории.
+//!
+//! Приём идёт в потоке, который зовёт `update` (обычно UI). Для плотных
+//! сессий (миллионы зон в секунду) — [`crate::LiveCollector`]: приём в
+//! своём потоке, история под `RwLock`.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::capture::{Capture, Retention};
 use crate::profiler::Profiler;
@@ -33,18 +37,91 @@ pub struct CollectorStats {
     pub backlog_dropped_blocks: u64,
 }
 
-/// Бэклог между коллектором профайлера и `update`.
+/// Бэклог между коллектором профайлера и приёмом в историю.
 #[derive(Debug, Default)]
-struct Backlog {
+pub(crate) struct Backlog {
     pending: Snapshot,
     reserved: usize,
     dropped_blocks: u64,
 }
 
+/// Сигнал «в бэклоге есть данные» для потока приёма.
+#[derive(Debug, Default)]
+pub(crate) struct Signal {
+    ready: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Signal {
+    pub(crate) fn notify(&self) {
+        *lock(&self.ready) = true;
+        self.cv.notify_one();
+    }
+
+    /// Ждать сигнала не дольше `timeout`; сбрасывает его.
+    pub(crate) fn wait(&self, timeout: std::time::Duration) {
+        let guard = lock(&self.ready);
+        let (mut ready, _) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |r| !*r)
+            .unwrap_or_else(PoisonError::into_inner);
+        *ready = false;
+    }
+}
+
 /// Синк коллектора: копирует сливы в бэклог.
-struct BacklogSink {
+pub(crate) struct BacklogSink {
     backlog: Arc<Mutex<Backlog>>,
     budget: Arc<Budget>,
+    wake: Option<Arc<Signal>>,
+}
+
+/// Зарегистрировать синк бэклога в профайлере.
+pub(crate) fn attach_backlog(
+    profiler: &Profiler,
+    wake: Option<Arc<Signal>>,
+) -> (SinkId, Arc<Mutex<Backlog>>) {
+    let backlog = Arc::new(Mutex::new(Backlog::default()));
+    let sink = profiler.add_sink(Box::new(BacklogSink {
+        backlog: Arc::clone(&backlog),
+        budget: Arc::clone(profiler.budget()),
+        wake,
+    }));
+    (sink, backlog)
+}
+
+/// Забрать накопленное в `into` (прежнее содержимое `into` уходит) и
+/// вернуть память бюджету. Без фонового коллектора сперва сливает
+/// профайлер сам.
+pub(crate) fn take_backlog(
+    profiler: &Profiler,
+    backlog: &Mutex<Backlog>,
+    into: &mut Snapshot,
+    stats: &mut CollectorStats,
+) {
+    if !profiler.collector_running() {
+        profiler.drain_now();
+    }
+    {
+        let mut b = lock(backlog);
+        std::mem::swap(&mut b.pending, into);
+        b.pending.clear();
+        profiler.budget().release(b.reserved);
+        b.reserved = 0;
+        stats.backlog_dropped_blocks += std::mem::take(&mut b.dropped_blocks);
+    }
+    stats.syncs += 1;
+    stats.dropped_events += into.dropped_events;
+}
+
+/// Отцепить синк и вернуть бюджету память бэклога.
+pub(crate) fn detach_backlog(profiler: &Profiler, sink: SinkId, backlog: &Mutex<Backlog>) {
+    // Без слива: коллектор уходит, данные ему больше не нужны.
+    drop(profiler.detach_sink(sink));
+    let mut b = lock(backlog);
+    profiler.budget().release(b.reserved);
+    b.reserved = 0;
+    b.pending.clear();
 }
 
 impl Sink for BacklogSink {
@@ -72,6 +149,10 @@ impl Sink for BacklogSink {
         }
         b.reserved += bytes;
         b.pending.append_copy(snapshot);
+        drop(b);
+        if let Some(wake) = &self.wake {
+            wake.notify();
+        }
     }
 }
 
@@ -107,11 +188,7 @@ impl Collector {
     /// Коллектор с удержанием по умолчанию ([`Retention::default`]).
     #[must_use]
     pub fn new(profiler: Profiler) -> Self {
-        let backlog = Arc::new(Mutex::new(Backlog::default()));
-        let sink = profiler.add_sink(Box::new(BacklogSink {
-            backlog: Arc::clone(&backlog),
-            budget: Arc::clone(profiler.budget()),
-        }));
+        let (sink, backlog) = attach_backlog(&profiler, None);
         Self {
             profiler,
             sink,
@@ -195,19 +272,12 @@ impl Collector {
     /// Как [`Collector::update`], но сперва показывает принятое `tee`
     /// (например, запись в свой файл) — и на паузе тоже.
     pub fn update_with(&mut self, tee: impl FnOnce(&Snapshot)) -> bool {
-        if !self.profiler.collector_running() {
-            self.profiler.drain_now();
-        }
-        {
-            let mut b = lock(&self.backlog);
-            std::mem::swap(&mut b.pending, &mut self.snapshot);
-            b.pending.clear();
-            self.profiler.budget().release(b.reserved);
-            b.reserved = 0;
-            self.stats.backlog_dropped_blocks += std::mem::take(&mut b.dropped_blocks);
-        }
-        self.stats.syncs += 1;
-        self.stats.dropped_events += self.snapshot.dropped_events;
+        take_backlog(
+            &self.profiler,
+            &self.backlog,
+            &mut self.snapshot,
+            &mut self.stats,
+        );
         tee(&self.snapshot);
         let bytes = self.snapshot.byte_len() as u64;
         if self.paused {
@@ -231,14 +301,10 @@ impl Collector {
 
 impl Drop for Collector {
     fn drop(&mut self) {
-        // Без слива: коллектор уходит, данные ему больше не нужны.
-        let removed = self.profiler.detach_sink(self.sink);
-        drop(removed);
-        let b = lock(&self.backlog);
-        self.profiler.budget().release(b.reserved);
+        detach_backlog(&self.profiler, self.sink, &self.backlog);
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
