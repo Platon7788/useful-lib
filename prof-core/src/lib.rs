@@ -36,7 +36,7 @@ pub use control::{
 pub use format::{
     ClockKind, FormatError, Level, PlotDef, PlotFormat, PlotStyle, Role, StreamInfo, ZoneValue,
 };
-pub use live::LiveCollector;
+pub use live::{LiveCapture, LiveCollector, LiveSource, LiveWaker, LiveWrite};
 pub use location::{
     Location, LocationId, LocationSlot, define_plot, intern, location, location_count, locations,
     plot_defs, short_function_name, trim_function_name,

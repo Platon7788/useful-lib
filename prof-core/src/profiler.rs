@@ -332,6 +332,9 @@ pub struct RecorderStats {
     pub muted_callsites: usize,
     /// Установленный профайлер пишет быстрым путём `prof-fast`.
     pub fast_path: bool,
+    /// Пробуждений фонового коллектора за жизнь профайлера. При
+    /// выключенной записи он запаркован и не просыпается вовсе.
+    pub collector_wakeups: u64,
 }
 
 static NEXT_PROFILER: AtomicU64 = AtomicU64::new(1);
@@ -405,6 +408,8 @@ struct Shared {
     dropped_total: AtomicU64,
     /// Зоны, выброшенные фильтром `min_zone_ns`.
     filtered_total: AtomicU64,
+    /// Пробуждений фонового коллектора.
+    collector_wakeups: AtomicU64,
     /// Кольца, зарегистрированные писателями и ещё не подхваченные
     /// коллектором.
     new_rings: Mutex<Vec<Arc<RingEntry>>>,
@@ -569,6 +574,7 @@ impl Profiler {
                 threads: AtomicUsize::new(0),
                 dropped_total: AtomicU64::new(0),
                 filtered_total: AtomicU64::new(0),
+                collector_wakeups: AtomicU64::new(0),
                 new_rings: Mutex::new(Vec::new()),
                 app_info: Mutex::new(Vec::new()),
                 settings: Mutex::new(settings),
@@ -701,6 +707,7 @@ impl Profiler {
             filtered_zones: s.filtered_total.load(Ordering::Relaxed),
             muted_callsites: control::muted_callsites().len(),
             fast_path: self.uses_fast_path(),
+            collector_wakeups: s.collector_wakeups.load(Ordering::Relaxed),
         }
     }
 
@@ -1607,6 +1614,7 @@ fn collector_loop(weak: &Weak<Shared>, stop: &AtomicBool, interval: Duration) {
     let mut sleep = interval;
     loop {
         let Some(shared) = weak.upgrade() else { return };
+        shared.collector_wakeups.fetch_add(1, Ordering::Relaxed);
         let drained = shared.drain_bytes();
         drop(shared);
         if stop.load(Ordering::Acquire) {
@@ -1619,13 +1627,26 @@ fn collector_loop(weak: &Weak<Shared>, stop: &AtomicBool, interval: Duration) {
             std::thread::yield_now();
             continue;
         }
-        // Адаптивно: пусто — спим дольше (до 10 мс), есть данные — чаще.
-        sleep = if drained > 0 {
-            interval
+        // Запись выключена и кольца пусты — писать нечему: парковка без
+        // таймаута, будит включение записи / новый синк / остановка
+        // (`update_armed`, `stop_collector`). Ни одного пробуждения в
+        // простое.
+        let idle = drained == 0
+            && weak
+                .upgrade()
+                .is_some_and(|s| !s.hot.enabled.load(Ordering::Acquire));
+        if idle {
+            std::thread::park();
+            sleep = interval;
         } else {
-            (sleep * 2).min(MAX_DRAIN_INTERVAL.max(interval))
-        };
-        std::thread::park_timeout(sleep);
+            // Адаптивно: пусто — спим дольше (до 10 мс), есть данные — чаще.
+            sleep = if drained > 0 {
+                interval
+            } else {
+                (sleep * 2).min(MAX_DRAIN_INTERVAL.max(interval))
+            };
+            std::thread::park_timeout(sleep);
+        }
         if stop.load(Ordering::Acquire) {
             // Последний слив перед остановкой.
             if let Some(shared) = weak.upgrade() {
@@ -1716,6 +1737,10 @@ impl Shared {
             self.hot.enabled.store(true, Ordering::Release);
             if installed {
                 ARMED.0.store(true, Ordering::Release);
+            }
+            // Коллектор, запаркованный без записи, — будить.
+            if let Some(thread) = lock(&self.collector).as_ref() {
+                thread.handle.thread().unpark();
             }
         } else {
             // Сначала гасим флаг макросов, потом свой.

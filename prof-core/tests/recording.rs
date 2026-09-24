@@ -679,3 +679,43 @@ fn garbage_callsite_ids_do_not_blow_up_tables() {
     assert!(c.stats(TimeRange::all()).len() <= 1);
     assert!(started.elapsed() < Duration::from_secs(1));
 }
+
+#[test]
+fn background_collector_sleeps_while_recording_is_off_and_wakes_on_enable() {
+    use std::time::{Duration, Instant};
+    let p = Profiler::builder().clock(ClockSource::Manual).build();
+    assert!(!p.is_enabled());
+    assert!(p.start_collector(Duration::from_millis(1)));
+    // Дать коллектору дойти до парковки.
+    std::thread::sleep(Duration::from_millis(30));
+    let parked = p.recorder_stats().collector_wakeups;
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        p.recorder_stats().collector_wakeups <= parked + 1,
+        "без записи коллектор не просыпается (было {parked}, стало {})",
+        p.recorder_stats().collector_wakeups
+    );
+    // Включение будит его сразу, запись сливается без ручного drain.
+    let (sink, rx) = prof_core::ChannelSink::new();
+    p.add_sink(Box::new(sink));
+    p.set_enabled(true);
+    let slot = prof_core::LocationSlot::new();
+    {
+        let _z = p.zone(
+            &slot,
+            prof_core::Location::new("wake", file!(), line!(), "t"),
+        );
+        p.advance(10);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut zones = 0;
+    while zones == 0 {
+        assert!(Instant::now() < deadline, "коллектор не проснулся");
+        if let Ok(s) = rx.recv_timeout(Duration::from_millis(50)) {
+            let mut c = prof_core::Capture::new();
+            c.ingest(&s);
+            zones += c.zone_count();
+        }
+    }
+    p.stop_collector();
+}

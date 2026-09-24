@@ -493,7 +493,7 @@ fn history_stats_follow_retention() {
 }
 
 #[test]
-fn enforce_limits_zone_count_by_binary_search() {
+fn enforce_limits_zone_count_with_headroom() {
     let p = manual();
     let s = LocationSlot::new();
     for _ in 0..1000 {
@@ -506,7 +506,25 @@ fn enforce_limits_zone_count_by_binary_search() {
         max_zones: Some(100),
     });
     assert!(cut.is_some());
-    assert_eq!(c.zone_count(), 100);
+    // Гистерезис: срез до 95 % предела — следующий приём удержание не
+    // трогает.
+    assert!((95..=100).contains(&c.zone_count()), "{}", c.zone_count());
+    for _ in 0..3 {
+        drop(p.zone(&s, callsite("z")));
+        assert!(p.advance(10));
+    }
+    c.ingest(&p.sync());
+    let n = c.zone_count();
+    assert!(n <= 100);
+    assert_eq!(
+        c.enforce(&Retention {
+            max_age_ns: None,
+            max_zones: Some(100),
+        }),
+        None,
+        "в пределах запаса — без среза"
+    );
+    assert_eq!(c.zone_count(), n);
 }
 
 #[test]

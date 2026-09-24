@@ -142,7 +142,12 @@ impl StatsQuery {
     }
 }
 
-/// Политика удержания истории ([`Capture::enforce`]).
+/// Запас удержания: превышен предел — срез до `1 − 1/20` (95 %).
+const RETENTION_HEADROOM: u64 = 20;
+
+/// Политика удержания истории ([`Capture::enforce`]). Предел держится с
+/// гистерезисом: при превышении история срезается до 95 % (возраста и
+/// числа зон), так что удержание срабатывает не на каждом приёме.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Retention {
     /// Хранить не дольше, нс от последнего события. `None` — без предела.
@@ -1276,25 +1281,55 @@ impl Capture {
     #[must_use]
     pub fn retention_cut(&self, retention: &Retention) -> Option<u64> {
         let mut cut = self.start_ns;
-        if let Some(age) = retention.max_age_ns {
-            cut = cut.max(self.end_ns.saturating_sub(age));
+        // Гистерезис: предел превышен — срез до 95 % (возраста / числа
+        // зон), чтобы следующие приёмы удержание не трогали. Иначе живая
+        // история у предела искала бы срез на каждой партии.
+        if let Some(age) = retention.max_age_ns
+            && self.end_ns.saturating_sub(self.start_ns) > age
+        {
+            let keep = age - age / RETENTION_HEADROOM;
+            cut = cut.max(self.end_ns.saturating_sub(keep));
         }
         if let Some(max) = retention.max_zones
             && self.zone_count > max
         {
-            let excess = self.zone_count - max;
-            let (mut lo, mut hi) = (self.start_ns, self.end_ns.saturating_add(1));
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if self.zones_ending_before(mid) >= excess {
-                    hi = mid;
-                } else {
-                    lo = mid + 1;
-                }
-            }
-            cut = cut.max(lo);
+            let headroom = RETENTION_HEADROOM as usize;
+            let target = max - max / headroom;
+            cut = cut.max(self.cut_for(self.zone_count - target, max / (2 * headroom)));
         }
         (cut > self.start_ns).then_some(cut)
+    }
+
+    /// Момент `t`, до которого кончилось не меньше `excess` зон (и не
+    /// больше `excess + slack`, если так быстро найти): интерполяция по
+    /// числу зон вперемежку с делением пополам — несколько подсчётов
+    /// (каждый — двоичные поиски по дорожкам и глубинам) вместо десятков.
+    fn cut_for(&self, excess: usize, slack: usize) -> u64 {
+        let (mut lo, mut hi) = (self.start_ns, self.end_ns.saturating_add(1));
+        let (mut n_lo, mut n_hi) = (0usize, self.zones_ending_before(hi));
+        for i in 0..64 {
+            if hi - lo <= 1 {
+                break;
+            }
+            let t = if i % 2 == 0 && n_hi > n_lo && excess > n_lo {
+                let f = (excess - n_lo) as u128 * u128::from(hi - lo) / (n_hi - n_lo) as u128;
+                (lo + u64::try_from(f).unwrap_or(u64::MAX)).clamp(lo + 1, hi - 1)
+            } else {
+                lo + (hi - lo) / 2
+            };
+            let n = self.zones_ending_before(t);
+            if n >= excess {
+                hi = t;
+                n_hi = n;
+                if n - excess <= slack {
+                    break;
+                }
+            } else {
+                lo = t;
+                n_lo = n;
+            }
+        }
+        hi
     }
 
     /// Шаг к срезу `cut`: удалить порядка `max_zones` зон (не больше

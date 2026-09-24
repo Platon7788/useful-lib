@@ -35,6 +35,12 @@ pub struct CollectorStats {
     pub dropped_events: u64,
     /// Блоков выброшено из переполненного бэклога (UI не успевал).
     pub backlog_dropped_blocks: u64,
+    /// Опубликовано снимков ([`crate::LiveCapture`]).
+    pub publishes: u64,
+    /// Цена последнего снимка (клон истории), нс.
+    pub last_publish_ns: u64,
+    /// Время приёма (разбор блоков, удержание), нс — всего.
+    pub ingest_ns: u64,
 }
 
 /// Бэклог между коллектором профайлера и приёмом в историю.
@@ -64,6 +70,16 @@ impl Signal {
         let (mut ready, _) = self
             .cv
             .wait_timeout_while(guard, timeout, |r| !*r)
+            .unwrap_or_else(PoisonError::into_inner);
+        *ready = false;
+    }
+
+    /// Ждать сигнала (без таймаута); сбрасывает его.
+    pub(crate) fn wait_forever(&self) {
+        let guard = lock(&self.ready);
+        let mut ready = self
+            .cv
+            .wait_while(guard, |r| !*r)
             .unwrap_or_else(PoisonError::into_inner);
         *ready = false;
     }

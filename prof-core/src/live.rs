@@ -1,17 +1,27 @@
-//! [`LiveCollector`]: живая история с приёмом в своём потоке.
+//! Живая история с приёмом в своём потоке: [`LiveCapture`] (любой
+//! источник данных, [`LiveSource`]) и [`LiveCollector`] (источник —
+//! профайлер этого процесса).
 //!
 //! [`crate::Collector`] принимает сливы в потоке, который зовёт `update`
 //! — обычно UI. При плотной записи (миллионы зон в секунду) приём —
 //! десятки миллисекунд на кадр (≈ 90 нс на зону), и UI не держит 60 fps.
-//! Здесь приём идёт в потоке `prof-ingest`: сливы профайлера копятся в
-//! том же ограниченном бэклоге (drop-oldest, §4.3), поток забирает их и
-//! принимает **порциями не длиннее [`LiveCollector::INGEST_SLICE`]** под
-//! блокировкой записи, отпуская её между порциями. UI читает историю под
-//! блокировкой чтения ([`LiveCollector::read`]) и ждёт писателя не дольше
-//! одной порции: `RwLock` ОС не обязан пропускать ждущего читателя
-//! вперёд писателя (SRWLock в Windows — не пропускает), поэтому читатель
-//! отмечается в счётчике, и поток приёма перед каждой порцией уступает
-//! ему очередь.
+//!
+//! Здесь история устроена как **публикация снимков** (RCU): поток
+//! `prof-ingest` один владеет изменяемой историей, принимает данные
+//! источника и время от времени публикует снимок `Arc<Capture>` — клон,
+//! разделяющий неизменные куски зон (единицы миллисекунд на 10 млн зон).
+//! UI берёт последний снимок ([`LiveCapture::read`] — копия указателя)
+//! и рисует его сколько угодно долго: **UI никогда не ждёт приём, приём
+//! никогда не ждёт UI** (блокировку записи, которую мог бы удерживать
+//! вытесненный планировщиком поток, UI не берёт вовсе).
+//!
+//! Всё по событиям: поток спит, пока источник не разбудит его
+//! ([`LiveWaker`]); снимок публикуется после принятой партии, не чаще
+//! [`LiveCapture::MIN_PUBLISH_INTERVAL`] и не чаще, чем раз в восемь
+//! своих цен клонирования (≤ 12 % потока приёма); отложенная публикация
+//! ждёт дедлайна, а не опроса. Публикация зовёт обработчик
+//! [`LiveCapture::set_on_change`] — UI заказывает кадр; в простое кадров
+//! нет.
 //!
 //! ```
 //! use prof_core::{LiveCollector, Location, LocationSlot, Profiler};
@@ -24,12 +34,13 @@
 //!     let _zone = profiler.zone(&slot, Location::new("work", file!(), line!(), "doc"));
 //!     profiler.advance(10);
 //! }
-//! live.flush(); // дождаться приёма всего записанного
+//! live.flush(); // принять и опубликовать всё записанное
 //! assert_eq!(live.read().zone_count(), 1);
 //! ```
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -41,211 +52,240 @@ use crate::profiler::Profiler;
 use crate::sink::SinkId;
 use crate::snapshot::Snapshot;
 
-/// Сколько поток приёма спит без сигнала (тогда он сам сливает
-/// профайлер, если у того нет фонового коллектора).
-const IDLE_WAIT: Duration = Duration::from_millis(2);
+/// Источник данных живой истории. Методы зовутся из потока приёма (и из
+/// [`LiveCapture::flush`]) — по одному, под общим мьютексом.
+pub trait LiveSource: Send + 'static {
+    /// Забрать накопленное в `into` (прежнее содержимое `into` уходит),
+    /// учесть его в `stats`.
+    fn take(&mut self, into: &mut Snapshot, stats: &mut CollectorStats);
 
-/// Зон за одну порцию удержания (≈ 0,5–1 мс под блокировкой записи).
-const RETAIN_STEP: usize = 5_000;
+    /// Перед синхронным [`LiveCapture::flush`]: сделать всё записанное к
+    /// этому моменту доступным для `take` (профайлер — слить кольца).
+    fn prepare_flush(&mut self) {}
+}
 
-/// Общее состояние коллектора и потока приёма.
-#[derive(Debug)]
+/// Разбудить поток приёма: у источника появились данные.
+#[derive(Clone, Debug)]
+pub struct LiveWaker(Arc<Signal>);
+
+impl LiveWaker {
+    /// Разбудить.
+    pub fn wake(&self) {
+        self.0.notify();
+    }
+}
+
+/// Обработчик события «опубликован новый снимок».
+type OnChange = Arc<dyn Fn() + Send + Sync>;
+
+/// Изменяемая сторона: история, рабочий слив, источник, состояние
+/// публикации. Мьютекс сериализует приём, `flush` и правки.
+struct Work {
+    capture: Capture,
+    snapshot: Snapshot,
+    source: Box<dyn LiveSource>,
+    /// Есть неопубликованные изменения.
+    dirty: bool,
+    last_publish: Option<Instant>,
+    last_clone: Duration,
+}
+
 struct Shared {
-    capture: RwLock<Capture>,
-    /// Рабочий снимок; его мьютекс сериализует приём (поток и `flush`).
-    work: Mutex<Snapshot>,
+    work: Mutex<Work>,
+    /// Последний опубликованный снимок (держится наносекунды — только
+    /// копия указателя).
+    published: Mutex<Arc<Capture>>,
     stats: Mutex<CollectorStats>,
     retention: Mutex<Retention>,
     paused: AtomicBool,
     stop: AtomicBool,
     version: AtomicU64,
     signal: Arc<Signal>,
-    /// Читателей, ждущих блокировку: писатель им уступает.
-    readers_waiting: AtomicUsize,
+    on_change: Mutex<Option<OnChange>>,
+}
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared")
+            .field("paused", &self.paused)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Shared {
-    fn write(&self) -> RwLockWriteGuard<'_, Capture> {
-        self.capture.write().unwrap_or_else(PoisonError::into_inner)
+    /// Интервал публикации при цене клона `clone`.
+    fn interval(clone: Duration) -> Duration {
+        LiveCapture::MIN_PUBLISH_INTERVAL.max(clone * 8)
     }
 
-    fn read(&self) -> RwLockReadGuard<'_, Capture> {
-        self.readers_waiting.fetch_add(1, Ordering::SeqCst);
-        let guard = self.capture.read().unwrap_or_else(PoisonError::into_inner);
-        self.readers_waiting.fetch_sub(1, Ordering::SeqCst);
-        guard
-    }
-
-    /// Блокировка записи для порции приёма: сперва пропустить ждущих
-    /// читателей (кадр UI важнее порции).
-    fn write_after_readers(&self) -> RwLockWriteGuard<'_, Capture> {
-        while self.readers_waiting.load(Ordering::SeqCst) > 0 {
-            std::thread::yield_now();
+    /// Опубликовать, если есть что и пора (`force` — немедленно).
+    /// Возвращает, сколько ждать до отложенной публикации.
+    fn maybe_publish(&self, w: &mut Work, force: bool) -> Option<Duration> {
+        if !w.dirty {
+            return None;
         }
-        self.write()
+        let interval = Self::interval(w.last_clone);
+        if !force && let Some(at) = w.last_publish {
+            let since = at.elapsed();
+            if since < interval {
+                return Some(interval - since);
+            }
+        }
+        let started = Instant::now();
+        let snap = Arc::new(w.capture.clone());
+        w.last_clone = started.elapsed();
+        {
+            let mut st = lock(&self.stats);
+            st.publishes += 1;
+            st.last_publish_ns = u64::try_from(w.last_clone.as_nanos()).unwrap_or(u64::MAX);
+        }
+        w.last_publish = Some(Instant::now());
+        w.dirty = false;
+        *lock(&self.published) = snap;
+        self.version.fetch_add(1, Ordering::Release);
+        let hook = lock(&self.on_change).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        None
     }
 
-    /// Забрать бэклог и принять его порциями. `true` — история изменилась.
-    fn pump(&self, profiler: &Profiler, backlog: &Mutex<Backlog>) -> bool {
-        let mut work = lock(&self.work);
-        take_backlog(profiler, backlog, &mut work, &mut lock(&self.stats));
-        let bytes = work.byte_len() as u64;
+    /// Забрать у источника, принять, удержать; опубликовать, если пора.
+    /// Возвращает дедлайн отложенной публикации.
+    fn pump(&self, flush: bool) -> Option<Duration> {
+        let mut guard = lock(&self.work);
+        let w = &mut *guard;
+        if flush {
+            w.source.prepare_flush();
+        }
+        w.source.take(&mut w.snapshot, &mut lock(&self.stats));
+        let bytes = w.snapshot.byte_len() as u64;
         if self.paused.load(Ordering::Relaxed) {
             lock(&self.stats).discarded_bytes += bytes;
-            return false;
-        }
-        lock(&self.stats).bytes += bytes;
-        let n = work.blocks.len();
-        let mut changed = false;
-        if n == 0 {
-            if !work.is_empty() {
-                // Только таблицы (блоки выброшены бэклогом).
-                self.write_after_readers().ingest_part(&work, 0..0);
-                changed = true;
-            }
         } else {
-            let mut i = 0;
-            while i < n {
-                let mut cap = self.write_after_readers();
-                let started = Instant::now();
-                loop {
-                    cap.ingest_part(&work, i..i + 1);
-                    i += 1;
-                    if i == n || started.elapsed() >= LiveCollector::INGEST_SLICE {
-                        break;
-                    }
-                }
-                drop(cap);
-                self.version.fetch_add(1, Ordering::Release);
+            lock(&self.stats).bytes += bytes;
+            let started = Instant::now();
+            if !w.snapshot.is_empty() {
+                w.capture.ingest(&w.snapshot);
+                w.dirty = true;
             }
-            changed = true;
-        }
-        // Удержание частями: каждая порция — не больше RETAIN_STEP зон.
-        let retention = *lock(&self.retention);
-        let target = self.read().retention_cut(&retention);
-        while let Some(cut) = target {
-            let mut cap = self.write_after_readers();
-            let done = cap.retain_toward(cut, RETAIN_STEP);
-            drop(cap);
-            changed = true;
-            self.version.fetch_add(1, Ordering::Release);
-            if done {
-                break;
+            let retention = *lock(&self.retention);
+            if w.capture.enforce(&retention).is_some() {
+                w.dirty = true;
             }
+            lock(&self.stats).ingest_ns += u64::try_from(started.elapsed().as_nanos()).unwrap_or(0);
         }
-        if changed {
-            self.version.fetch_add(1, Ordering::Release);
-        }
-        changed
+        self.maybe_publish(w, flush)
     }
 }
 
-/// Владелец живой истории с приёмом в потоке `prof-ingest` (см. модуль).
-///
-/// Как [`crate::Collector`]: синк профайлера, бэклог в бюджете, пауза,
-/// очистка, удержание, счётчики; но история — за `RwLock`
-/// ([`LiveCollector::read`]), а `update` не нужен: поток принимает сам и
-/// сообщает об изменениях через [`LiveCollector::version`].
+/// Живая история с приёмом в потоке `prof-ingest` из [`LiveSource`] и
+/// публикацией снимков (см. модуль).
 #[derive(Debug)]
-pub struct LiveCollector {
-    profiler: Profiler,
-    sink: SinkId,
-    backlog: Arc<Mutex<Backlog>>,
+pub struct LiveCapture {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl LiveCollector {
-    /// Наибольшая порция приёма под блокировкой записи: столько UI может
-    /// ждать чтения в худшем случае (плюс удержание).
-    pub const INGEST_SLICE: Duration = Duration::from_micros(500);
+impl LiveCapture {
+    /// Наименьший интервал публикации снимков (≈ 60 кадров в секунду).
+    pub const MIN_PUBLISH_INTERVAL: Duration = Duration::from_millis(16);
 
-    /// Коллектор с удержанием по умолчанию ([`Retention::default`]) и
-    /// потоком приёма.
+    /// История с удержанием по умолчанию и потоком приёма из `source`.
+    /// Поток просыпается **только** по `waker` (источник зовёт
+    /// [`LiveWaker::wake`], когда у него есть данные), по дедлайну
+    /// отложенной публикации и при остановке.
     ///
     /// # Errors
     ///
     /// Поток не создан (ОС отказала).
-    pub fn new(profiler: Profiler) -> std::io::Result<Self> {
-        let signal = Arc::new(Signal::default());
-        let (sink, backlog) = attach_backlog(&profiler, Some(Arc::clone(&signal)));
+    pub fn new(source: Box<dyn LiveSource>, waker: &LiveWaker) -> std::io::Result<Self> {
         let shared = Arc::new(Shared {
-            capture: RwLock::new(Capture::new()),
-            work: Mutex::new(Snapshot::new()),
+            work: Mutex::new(Work {
+                capture: Capture::new(),
+                snapshot: Snapshot::new(),
+                source,
+                dirty: false,
+                last_publish: None,
+                last_clone: Duration::ZERO,
+            }),
+            published: Mutex::new(Arc::new(Capture::new())),
             stats: Mutex::new(CollectorStats::default()),
             retention: Mutex::new(Retention::default()),
             paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             version: AtomicU64::new(0),
-            signal,
-            readers_waiting: AtomicUsize::new(0),
+            signal: Arc::clone(&waker.0),
+            on_change: Mutex::new(None),
         });
         let thread = {
             let shared = Arc::clone(&shared);
-            let backlog = Arc::clone(&backlog);
-            let profiler = profiler.clone();
             std::thread::Builder::new()
                 .name("prof-ingest".into())
                 .spawn(move || {
+                    let mut deadline: Option<Duration> = None;
                     while !shared.stop.load(Ordering::Acquire) {
-                        shared.signal.wait(IDLE_WAIT);
+                        // По событию; таймаут — только когда есть
+                        // неопубликованные изменения.
+                        match deadline {
+                            None => shared.signal.wait_forever(),
+                            Some(d) => shared.signal.wait(d),
+                        }
                         if shared.stop.load(Ordering::Acquire) {
                             break;
                         }
-                        shared.pump(&profiler, &backlog);
+                        deadline = shared.pump(false);
                     }
-                })
-        };
-        let thread = match thread {
-            Ok(t) => t,
-            Err(e) => {
-                detach_backlog(&profiler, sink, &backlog);
-                return Err(e);
-            }
+                })?
         };
         Ok(Self {
-            profiler,
-            sink,
-            backlog,
             shared,
             thread: Some(thread),
         })
     }
 
-    /// Профайлер.
-    #[inline]
+    /// Новый будильник для источника.
     #[must_use]
-    pub fn profiler(&self) -> &Profiler {
-        &self.profiler
+    pub fn waker() -> LiveWaker {
+        LiveWaker(Arc::new(Signal::default()))
     }
 
-    /// Живая история для чтения. Ждёт не дольше одной порции приёма;
-    /// держите блокировку только на время кадра — пока она взята, приём
-    /// стоит. Не зовите [`LiveCollector::write`] / [`LiveCollector::clear`]
-    /// / [`LiveCollector::flush`], держа её в том же потоке, —
-    /// взаимоблокировка.
-    pub fn read(&self) -> RwLockReadGuard<'_, Capture> {
-        self.shared.read()
+    /// Последний опубликованный снимок истории. Дёшево (копия указателя),
+    /// никогда не ждёт приём; держите сколько нужно — приём идёт дальше.
+    #[must_use]
+    pub fn read(&self) -> Arc<Capture> {
+        Arc::clone(&lock(&self.shared.published))
     }
 
-    /// Живая история для изменения (аннотации, ручное удержание).
-    pub fn write(&self) -> RwLockWriteGuard<'_, Capture> {
-        self.shared.write()
+    /// Изменить живую историю (аннотации, ручное удержание). Пока guard
+    /// жив, приём ждёт; при сбросе изменения публикуются сразу.
+    #[must_use]
+    pub fn write(&self) -> LiveWrite<'_> {
+        LiveWrite {
+            guard: lock(&self.shared.work),
+            shared: &self.shared,
+        }
     }
 
-    /// Растёт при каждом изменении истории потоком приёма — повод
-    /// перерисовать вид (сравнивайте с прошлым значением).
+    /// Растёт с каждой публикацией снимка — повод перерисовать вид.
     #[inline]
     #[must_use]
     pub fn version(&self) -> u64 {
         self.shared.version.load(Ordering::Acquire)
     }
 
-    /// Принять всё, что профайлер записал к этому моменту, в вызывающем
-    /// потоке (для тестов, сохранения, завершения).
+    /// Событие «опубликован новый снимок» (из потока приёма; в простое —
+    /// никогда). UI вешает сюда запрос перерисовки — без таймеров.
+    /// `None` — снять.
+    pub fn set_on_change(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *lock(&self.shared.on_change) = hook;
+    }
+
+    /// Принять всё, что источник накопил к этому моменту, и опубликовать
+    /// — в вызывающем потоке (тесты, сохранение, завершение).
     pub fn flush(&self) {
-        self.profiler.drain_now();
-        self.shared.pump(&self.profiler, &self.backlog);
+        let _ = self.shared.pump(true);
     }
 
     /// Политика удержания.
@@ -254,14 +294,14 @@ impl LiveCollector {
         *lock(&self.shared.retention)
     }
 
-    /// Задать политику удержания (применится после следующей порции).
+    /// Задать политику удержания (применится со следующей партией).
     pub fn set_retention(&self, retention: Retention) {
         *lock(&self.shared.retention) = retention;
         self.shared.signal.notify();
     }
 
-    /// Пауза: сливы забираются (память программы не растёт), но
-    /// выбрасываются — история замирает.
+    /// Пауза: данные забираются у источника, но выбрасываются — история
+    /// замирает.
     pub fn set_paused(&self, paused: bool) {
         self.shared.paused.store(paused, Ordering::Relaxed);
     }
@@ -272,12 +312,9 @@ impl LiveCollector {
         self.shared.paused.load(Ordering::Relaxed)
     }
 
-    /// Забыть историю (профайлер продолжает писать).
+    /// Забыть историю (публикуется сразу).
     pub fn clear(&self) {
-        // Приём не должен вклиниться между очисткой и своей порцией.
-        let _work = lock(&self.shared.work);
-        self.shared.write().clear();
-        self.shared.version.fetch_add(1, Ordering::Release);
+        self.write().clear();
     }
 
     /// Счётчики.
@@ -287,15 +324,192 @@ impl LiveCollector {
     }
 }
 
-impl Drop for LiveCollector {
+/// Правка живой истории ([`LiveCapture::write`]): при сбросе —
+/// немедленная публикация.
+pub struct LiveWrite<'a> {
+    guard: MutexGuard<'a, Work>,
+    shared: &'a Shared,
+}
+
+impl std::fmt::Debug for LiveWrite<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveWrite").finish_non_exhaustive()
+    }
+}
+
+impl Deref for LiveWrite<'_> {
+    type Target = Capture;
+
+    fn deref(&self) -> &Capture {
+        &self.guard.capture
+    }
+}
+
+impl DerefMut for LiveWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Capture {
+        self.guard.dirty = true;
+        &mut self.guard.capture
+    }
+}
+
+impl Drop for LiveWrite<'_> {
+    fn drop(&mut self) {
+        let _ = self.shared.maybe_publish(&mut self.guard, true);
+    }
+}
+
+impl Drop for LiveCapture {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         self.shared.signal.notify();
         if let Some(thread) = self.thread.take() {
             // Паника потока приёма уже видна как «история не растёт»;
-            // коллектор уходит — пробрасывать её в `drop` незачем.
+            // пробрасывать её в `drop` незачем.
             let _ = thread.join();
         }
+    }
+}
+
+/// Источник — бэклог синка профайлера.
+struct ProfilerSource {
+    profiler: Profiler,
+    backlog: Arc<Mutex<Backlog>>,
+}
+
+impl LiveSource for ProfilerSource {
+    fn take(&mut self, into: &mut Snapshot, stats: &mut CollectorStats) {
+        take_backlog(&self.profiler, &self.backlog, into, stats);
+    }
+
+    fn prepare_flush(&mut self) {
+        self.profiler.drain_now();
+    }
+}
+
+/// Живая история профайлера этого процесса с приёмом в потоке
+/// `prof-ingest` (см. модуль): [`LiveCapture`] с источником — синком
+/// профайлера (бэклог в бюджете, drop-oldest, §4.3).
+#[derive(Debug)]
+pub struct LiveCollector {
+    live: LiveCapture,
+    profiler: Profiler,
+    sink: SinkId,
+    backlog: Arc<Mutex<Backlog>>,
+}
+
+impl LiveCollector {
+    /// Коллектор с удержанием по умолчанию и потоком приёма. Если у
+    /// профайлера нет фонового коллектора, он запускается (1 мс): каждый
+    /// его слив будит приём — ни опроса, ни `update` в UI.
+    ///
+    /// # Errors
+    ///
+    /// Поток не создан (ОС отказала).
+    pub fn new(profiler: Profiler) -> std::io::Result<Self> {
+        if !profiler.collector_running() {
+            let _ = profiler.start_collector(Duration::from_millis(1));
+        }
+        let waker = LiveCapture::waker();
+        let (sink, backlog) = attach_backlog(&profiler, Some(Arc::clone(&waker.0)));
+        let source = ProfilerSource {
+            profiler: profiler.clone(),
+            backlog: Arc::clone(&backlog),
+        };
+        match LiveCapture::new(Box::new(source), &waker) {
+            Ok(live) => Ok(Self {
+                live,
+                profiler,
+                sink,
+                backlog,
+            }),
+            Err(e) => {
+                detach_backlog(&profiler, sink, &backlog);
+                Err(e)
+            }
+        }
+    }
+
+    /// Профайлер.
+    #[inline]
+    #[must_use]
+    pub fn profiler(&self) -> &Profiler {
+        &self.profiler
+    }
+
+    /// Живая история (все операции [`LiveCapture`]).
+    #[inline]
+    #[must_use]
+    pub fn live(&self) -> &LiveCapture {
+        &self.live
+    }
+
+    /// См. [`LiveCapture::read`].
+    #[must_use]
+    pub fn read(&self) -> Arc<Capture> {
+        self.live.read()
+    }
+
+    /// См. [`LiveCapture::write`].
+    #[must_use]
+    pub fn write(&self) -> LiveWrite<'_> {
+        self.live.write()
+    }
+
+    /// См. [`LiveCapture::version`].
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.live.version()
+    }
+
+    /// См. [`LiveCapture::set_on_change`].
+    pub fn set_on_change(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.live.set_on_change(hook);
+    }
+
+    /// Принять и опубликовать всё, что профайлер записал к этому
+    /// моменту, в вызывающем потоке.
+    pub fn flush(&self) {
+        self.live.flush();
+    }
+
+    /// См. [`LiveCapture::retention`].
+    #[must_use]
+    pub fn retention(&self) -> Retention {
+        self.live.retention()
+    }
+
+    /// См. [`LiveCapture::set_retention`].
+    pub fn set_retention(&self, retention: Retention) {
+        self.live.set_retention(retention);
+    }
+
+    /// См. [`LiveCapture::set_paused`].
+    pub fn set_paused(&self, paused: bool) {
+        self.live.set_paused(paused);
+    }
+
+    /// На паузе.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.live.is_paused()
+    }
+
+    /// Забыть историю (профайлер продолжает писать).
+    pub fn clear(&self) {
+        self.live.clear();
+    }
+
+    /// Счётчики.
+    #[must_use]
+    pub fn stats(&self) -> CollectorStats {
+        self.live.stats()
+    }
+}
+
+impl Drop for LiveCollector {
+    fn drop(&mut self) {
+        // Поток приёма останавливается в `LiveCapture::drop` (поле); синк
+        // — здесь, до этого, чтобы профайлер не писал в ушедший бэклог.
         detach_backlog(&self.profiler, self.sink, &self.backlog);
     }
 }
@@ -320,8 +534,10 @@ mod tests {
             p.advance(10);
         }
         let v0 = live.version();
-        // Без `flush`: поток сам сливает профайлер (фонового коллектора
-        // у ручного профайлера нет) и принимает.
+        // Без `flush`: поток сам заглядывает в бэклог; слив — по сигналу
+        // синка или вручную (у ручного профайлера нет фонового
+        // коллектора).
+        p.drain_now();
         let deadline = Instant::now() + Duration::from_secs(5);
         while live.read().zone_count() < 1_000 {
             assert!(Instant::now() < deadline, "поток приёма не принял данные");
@@ -397,5 +613,35 @@ mod tests {
             r.join().unwrap();
         }
         assert_eq!(live.read().zone_count(), 20_000);
+    }
+
+    #[test]
+    fn custom_source_feeds_a_live_capture() {
+        /// Источник — готовые слива в очереди (как сообщения транспорта).
+        struct Queue(Arc<Mutex<Vec<Snapshot>>>);
+        impl LiveSource for Queue {
+            fn take(&mut self, into: &mut Snapshot, _stats: &mut CollectorStats) {
+                into.clear();
+                for s in lock(&self.0).drain(..) {
+                    into.append_copy(&s);
+                }
+            }
+        }
+        let p = Profiler::manual();
+        p.set_enabled(true);
+        let slot = LocationSlot::new();
+        for _ in 0..5 {
+            let _z = p.zone(&slot, at("live.src"));
+            p.advance(10);
+        }
+        let queue = Arc::new(Mutex::new(vec![p.sync()]));
+        let waker = LiveCapture::waker();
+        let live = LiveCapture::new(Box::new(Queue(Arc::clone(&queue))), &waker).unwrap();
+        waker.wake();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while live.read().zone_count() < 5 {
+            assert!(Instant::now() < deadline, "источник не принят");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

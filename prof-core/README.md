@@ -81,16 +81,24 @@ definitions. `Profiler::record_to_file(path)` writes a `.prof` file;
 `Profiler::shutdown()` flushes and closes all sinks (call it before exit —
 a file without the footer still loads).
 
-**Live history off the UI thread.** `Collector::update()` ingests on the
-calling (UI) thread — ≈ 90 ns per zone, fine for ordinary loads.
-`LiveCollector` ingests on its own `prof-ingest` thread: slices of at most
-`LiveCollector::INGEST_SLICE` (0.5 ms) under the write lock, readers are
-let in between slices (a waiting reader makes the ingest thread yield —
-OS `RwLock`s do not guarantee that), retention runs in steps of ~5 000
-zones (`Capture::retention_cut` + `Capture::retain_toward`). The UI reads
-with `live.read()` for the duration of a frame. Measured with 8 threads
-recording flat out (≈ 10 M zones/s) and a 1080p panel: frame median
-1.25 ms, worst 5.5–8 ms, 61 fps; `Collector` on the UI thread: 38 ms.
+**Live history off the UI thread, event-driven.** `Collector::update()`
+ingests on the calling (UI) thread — ≈ 90 ns per zone, fine for ordinary
+loads. `LiveCapture` (any `LiveSource`) / `LiveCollector` (this process'
+profiler) ingest on their own `prof-ingest` thread and **publish
+snapshots** (RCU): the thread owns the mutable history and publishes an
+`Arc<Capture>` clone (full zone chunks are shared — milliseconds for 10 M
+zones) at most every 16 ms and at most every 8× the clone cost; the UI takes
+the latest snapshot with `live.read()` — a pointer copy — so the UI never
+waits for ingestion and ingestion never waits for the UI. Everything is
+driven by events: the ingest thread sleeps until the source wakes it
+(`LiveWaker`; the profiler's collector drain does), a delayed publish waits
+for its deadline, `set_on_change` notifies the UI on each publish (the
+panel requests a repaint — no timer, no frames while idle or paused); the
+background collector parks without timeout while recording is off and is
+woken by `set_enabled` / a new sink. Retention keeps 5 % headroom so a
+history at its limit is not trimmed on every batch. Measured with 8 threads
+recording flat out and a 1080p panel: UI wait median 0.4 µs, frame median
+0.4 ms.
 
 **Guards and async.** `Guard` is `!Send`, but that does not stop it from
 living across `.await` on a single-threaded executor — the zone would then

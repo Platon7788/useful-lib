@@ -21,7 +21,7 @@ use std::ops::{Index, Range};
 use std::sync::Arc;
 
 /// Элементов в куске (степень двойки).
-const CHUNK_BITS: u32 = 12;
+const CHUNK_BITS: u32 = 10;
 const CHUNK: usize = 1 << CHUNK_BITS;
 const MASK: usize = CHUNK - 1;
 
