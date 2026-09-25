@@ -814,8 +814,11 @@ pub fn register_definitions(source: &'static dyn DefSource) {
     }
 }
 
-/// Источники определений (снимок списка).
-pub(crate) fn def_sources() -> Vec<&'static dyn DefSource> {
+/// Зарегистрированные источники определений расширений (снимок списка) —
+/// для транспорта, который пересылает определения вне сливов (`prof-shm`,
+/// сообщение `DEFS`).
+#[must_use]
+pub fn def_sources() -> Vec<&'static dyn DefSource> {
     SOURCES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

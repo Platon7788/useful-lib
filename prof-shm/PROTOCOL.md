@@ -101,7 +101,7 @@ Multi R17. Дельта ревизии 2 — раздел «Изменения �
 
 ### 3.1 `HELLO`
 
-Payload — байты `StreamInfo::encode` (`prof-core/src/format.rs:949`,
+Payload — байты `StreamInfo::encode` (`prof-core/src/format.rs`,
 спецификация — `prof-core/docs/SPEC.md` §3.2), продюсер берёт его из
 `Profiler::stream_info_arc()` (`src/producer.rs:840-843`). Вьюер декодирует
 `StreamInfo::decode`; ошибка → отказ `BYE(Protocol)` (§5.2).
@@ -110,11 +110,23 @@ Payload — байты `StreamInfo::encode` (`prof-core/src/format.rs:949`,
 
 Payload — один wire-блок (SPEC §3.3), заголовок блока: `stream_id = 0`,
 порядковый номер блока в этой пачке определений с 0
-(`BlockWriter::begin(_, 0, seq, 0)`, `src/producer.rs:927-970`). Содержимое —
+(`BlockWriter::begin(_, 0, seq, 0)`, `defs_blocks`, `src/producer.rs:984-1055`). Содержимое —
 из таблиц **последнего слива** профайлера, в порядке:
 1. колсайты: `def_callsite(id, loc)` для `id = 1..=N` в порядке таблицы;
 2. потоки: `def_thread(stream_id, os_tid, name)`;
-3. графики: `def_plot(id, def)`.
+3. графики: `def_plot(id, def)`;
+4. определения расширений — все, с начала (`prof_core::mem::def_sources`,
+   сейчас это стеки и модули `prof-alloc`): `def_module(id, base, size,
+   path)` (`DefModule 0x48`) — раньше стеков, адреса которых он содержит, и
+   `def_callstack(id, frames)` (`DefCallstack 0x49`); место под запись —
+   `64 + len(path)` / `64 + 10 × кадров`, путь обрезается как строки выше.
+
+Пункт 4 добавлен в фазе 6 (формат потока minor 2, SPEC §3.4) без смены
+`SHM_PROTO_REV`: это обычные записи системного блока, вьюер принимает их
+как любые определения, повтор безвреден. Продюсер без учёта памяти (в том
+числе реализация на C/C++) пункт 4 просто не пишет; вьюер без поддержки
+видов `0x48/0x49` пропускает их по длине (SPEC §3.1). Записи памяти
+`0x80–0x83` идут в обычных блоках `DATA` — транспорт их не различает.
 
 Строки определений (ОБЯЗАТЕЛЬНО для любой реализации продюсера): каждая
 строка (`name`, `function`, `file`, `category` колсайта; имя потока) не
@@ -141,7 +153,7 @@ Payload — один wire-блок (SPEC §3.3), заголовок блока: 
 ### 3.3 `DATA`
 
 Payload: `[len u32 LE][блок]` подряд (`push_block`, `src/proto.rs:110-114`).
-Продюсер (`send_blocks`, `src/producer.rs:987-1011`) упаковывает блоки, пока
+Продюсер (`send_blocks`, `src/producer.rs:1068-1092`) упаковывает блоки, пока
 `payload + 4 + len(блока) ≤ 65 527`; блок, которому и одному не хватает места
 (`4 + len > 65 527`), выбрасывается со счётом. Разбор (`blocks`,
 `src/proto.rs:123-131`): обрыв длины или блока — конец payload, хвост

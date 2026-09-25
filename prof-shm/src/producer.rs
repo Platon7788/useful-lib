@@ -49,6 +49,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use prof_core::format::{BlockWriter, MAX_BLOCK_BYTES, PlotDef};
+use prof_core::mem::Definition;
 use prof_core::{Location, LocationId, Profiler, Sink, SinkId, Snapshot, ThreadDef};
 use xshm::{
     Beacon, ClientRegistration, DisconnectReason, DispatchClient, DispatchClientHandler,
@@ -1027,6 +1028,27 @@ fn defs_blocks(t: &Tables) -> Vec<Vec<u8>> {
     for (id, def) in t.plots.iter() {
         r.before_record(4096);
         r.w.def_plot(*id, def);
+    }
+    // Определения расширений (стеки и модули `prof-alloc`): их нет в
+    // таблицах слива — источник отдаёт все с начала. Без них вьюер,
+    // подключившийся после среза истории, видел бы id стеков без адресов.
+    for source in prof_core::mem::def_sources() {
+        source.definitions(0, &mut |d| match d {
+            Definition::Module {
+                id,
+                base,
+                size,
+                path,
+            } => {
+                let path = clip(path);
+                r.before_record(FIXED + path.len());
+                r.w.def_module(id, base, size, &path);
+            }
+            Definition::Callstack { id, frames } => {
+                r.before_record(FIXED + frames.len() * 10);
+                r.w.def_callstack(id, frames);
+            }
+        });
     }
     r.finish();
     r.out
