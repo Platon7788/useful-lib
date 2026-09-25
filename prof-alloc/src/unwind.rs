@@ -91,18 +91,24 @@ impl Recipe {
     }
 }
 
-/// Слотов кэша рецептов на поток (ключ + рецепт).
-const CACHE: usize = 512;
+/// Наборов кэша рецептов на поток; в наборе — два пути (ключ + рецепт):
+/// два горячих кадра с одним набором не вытесняют друг друга на каждом
+/// захвате (промах — поиск в таблицах образов, ≈ 70 нс).
+const SETS: usize = 256;
+
+/// Слов на набор: `[ключ0, рецепт0, ключ1, рецепт1]`.
+const SET_WORDS: usize = 4;
 
 thread_local! {
     /// Кэш «адрес → рецепт» потока (только `Cell`, без деструктора:
-    /// доступен и в деструкторах TLS).
-    static RECIPES: [Cell<u64>; CACHE * 2] = const { [const { Cell::new(0) }; CACHE * 2] };
+    /// доступен и в деструкторах TLS), 8 КиБ.
+    static RECIPES: Cache = const { [const { Cell::new(0) }; SETS * SET_WORDS] };
 }
 
+/// Первое слово набора адреса `pc`.
 #[inline]
-fn slot(pc: u64) -> usize {
-    ((pc.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize) & (CACHE - 1)
+fn set_of(pc: u64) -> usize {
+    (((pc.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize) & (SETS - 1)) * SET_WORDS
 }
 
 /// Байт образа по адресу `addr`.
@@ -233,30 +239,49 @@ fn parse(pc: u64) -> Option<Recipe> {
 }
 
 /// Кэш рецептов потока.
-type Cache = [Cell<u64>; CACHE * 2];
+type Cache = [Cell<u64>; SETS * SET_WORDS];
+
+/// Значение кэша «кадр не раскручивается» (упакованный рецепт всегда с
+/// битом 63).
+const NO_RECIPE: u64 = 0;
 
 /// Рецепт кадра `pc` из кэша потока (разобрать и запомнить при
 /// промахе).
 #[inline(always)]
 fn recipe(cache: &Cache, pc: u64) -> Option<Recipe> {
-    let s = slot(pc);
-    if cache[2 * s].get() == pc {
-        return Some(Recipe::unpack(cache[2 * s + 1].get()));
-    }
-    recipe_miss(cache, pc)
+    let s = set_of(pc);
+    let way = if cache[s].get() == pc {
+        s
+    } else if cache[s + 2].get() == pc {
+        s + 2
+    } else {
+        return recipe_miss(cache, pc);
+    };
+    let v = cache[way + 1].get();
+    (v != NO_RECIPE).then(|| Recipe::unpack(v))
 }
 
-/// Промах кэша: разобрать коды раскрутки и запомнить.
+/// Промах кэша: разобрать коды раскрутки и запомнить — и отказ тоже:
+/// верхний кадр потока без таблиц (или с машинным кадром) иначе стоил бы
+/// поиска в таблицах образов на каждом захвате.
 #[cold]
 #[inline(never)]
 fn recipe_miss(cache: &Cache, pc: u64) -> Option<Recipe> {
-    let r = parse(pc)?;
-    if let Some(v) = r.pack() {
-        let s = slot(pc);
-        cache[2 * s].set(pc);
-        cache[2 * s + 1].set(v);
+    let r = parse(pc);
+    let v = match r {
+        Some(r) => r.pack(),
+        None => Some(NO_RECIPE),
+    };
+    if let Some(v) = v {
+        // Новый — в путь 0, прежний путь 0 — в путь 1 (вытесняется
+        // давнее).
+        let s = set_of(pc);
+        cache[s + 2].set(cache[s].get());
+        cache[s + 3].set(cache[s + 1].get());
+        cache[s].set(pc);
+        cache[s + 1].set(v);
     }
-    Some(r)
+    r
 }
 
 /// Границы стека текущего потока из TEB: `[StackLimit, StackBase)`.
