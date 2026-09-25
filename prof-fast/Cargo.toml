@@ -18,7 +18,7 @@ description            = "Opt-in fast recording front-end for prof-core: thread-
 #   проверены один раз в `Producer::new`);
 # * `lane` — полоса потока в `thread_local!` на `UnsafeCell` без `RefCell`
 #   и без списка привязок;
-# * `barrier` — асимметричный барьер памяти (`FlushProcessWriteBuffers` /
+# * `barrier` — асимметричный барьер памяти (`NtFlushProcessWriteBuffers` /
 #   `membarrier`): событийный коллектор prof-core засыпает без таймера, а
 #   горячий путь записи не платит за `mfence`. Этот модуль prof-core
 #   подключает всегда, не только с фичей `fast`.

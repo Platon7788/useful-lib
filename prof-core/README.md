@@ -79,7 +79,7 @@ thread exit) wakes it: the writer already loads the recording flag after
 every record, and that word also carries a "consumer sleeps" bit — the fast
 path compares the whole word, only the first writer after the sleep takes
 the cold path (Dekker-style handshake; the consumer side pays an asymmetric
-heavy barrier, `FlushProcessWriteBuffers` / `membarrier`, once per idle
+heavy barrier, `ntdll!NtFlushProcessWriteBuffers` / `membarrier`, once per idle
 period, so the hot path gets no `mfence`; model-checked with loom). Sinks
 get `Sink::on_sleep` before the collector sleeps (a file flushes its
 tail). Without it, `Profiler::drain_now()` / `Collector::update()` drain

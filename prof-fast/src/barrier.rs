@@ -26,7 +26,8 @@
 //! * [`heavy`] потребителя — системный вызов, который заставляет **каждый**
 //!   процессор, исполняющий потоки процесса, выполнить сериализующее
 //!   событие (межпроцессорное прерывание): Windows —
-//!   `FlushProcessWriteBuffers`, Linux — `membarrier(PRIVATE_EXPEDITED)`.
+//!   `NtFlushProcessWriteBuffers` (ntdll, прямая линковка — как в xshm,
+//!   без kernel32), Linux — `membarrier(PRIVATE_EXPEDITED)`.
 //!
 //! Гарантия пары (та же, что у `folly::asymmetricHeavyBarrier`, .NET GC и
 //! `liburcu`): для любой пары «[`light`] в потоке A — [`heavy`] в потоке
@@ -98,21 +99,26 @@ pub fn heavy() -> bool {
 
 #[cfg(all(not(loom), windows))]
 mod win {
-    #[link(name = "kernel32")]
+    // Прямая линковка с ntdll (как весь NT-слой xshm): без kernel32 и без
+    // зависимости от номеров системных вызовов — стабильный экспорт.
+    #[link(name = "ntdll")]
     unsafe extern "system" {
-        /// `FlushProcessWriteBuffers` (kernel32, Windows Vista+): сбрасывает
-        /// буферы записи всех процессоров, исполняющих потоки процесса.
-        /// Аргументов нет, ошибок нет.
-        fn FlushProcessWriteBuffers();
+        /// `NtFlushProcessWriteBuffers` (ntdll, Windows Vista+): сбрасывает
+        /// буферы записи всех процессоров, исполняющих потоки процесса
+        /// (межпроцессорное прерывание). kernel32 `FlushProcessWriteBuffers`
+        /// — переходник к ней. Аргументов нет; возвращает `NTSTATUS`
+        /// (всегда `STATUS_SUCCESS`).
+        fn NtFlushProcessWriteBuffers() -> i32;
     }
 
     pub(super) fn flush_process_write_buffers() {
-        // SAFETY: функция без аргументов и без возвращаемого значения; по
-        // документации Win32 не может завершиться ошибкой и не трогает
-        // память вызывающего. Объявление совпадает с `processthreadsapi.h`
-        // (`VOID WINAPI FlushProcessWriteBuffers(VOID)`, `system` = `stdcall`
-        // на x86 и обычный вызов на x64/ARM64).
-        unsafe { FlushProcessWriteBuffers() }
+        // SAFETY: функция без аргументов, не трогает память вызывающего и не
+        // может завершиться ошибкой (ядро всегда возвращает
+        // STATUS_SUCCESS). Объявление совпадает с `ntddk`/phnt
+        // (`NTSTATUS NTAPI NtFlushProcessWriteBuffers(VOID)`; `system` =
+        // `stdcall` на x86 и обычный вызов на x64/ARM64).
+        let status = unsafe { NtFlushProcessWriteBuffers() };
+        debug_assert!(status >= 0, "NtFlushProcessWriteBuffers: {status:#x}");
     }
 }
 
@@ -167,6 +173,8 @@ mod tests {
     use super::*;
 
     #[test]
+    // miri не исполняет внешние функции ОС.
+    #[cfg_attr(miri, ignore)]
     fn heavy_barrier_works_on_supported_targets() {
         // Windows — всегда; Linux — на ядрах с `membarrier` (CI — да).
         if cfg!(windows) {

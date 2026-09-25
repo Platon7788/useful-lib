@@ -2,6 +2,11 @@
 
 ## Не выпущено
 
+- `barrier::heavy` на Windows зовёт `ntdll!NtFlushProcessWriteBuffers` с прямой
+  линковкой ntdll (как NT-слой xshm) вместо `kernel32!FlushProcessWriteBuffers`
+  (переходника к ней): без kernel32 и без привязки к номерам сисколов.
+  Тест барьера под miri пропускается (внешние функции ОС miri не исполняет).
+
 ### Проверка сна потребителя в полосе (SPEC §14 prof-core)
 
 - `armed` — слово макросов установленного профайлера prof-core (`WORD`,
