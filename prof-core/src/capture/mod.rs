@@ -30,7 +30,7 @@ use crate::format::{
 use crate::location::{Location, LocationId};
 use crate::snapshot::Snapshot;
 
-pub use chunked::{ChunkIter, ChunkSlice, Zones};
+pub use chunked::{ChunkCursor, ChunkIter, ChunkSlice, Zones};
 pub use control::{CallsiteControl, FilteredZones, RecordingSettings, StateChange};
 pub use lane::{Lane, LodRun, MessageEvent, OPEN, Zone};
 pub use locks::{

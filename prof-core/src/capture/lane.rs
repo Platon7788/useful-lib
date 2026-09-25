@@ -14,7 +14,7 @@ use crate::format::{Level, ZoneValue};
 use crate::location::LocationId;
 
 use super::TimeRange;
-use super::chunked::{ChunkSlice, ChunkedVec, Spine, Zones};
+use super::chunked::{ChunkCursor, ChunkSlice, ChunkedVec, Spine, Zones};
 use super::lod::{Lod, Run};
 
 /// Конец открытой зоны.
@@ -645,20 +645,39 @@ impl Lane {
     /// сюда не приходит.
     #[must_use]
     pub fn skip_until(&self, depth: usize, from: usize, t: u64) -> usize {
-        let zones = self.zones(depth);
-        if from >= zones.len() {
-            return zones.len();
+        Self::skip_until_with(&mut self.zones(depth).cursor(), from, t)
+    }
+
+    /// [`Lane::skip_until`] по курсору зон глубины (`zones(depth).cursor()`):
+    /// обход окна, который читает зоны тем же курсором, не ищет заново часть
+    /// хранилища ни в галопе, ни после него (следующая зона обычно рядом с
+    /// найденной). Индексы — от начала вида курсора.
+    #[must_use]
+    pub fn skip_until_with(cur: &mut ChunkCursor<'_, Zone>, from: usize, t: u64) -> usize {
+        let len = cur.view().len();
+        if from >= len {
+            return len;
         }
         let mut step = 1usize;
         let mut lo = from;
         let mut hi = from;
-        while hi < zones.len() && zones[hi].end_ns <= t {
+        while hi < len && cur.get(hi).is_some_and(|z| z.end_ns <= t) {
             lo = hi;
             hi = hi.saturating_add(step);
             step = step.saturating_mul(2);
         }
-        let hi = hi.min(zones.len());
-        lo + zones.slice(lo..hi).partition_point(|z| z.end_ns <= t)
+        // Граница — в `[lo, hi)`: двоичный поиск тем же курсором (отрезок
+        // короткий и обычно в одной части).
+        let mut hi = hi.min(len);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if cur.get(mid).is_some_and(|z| z.end_ns <= t) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     fn extra(&self, zone: &Zone) -> Option<&ZoneExtra> {

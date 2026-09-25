@@ -48,6 +48,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 
+use crate::armed;
 use crate::raw;
 use crate::ring::Producer;
 use crate::tsc;
@@ -457,16 +458,34 @@ pub fn zone_begin(id: u32, sample: u16) -> Begin {
     if sample <= 1
         && let Some(Some(depth)) = access(|lane| lane.begin_fast(id))
     {
+        // Начало опубликовано: спящего потребителя будим сейчас, а не к
+        // концу зоны (вне доступа к полосе, см. `armed`). Пробуждение —
+        // хвостовым вызовом: лист остаётся без кадра стека под вызов.
+        if armed::sleeping_after_write() {
+            return opened_wake(depth);
+        }
         return Begin::Open(depth);
     }
     zone_begin_slow(id, sample)
+}
+
+/// Зона открыта, а потребитель спит: разбудить и вернуть [`Begin::Open`].
+#[cold]
+#[inline(never)]
+fn opened_wake(depth: u16) -> Begin {
+    armed::wake();
+    // `black_box`: иначе LLVM выводит постоянный тег результата и
+    // переписывает возврат этой функции — вызов из `zone_begin` перестаёт
+    // быть хвостовым, и горячий лист получает кадр стека (+2 инструкции на
+    // каждое начало зоны).
+    std::hint::black_box(Begin::Open(depth))
 }
 
 /// Все случаи начала зоны, кроме самого частого.
 #[cold]
 #[inline(never)]
 fn zone_begin_slow(id: u32, sample: u16) -> Begin {
-    match access(|lane| lane.begin(id, sample)) {
+    let begin = match access(|lane| lane.begin(id, sample)) {
         Some(Pre::Done(begin)) => begin,
         Some(Pre::NeedTime(clock)) => {
             // Часы вызывающего — вне доступа к полосе.
@@ -474,7 +493,11 @@ fn zone_begin_slow(id: u32, sample: u16) -> Begin {
             access(|lane| lane.begin_at(id, time)).unwrap_or(Begin::Unavailable)
         }
         None => Begin::Unavailable,
+    };
+    if matches!(begin, Begin::Open(_)) {
+        armed::after_write();
     }
+    begin
 }
 
 /// Закрыть зону глубины `depth` ([`Begin::Open`]). Забытые внутренние
@@ -490,7 +513,9 @@ pub fn zone_end(depth: u16) {
     let time = tsc::now();
     if access(|lane| lane.end_fast(depth, time)) != Some(true) {
         zone_end_slow(depth, time);
+        return;
     }
+    armed::after_write();
 }
 
 /// Все случаи конца зоны, кроме самого частого.
@@ -502,6 +527,8 @@ fn zone_end_slow(depth: u16, tsc_time: u64) {
         let time = clock();
         let _ = access(|lane| lane.end_at(depth, time));
     }
+    // Конец мог быть записан (или синтезированы концы забытых зон).
+    armed::after_write();
 }
 
 /// Записать готовую запись без пользовательского кода (отметка кадра,
@@ -513,7 +540,7 @@ fn zone_end_slow(depth: u16, tsc_time: u64) {
 /// Полоса не привязана ([`State::Unbound`] — привяжите и повторите),
 /// занята ([`State::Busy`]) или поток завершается.
 pub fn write(words: &[u64], time: u64) -> Result<bool, State> {
-    access(|lane| {
+    let written = access(|lane| {
         if lane.busy {
             return Err(State::Busy);
         }
@@ -525,7 +552,11 @@ pub fn write(words: &[u64], time: u64) -> Result<bool, State> {
             _ => lane.push_words(words, time),
         })
     })
-    .unwrap_or(Err(State::Destroyed))
+    .unwrap_or(Err(State::Destroyed));
+    if written == Ok(true) {
+        armed::after_write();
+    }
+    written
 }
 
 /// Привязать полосу текущего потока к кольцу `producer` с часами `clock`.

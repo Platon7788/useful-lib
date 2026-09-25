@@ -45,7 +45,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt::{self, Display, Write as _};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -348,13 +348,19 @@ static NEXT_THREAD: AtomicU32 = AtomicU32::new(1);
 
 /// Быстрое слово макросов на своей кэш-линии: зеркало слова состояния
 /// установленного профайлера ([`crate::gate`]: «включено» и «коллектор
-/// спит»). Читают все потоки на каждом колсайте (`is_armed` — бит
-/// «включено») и после каждой записи быстрого пути (слово целиком против
-/// `gate::ON`); пишут только под замком ворот (`set_enabled`, `install`,
-/// синки «по требованию», сон и пробуждение коллектора).
-#[repr(align(64))]
-struct Armed(AtomicU8);
-static ARMED: Armed = Armed(AtomicU8::new(0));
+/// спит»). Живёт в `prof_fast::armed`: полоса быстрого пути сама читает
+/// бит «спит» сразу после публикации записи (внутри своих невстраиваемых
+/// листов — у места вызова ни одной лишней инструкции). Читают все потоки
+/// на каждом колсайте (`is_armed` — бит «включено»); пишут только под
+/// замком ворот (`set_enabled`, `install`, синки «по требованию», сон и
+/// пробуждение коллектора).
+use prof_fast::armed::WORD as ARMED;
+
+// Биты зеркала — те же, что у слова ворот.
+const _: () = {
+    assert!(prof_fast::armed::ENABLED == gate::ENABLED);
+    assert!(prof_fast::armed::SLEEPING == gate::SLEEPING);
+};
 /// Установленный профайлер пишет быстрым путём (фича `fast`): макросам не
 /// нужно разыменовывать профайлер, чтобы это узнать.
 #[cfg(all(feature = "fast", not(loom)))]
@@ -1057,8 +1063,8 @@ impl Profiler {
             if fast::state() == fast::State::Unbound {
                 self.bind_fast();
             }
+            // Спящий коллектор будит сама полоса (`prof_fast::armed`).
             fast::zone_end(depth);
-            self.shared.after_write();
             return;
         }
         let clock = &self.shared.hot.clock;
@@ -1196,8 +1202,8 @@ impl Profiler {
         #[cfg(all(feature = "fast", not(loom)))]
         if self.fast_route() {
             let time = clock.now();
+            // Спящий коллектор будит сама полоса (`prof_fast::armed`).
             self.fast_write(&[raw::header(kind, 1, 0, id.raw()), time], time);
-            self.shared.after_write();
             return;
         }
         with_binding(self, |b| {
@@ -1261,8 +1267,8 @@ impl Profiler {
         if self.fast_route() {
             let time = clock.now();
             let words = [raw::header(raw::LOCK, 2, aux, lock.raw()), time, packed];
+            // Спящий коллектор будит сама полоса (`prof_fast::armed`).
             self.fast_write(&words, time);
-            self.shared.after_write();
             return;
         }
         with_binding(self, |b| {
@@ -1303,8 +1309,8 @@ impl Profiler {
         if self.fast_route() {
             let time = clock.now();
             let words = [raw::header(kind, 2, 0, id.raw()), time, value.to_bits()];
+            // Спящий коллектор будит сама полоса (`prof_fast::armed`).
             self.fast_write(&words, time);
-            self.shared.after_write();
             return;
         }
         with_binding(self, |b| {
@@ -1759,33 +1765,22 @@ fn installed_now() -> u64 {
 #[inline(always)]
 fn fast_open(profiler: Option<&Profiler>, id: LocationId, sample: u16) -> Option<u16> {
     // Одна проверка на горячем пути; остальное — в холодной ветке.
+    // Спящий коллектор будит сама полоса сразу после публикации начала
+    // (`prof_fast::armed`, обработчик — [`fast_wake`]).
     match fast::zone_begin(id.raw(), sample) {
-        fast::Begin::Open(depth) => {
-            fast_after_write();
-            Some(depth)
-        }
+        fast::Begin::Open(depth) => Some(depth),
         other => fast_open_other(profiler, id, sample, other),
     }
 }
 
-/// После записи быстрым путём: слово макросов целиком против `gate::ON`
-/// (одна `Relaxed`-загрузка уже горячей строки и ветка). Не равно —
-/// запись выключена или коллектор спит: холодный путь.
-#[cfg(all(feature = "fast", not(loom)))]
-#[inline(always)]
-fn fast_after_write() {
-    prof_fast::barrier::light();
-    if ARMED.0.load(Ordering::Relaxed) != gate::ON {
-        fast_after_write_cold();
-    }
-}
-
-/// Холодный путь [`fast_after_write`]: разбудить спящий коллектор
-/// установленного профайлера (первая запись после сна).
+/// Обработчик пробуждения полосы `prof-fast` (`prof_fast::armed::set_wake`):
+/// запись быстрого пути увидела бит «спит» в слове макросов — снять его
+/// (один победитель на период сна) и разбудить коллектор установленного
+/// профайлера.
 #[cfg(all(feature = "fast", not(loom)))]
 #[cold]
 #[inline(never)]
-fn fast_after_write_cold() {
+fn fast_wake() {
     if let Some(p) = installed() {
         p.shared.after_write_cold();
     }
@@ -1813,10 +1808,7 @@ fn fast_open_other(
         return None;
     }
     match fast::zone_begin(id.raw(), sample) {
-        fast::Begin::Open(depth) => {
-            fast_after_write();
-            Some(depth)
-        }
+        fast::Begin::Open(depth) => Some(depth),
         _ => None,
     }
 }
@@ -2051,7 +2043,7 @@ impl Shared {
     /// зовётся под замком ворот).
     fn mirror(&self, word: u8) {
         if self.installed.load(Ordering::Relaxed) {
-            ARMED.0.store(word, Ordering::SeqCst);
+            ARMED.store(word, Ordering::SeqCst);
         }
     }
 
@@ -2809,10 +2801,8 @@ impl Drop for Guard<'_> {
     fn drop(&mut self) {
         #[cfg(all(feature = "fast", not(loom)))]
         if self.fast {
+            // Спящий коллектор будит сама полоса (`prof_fast::armed`).
             fast::zone_end(self.depth);
-            // Коллектор спит — разбудить (первая запись после сна); запись
-            // выключена — ничего (см. `crate::gate`).
-            fast_after_write();
             return;
         }
         if let Some(profiler) = self.profiler {
@@ -2875,6 +2865,9 @@ pub fn install(profiler: Profiler) -> Result<Profiler, Profiler> {
             let shared = &handle.shared;
             #[cfg(all(feature = "fast", not(loom)))]
             if shared.fast_allowed {
+                // Обработчик ставится до включения быстрого пути: первая же
+                // запись полосы может увидеть «спит».
+                let _ = prof_fast::armed::set_wake(fast_wake);
                 shared.hot.fast.store(true, Ordering::Release);
                 FAST_ROUTE.store(true, Ordering::Release);
             }
@@ -2898,7 +2891,7 @@ pub fn installed() -> Option<&'static Profiler> {
 #[inline(always)]
 #[must_use]
 pub fn is_armed() -> bool {
-    ARMED.0.load(Ordering::Relaxed) & gate::ENABLED != 0
+    ARMED.load(Ordering::Relaxed) & gate::ENABLED != 0
 }
 
 /// Имя текущего потока в профайлере. Перекрывает имя ОС; применяется и к

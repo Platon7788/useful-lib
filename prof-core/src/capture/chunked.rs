@@ -233,6 +233,46 @@ impl<E: Clone> Spine<E> {
         }
     }
 
+    /// Слоты листа с элементом `index` — только живые (все `Some`), — и
+    /// индекс (от первого) элемента в первом из них. Для чтения подряд
+    /// ([`ChunkCursor`]): соседние элементы того же листа (до 128) берутся
+    /// из среза слотов без спуска от корня.
+    pub(crate) fn leaf_at(&self, index: usize) -> Option<(&[Option<E>], usize)> {
+        if index >= self.len() {
+            return None;
+        }
+        let abs = self.first + index - self.base;
+        let mut child = self.root.as_ref()?;
+        // Частые высоты — без цикла (как в `get`).
+        let leaf = match child {
+            Child::Leaf(leaf) => leaf,
+            Child::Inner(node) if self.levels == 2 => {
+                match node.0[(abs >> FAN_BITS) & FAN_MASK].as_ref()? {
+                    Child::Leaf(leaf) => leaf,
+                    Child::Inner(_) => return None,
+                }
+            }
+            Child::Inner(_) => {
+                let mut level = self.levels;
+                loop {
+                    match child {
+                        Child::Inner(node) => {
+                            child = node.0[slot(abs, level)].as_ref()?;
+                            level -= 1;
+                        }
+                        Child::Leaf(leaf) => break leaf,
+                    }
+                }
+            }
+        };
+        // Номер (от `base`) нулевого слота листа и живой отрезок в нём.
+        let zero = abs & !FAN_MASK;
+        let lo = (self.first - self.base).max(zero) - zero;
+        let hi = (self.end - self.base).min(zero.saturating_add(FAN)) - zero;
+        let slots = leaf.0.get(lo..hi)?;
+        Some((slots, zero + lo + self.base - self.first))
+    }
+
     #[cfg(test)]
     pub(crate) fn back(&self) -> Option<&E> {
         self.len().checked_sub(1).and_then(|i| self.get(i))
@@ -1214,36 +1254,50 @@ impl<'a, T> ChunkSlice<'a, T> {
     /// разбиты: сначала все «истина», потом все «ложь») — как
     /// [`slice::partition_point`]. `O(log n)`.
     ///
-    /// Поиск — по частям хранилища: часть с серединой проверяется по
-    /// краям (два вызова `pred`), и если граница внутри — дальше обычный
-    /// поиск по срезу без обращений к очереди кусков.
+    /// Два шага: двоичный поиск по первым элементам полных кусков (одна
+    /// загрузка указателя куска из среза слотов листа очереди и одна —
+    /// элемента на пробу; спуск от корня очереди — только при смене листа),
+    /// затем обычный поиск внутри найденного куска (или хвоста — подкусков
+    /// и открытой части) через [`ChunkCursor`]. Проб столько же, сколько у
+    /// поиска по срезу, а к очереди кусков — не больше `log₂` числа кусков.
     pub fn partition_point(&self, mut pred: impl FnMut(&T) -> bool) -> usize {
         let Some(store) = self.store else { return 0 };
-        let (mut lo, mut hi) = (self.start, self.end);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let (part, part_start) = store.part_at(mid);
-            // Часть, обрезанная окном поиска: `mid` в ней, она не пуста.
-            let a = lo.max(part_start);
-            let b = hi.min(part_start + part.len());
-            let Some(seg) = part
-                .get(a - part_start..b - part_start)
-                .filter(|s| !s.is_empty())
-            else {
-                break;
-            };
-            if !pred(&seg[0]) {
-                hi = a;
-            } else if seg.len() == 1 || pred(&seg[seg.len() - 1]) {
-                lo = b;
-            } else {
-                // Граница — внутри среза (первый — «истина», последний —
-                // «ложь»).
-                lo = a + 1 + seg[1..seg.len() - 1].partition_point(&mut pred);
-                break;
+        let mut cur = self.cursor();
+        let (mut lo, mut hi) = (0, self.len());
+        if lo < hi {
+            // Куски, чьё начало внутри вида (кроме, может быть, первого):
+            // `(c << CHUNK_BITS) - head` — индекс хранилища начала куска.
+            let head = store.head;
+            let c_lo = ((head + self.start) >> CHUNK_BITS) + 1;
+            let c_hi = store
+                .chunks
+                .len()
+                .min(((head + self.end - 1) >> CHUNK_BITS) + 1);
+            let (mut a, mut b) = (c_lo, c_hi.max(c_lo));
+            while a < b {
+                let m = a + (b - a) / 2;
+                let Some(first) = cur.chunk(store, m).and_then(<[T]>::first) else {
+                    break;
+                };
+                // Индекс начала куска `m` от начала вида.
+                let at = (m << CHUNK_BITS) - head - self.start;
+                if pred(first) {
+                    a = m + 1;
+                    lo = at + 1;
+                } else {
+                    b = m;
+                    hi = at;
+                }
             }
         }
-        lo - self.start
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match cur.get(mid) {
+                Some(v) if pred(v) => lo = mid + 1,
+                _ => hi = mid,
+            }
+        }
+        lo
     }
 
     /// Обход по порядку: по кускам, как по срезам.
@@ -1262,6 +1316,22 @@ impl<'a, T> ChunkSlice<'a, T> {
             pos: self.start,
             end: self.end,
             cur: [].iter(),
+        }
+    }
+
+    /// Курсор для чтения по индексам, идущим почти подряд (обход окна
+    /// таймлайна, галопирующий поиск): помнит часть хранилища (кусок,
+    /// подкусок или открытую часть) последнего прочитанного элемента, и
+    /// чтение внутри неё — одна проверка границ, без спуска по очереди
+    /// кусков. [`ChunkSlice::get`] каждый раз ищет часть заново.
+    #[must_use]
+    pub fn cursor(&self) -> ChunkCursor<'a, T> {
+        ChunkCursor {
+            view: *self,
+            part: &[],
+            from: 0,
+            leaf: &[],
+            leaf_from: 0,
         }
     }
 
@@ -1314,6 +1384,108 @@ impl<T: PartialEq> PartialEq for ChunkSlice<'_, T> {
 impl<T: PartialEq> PartialEq<[T]> for ChunkSlice<'_, T> {
     fn eq(&self, other: &[T]) -> bool {
         self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+/// Курсор чтения [`ChunkSlice`] по индексам ([`ChunkSlice::cursor`]).
+///
+/// Хранит срез текущей части хранилища: чтение в её пределах — как
+/// индексация среза, за её пределами — один поиск части (как у
+/// [`ChunkSlice::get`]), и курсор переходит на неё. Индексы — от начала
+/// вида, в любом порядке (дёшево — рядом с прошлым): обход окна и
+/// галопирующий поиск ([`crate::Lane::skip_until_with`]) одним курсором
+/// ищут часть раз на кусок, а не на каждую зону.
+///
+/// Двоичный поиск по кускам ([`ChunkSlice::partition_point`]) держит в
+/// курсоре ещё и срез слотов листа очереди кусков (до 128 кусков): пробы в
+/// кусках того же листа — одна загрузка указателя куска, как у плоской
+/// очереди, без спуска от корня.
+#[derive(Debug)]
+pub struct ChunkCursor<'a, T> {
+    view: ChunkSlice<'a, T>,
+    /// Текущая часть, обрезанная видом.
+    part: &'a [T],
+    /// Индекс (от начала вида) элемента `part[0]`.
+    from: usize,
+    /// Живые слоты текущего листа очереди кусков.
+    leaf: &'a [Option<Arc<[T]>>],
+    /// Номер куска в `leaf[0]`.
+    leaf_from: usize,
+}
+
+impl<T> Clone for ChunkCursor<'_, T> {
+    fn clone(&self) -> Self {
+        Self {
+            view: self.view,
+            part: self.part,
+            from: self.from,
+            leaf: self.leaf,
+            leaf_from: self.leaf_from,
+        }
+    }
+}
+
+impl<'a, T> ChunkCursor<'a, T> {
+    /// Вид, по которому идёт курсор.
+    #[must_use]
+    pub fn view(&self) -> ChunkSlice<'a, T> {
+        self.view
+    }
+
+    /// Элемент `index` (от начала вида).
+    #[inline]
+    pub fn get(&mut self, index: usize) -> Option<&'a T> {
+        match self.part.get(index.wrapping_sub(self.from)) {
+            Some(v) => Some(v),
+            None => self.seek(index),
+        }
+    }
+
+    /// Перейти на часть с элементом `index`.
+    #[cold]
+    #[inline(never)]
+    fn seek(&mut self, index: usize) -> Option<&'a T> {
+        let view = self.view;
+        if index >= view.len() {
+            return None;
+        }
+        let store = view.store?;
+        let at = view.start + index;
+        let pos = store.head + at;
+        let c = pos >> CHUNK_BITS;
+        // Кусок из среза слотов листа, если лист уже взят (двоичный поиск
+        // по кускам); иначе — обычный поиск части: одиночный переход
+        // (обход окна пересекает кусок раз на 1024 элемента) дешевле
+        // спуском `Spine::get`, чем разметкой листа.
+        // `part_start` — индекс хранилища элемента `part[0]`.
+        let hit = self.leaf.get(c.wrapping_sub(self.leaf_from));
+        let (part, part_start): (&'a [T], usize) = if let Some(Some(chunk)) = hit {
+            let zero = c << CHUNK_BITS;
+            let skip = store.head.saturating_sub(zero);
+            (chunk.get(skip..)?, zero + skip - store.head)
+        } else {
+            store.part_at(at)
+        };
+        // Обрезать часть видом.
+        let lo = view.start.saturating_sub(part_start);
+        let hi = part.len().min(view.end - part_start);
+        let part = part.get(lo..hi)?;
+        self.part = part;
+        self.from = part_start + lo - view.start;
+        part.get(index - self.from)
+    }
+
+    /// Полный кусок `c` очереди `store` (хранилище вида): из среза слотов
+    /// текущего листа, при смене листа — спуск от корня.
+    #[inline]
+    fn chunk(&mut self, store: &'a ChunkedVec<T>, c: usize) -> Option<&'a [T]> {
+        if let Some(Some(chunk)) = self.leaf.get(c.wrapping_sub(self.leaf_from)) {
+            return Some(chunk);
+        }
+        let (leaf, leaf_from) = store.chunks.leaf_at(c)?;
+        self.leaf = leaf;
+        self.leaf_from = leaf_from;
+        leaf.get(c - leaf_from)?.as_deref()
     }
 }
 
@@ -1429,10 +1601,54 @@ mod tests {
                 );
             }
             assert_eq!(sub.tail(7).iter().copied().collect::<Vec<_>>(), v[a + 7..b]);
+            check_cursor(sub, &v[a..b]);
         }
+        check_cursor(s, v);
         if !v.is_empty() {
             assert!(!c.open.is_empty(), "последний — в открытой части");
             assert!(c.open.len() <= SUB && c.subs.len() < SUBS);
+        }
+    }
+
+    /// Курсор: подряд вперёд и назад, скачками через части, за краями вида.
+    fn check_cursor(s: ChunkSlice<'_, usize>, v: &[usize]) {
+        let mut cur = s.cursor();
+        for (i, want) in v.iter().enumerate() {
+            assert_eq!(cur.get(i), Some(want), "вперёд {i}");
+        }
+        assert_eq!(cur.get(v.len()), None);
+        assert_eq!(cur.get(usize::MAX), None);
+        for (i, want) in v.iter().enumerate().rev() {
+            assert_eq!(cur.get(i), Some(want), "назад {i}");
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..v.len().min(2_000) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let i = (x % (v.len() as u64 + 2)) as usize;
+            assert_eq!(cur.get(i), v.get(i), "скачок {i}");
+        }
+        assert_eq!(cur.view().len(), v.len());
+    }
+
+    #[test]
+    fn cursor_crosses_spine_leaves_after_front_drains() {
+        // Больше двух листов очереди (128 кусков на лист), срез начала
+        // посреди куска и посреди листа.
+        let n = 3 * FAN * CHUNK + 777;
+        let mut c: ChunkedVec<usize> = (0..n).collect();
+        let mut v: Vec<usize> = (0..n).collect();
+        for cut in [0, 5, FAN * CHUNK - 3, 1_000] {
+            c.drain_front(cut);
+            v.drain(..cut);
+            let s = c.view();
+            check_cursor(s, &v);
+            let (a, b) = (FAN * CHUNK / 2 + 11, v.len() - CHUNK - 3);
+            check_cursor(s.slice(a..b), &v[a..b]);
+            for t in [0, 1, CHUNK * FAN, v.len() / 3, v[v.len() - 1] + 1] {
+                assert_eq!(s.partition_point(|&x| x < t), v.partition_point(|&x| x < t));
+            }
         }
     }
 
@@ -1954,6 +2170,61 @@ mod read_cost {
                     c.chunks.levels,
                     a.as_nanos() as f64 / idx.len() as f64,
                     b.as_nanos() as f64 / idx.len() as f64
+                );
+            }
+        }
+    }
+
+    /// Двоичный поиск ([`ChunkSlice::partition_point`], курсор с листом
+    /// очереди) против того же поиска по плоской `VecDeque` кусков (как
+    /// до персистентной очереди) — в одном процессе, вперемежку.
+    #[test]
+    #[ignore = "замер: release, --ignored --nocapture"]
+    fn partition_point_vs_flat_deque() {
+        use std::collections::VecDeque;
+        use std::time::Instant;
+        for n in [1_000_000usize, 10_000_000] {
+            let c: ChunkedVec<[u64; 4]> = (0..n as u64).map(|i| [i * 3, 0, 0, 0]).collect();
+            let flat: Arc<VecDeque<Arc<[[u64; 4]]>>> = Arc::new(
+                (0..c.chunks.len())
+                    .map(|i| Arc::clone(c.chunks.get(i).unwrap()))
+                    .collect(),
+            );
+            let len = c.chunks.len() * CHUNK;
+            let old_pp = |t: u64| -> usize {
+                let (mut lo, mut hi) = (0usize, len);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let chunks = &*flat;
+                    match chunks
+                        .get(mid >> CHUNK_BITS)
+                        .and_then(|ch| ch.get(mid & MASK))
+                    {
+                        Some(v) if v[0] < t => lo = mid + 1,
+                        _ => hi = mid,
+                    }
+                }
+                lo
+            };
+            let s = c.view().slice(0..len);
+            let targets: Vec<u64> = (0..200_000u64)
+                .map(|i| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) % (3 * len as u64))
+                .collect();
+            for _ in 0..3 {
+                let t0 = Instant::now();
+                let a: usize = targets
+                    .iter()
+                    .map(|&t| s.partition_point(|v| v[0] < t))
+                    .sum();
+                let ta = t0.elapsed();
+                let t0 = Instant::now();
+                let b: usize = targets.iter().map(|&t| old_pp(t)).sum();
+                let tb = t0.elapsed();
+                assert_eq!(a, b);
+                println!(
+                    "n={n}: очередь {:.1} нс, плоская {:.1} нс",
+                    ta.as_nanos() as f64 / targets.len() as f64,
+                    tb.as_nanos() as f64 / targets.len() as f64
                 );
             }
         }
