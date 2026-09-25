@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<testsuite name="prof check slow.prof" tests="11" failures="5">
+<testsuite name="prof check slow.prof" tests="12" failures="5">
   <testcase classname="prof" name="data.loss"/>
   <testcase classname="prof" name="data.restricted"/>
   <testcase classname="prof" name="overhead.profiler"/>
@@ -28,5 +28,6 @@ frame #193 48.5 ms (median 16.7 ms): narrowphase +37.8 ms self (39.4 ms vs typic
   </testcase>
   <testcase classname="prof" name="thread.idle_main"/>
   <testcase classname="prof" name="zone.noisy"/>
+  <testcase classname="prof" name="lock"/>
   <testcase classname="prof" name="reserved"/>
 </testsuite>

@@ -250,7 +250,10 @@ header_len: u32 LE, затем header_len байт TLV-полей:
 | 0x0B | `FrameImage` | резерв |
 | 0x10 | `Plot` | dt, plot_id, f64 LE, [flags varint: бит 0 — значение есть **прирост** монотонного счётчика; накопление считает анализ] |
 | 0x11 | `Message` | dt, level u8 (0 trace … 4 error), color u32, text: str, [callstack_id varint, 0 — нет], [callsite varint] |
-| 0x18–0x1B | `LockWait/Obtain/Release/Mark` | резерв (Фаза 5) |
+| 0x18 | `LockWait` | dt, lock callsite, instance varint — ждёт (только при конкуренции) |
+| 0x19 | `LockObtain` | dt, lock callsite, instance varint, [flags varint: бит 0 — разделяемо] |
+| 0x1A | `LockRelease` | dt, lock callsite, instance varint |
+| 0x1B | `LockMark` | dt, lock callsite, instance varint, site callsite — место захвата (при конкуренции) |
 | 0x20 / 0x21 | `FiberEnter` / `FiberLeave` | резерв |
 | 0x28 | `Annotation` | dt (начало), duration varint (тики), color u32, text: str |
 

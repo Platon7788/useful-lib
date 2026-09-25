@@ -3,6 +3,7 @@
 #![warn(missing_docs)]
 
 pub mod analysis;
+mod atomics;
 mod capture;
 mod clock;
 mod collector;
@@ -17,15 +18,16 @@ pub mod raw;
 pub mod ring;
 mod sink;
 mod snapshot;
-mod sync;
+pub mod sync;
 #[cfg(feature = "tracing")]
 pub mod tracing;
 
 pub use capture::{
     Annotation, CallNode, CallTree, CallsiteControl, Capture, ChunkIter, ChunkSlice, FilteredZones,
-    FrameSet, GapEvent, Histogram, Integrity, Lane, LodRun, MemoryUsage, MessageEvent, NO_NODE,
-    OPEN, RecordingSettings, Retention, ScopeStats, Series, SeriesKind, StateChange, StatsOrder,
-    StatsQuery, StatsScratch, TimeRange, TreeQuery, Zone, ZoneRef, Zones,
+    FrameSet, GapEvent, Histogram, Integrity, Lane, LockHold, LockKey, LockTrack, LockWaitSpan,
+    LodRun, MemoryUsage, MessageEvent, NO_NODE, OPEN, RecordingSettings, Retention, ScopeStats,
+    Series, SeriesKind, StateChange, StatsOrder, StatsQuery, StatsScratch, TimeRange, TreeQuery,
+    Zone, ZoneRef, Zones,
 };
 pub use clock::{ClockSource, invariant_tsc};
 pub use collector::{Collector, CollectorStats};

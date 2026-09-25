@@ -25,6 +25,7 @@ pub fn builtin_rules() -> Vec<Box<dyn Rule>> {
         Box::new(InstrumentationRule),
         Box::new(IdleMainRule),
         Box::new(NoisyRule),
+        Box::new(LockRule),
         Box::new(ReservedRule),
     ]
 }
@@ -898,6 +899,166 @@ impl Rule for NoisyRule {
     }
 }
 
+// ── lock.* ──────────────────────────────────────────────────────────────
+
+/// Порог `lock.hotspot` без бюджета: ожидание блокировки, % времени
+/// ждавшего потока.
+const LOCK_WAIT_PCT: f64 = 5.0;
+/// Порог `lock.long_hold` без бюджета: удержание дольше кадра, из-за
+/// которого кто-то ждал.
+const LOCK_LONG_HOLD_NS: u64 = 16_000_000;
+
+/// `lock.hotspot` и `lock.long_hold` (`prof_core::sync`): конкуренция за
+/// блокировку (ожидание ждавшего потока ≥ `wait_total_pct` бюджета, без
+/// бюджета — 5 %, `Warn`) и долгие удержания (≥ `max_hold_us` бюджета,
+/// без бюджета — удержание дольше кадра, из-за которого ждали, `Warn`).
+/// Бюджеты — `[lock."имя"]`; нарушение бюджета — `Error`.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct LockRule;
+
+impl Rule for LockRule {
+    fn id(&self) -> &'static str {
+        "lock"
+    }
+
+    fn evaluate(&self, capture: &Capture, ctx: &InsightCtx<'_>) -> Vec<Insight> {
+        let span = capture.time_range();
+        let len = span.len().max(1) as f64;
+        let mut out = Vec::new();
+        for s in crate::analysis::lock_report(capture, span, true) {
+            let name = name_of(capture, s.key.lock);
+            let budget = ctx.budgets.lock.get(&name);
+            // lock.hotspot: доля времени худшего из ждавших потоков.
+            let worst_thread = s.waiters.first().copied();
+            if let Some((thread, waited)) = worst_thread {
+                let share = waited as f64 / len * 100.0;
+                let (limit, severity) = match budget.and_then(|b| b.wait_total_pct) {
+                    Some(l) => (l, Severity::Error),
+                    None => (LOCK_WAIT_PCT, Severity::Warn),
+                };
+                if share >= limit {
+                    let mut detail = format!(
+                        "{} of {} acquisitions waited, total wait {}, longest {}",
+                        s.contended,
+                        s.acquisitions,
+                        fmt_ns(s.wait_total_ns as f64),
+                        fmt_ns(s.wait_max_ns as f64)
+                    );
+                    for (site, n, ns) in s.sites.iter().take(5) {
+                        let _ = write!(
+                            detail,
+                            "\nwaited at {}: {n}×, {}",
+                            site_text(capture, *site),
+                            fmt_ns(*ns as f64)
+                        );
+                    }
+                    for (holder, ns) in s.blockers.iter().take(3) {
+                        let _ = write!(
+                            detail,
+                            "\nheld by {}: others waited {}",
+                            thread_name(capture, *holder),
+                            fmt_ns(*ns as f64)
+                        );
+                    }
+                    let mut insight = Insight::new(
+                        InsightKind::LockHotspot,
+                        severity,
+                        format!(
+                            "lock {name}: {} waits {} of its time",
+                            thread_name(capture, thread),
+                            pct(share / 100.0)
+                        ),
+                    )
+                    .detail(detail)
+                    .metric(share, Some(limit))
+                    .with(Evidence::callsite(capture, s.key.lock));
+                    if let Some(w) = s.worst_wait {
+                        insight =
+                            insight.with(Evidence::range(TimeRange::new(w.start_ns, w.end_ns)));
+                    }
+                    insight = insight.with(Evidence::Thread {
+                        id: thread,
+                        name: thread_name(capture, thread),
+                    });
+                    out.push(insight);
+                }
+            }
+            // lock.long_hold.
+            let (limit_ns, severity) = match budget.and_then(|b| b.max_hold_us) {
+                Some(us) => ((us * 1_000.0) as u64, Severity::Error),
+                None if s.contended > 0 => (LOCK_LONG_HOLD_NS, Severity::Warn),
+                None => (u64::MAX, Severity::Warn),
+            };
+            if let Some(h) = s.longest_hold
+                && s.hold_max_ns >= limit_ns
+            {
+                let end = h.start_ns + s.hold_max_ns;
+                out.push(
+                    Insight::new(
+                        InsightKind::LockLongHold,
+                        severity,
+                        format!(
+                            "lock {name}: held {} by {}",
+                            fmt_ns(s.hold_max_ns as f64),
+                            thread_name(capture, h.thread_id)
+                        ),
+                    )
+                    .detail(format!(
+                        "{} acquisitions, total hold {}; {} of them waited",
+                        s.acquisitions,
+                        fmt_ns(s.hold_total_ns as f64),
+                        s.contended
+                    ))
+                    .metric(
+                        s.hold_max_ns as f64 / 1_000.0,
+                        Some(limit_ns as f64 / 1_000.0),
+                    )
+                    .with(Evidence::callsite(capture, s.key.lock))
+                    .with(Evidence::range(TimeRange::new(h.start_ns, end)))
+                    .with(Evidence::Thread {
+                        id: h.thread_id,
+                        name: thread_name(capture, h.thread_id),
+                    }),
+                );
+            }
+        }
+        // Бюджет на блокировку, которой нет в записи, — сказать, а не
+        // молча считать выполненным.
+        for name in ctx.budgets.lock.keys() {
+            let known = capture.locks().iter().any(|t| {
+                capture
+                    .location(t.key().lock)
+                    .is_some_and(|l| l.name == name.as_str())
+            });
+            if !known {
+                out.push(
+                    Insight::new(
+                        InsightKind::LockHotspot,
+                        Severity::Warn,
+                        format!("[lock.\"{name}\"] budget: no such lock in the capture"),
+                    )
+                    .detail("use prof_core::sync::{Mutex, RwLock}::named with this name"),
+                );
+            }
+        }
+        out
+    }
+}
+
+fn site_text(capture: &Capture, site: LocationId) -> String {
+    capture.location(site).map_or_else(
+        || format!("#{}", site.raw()),
+        |l| format!("{}:{}", l.file, l.line),
+    )
+}
+
+fn thread_name(capture: &Capture, thread: u32) -> String {
+    capture.lane(thread).map_or_else(
+        || format!("thread #{thread}"),
+        |l| format!("{} (#{thread})", l.name()),
+    )
+}
+
 // ── резерв ──────────────────────────────────────────────────────────────
 
 /// Зарезервированные виды (`alloc.*`, `lock.*`, `thread.starved`): данных
@@ -921,16 +1082,6 @@ impl Rule for ReservedRule {
                     "[alloc] budget not evaluated: allocation tracking (prof-alloc) is not implemented yet",
                 )
                 .detail("reserved rule kinds alloc.churn / alloc.leak (SPEC §6, phase 6)"),
-            );
-        }
-        if !ctx.budgets.lock.is_empty() {
-            out.push(
-                Insight::new(
-                    InsightKind::LockHotspot,
-                    Severity::Info,
-                    "[lock] budgets not evaluated: lock instrumentation is not implemented yet",
-                )
-                .detail("reserved rule kinds lock.hotspot / lock.long_hold (SPEC §6, phase 5)"),
             );
         }
         out

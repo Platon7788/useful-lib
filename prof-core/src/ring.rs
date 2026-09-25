@@ -27,8 +27,8 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::atomics::{AtomicU64, AtomicUsize, Ordering};
 use crate::raw::Words;
-use crate::sync::{AtomicU64, AtomicUsize, Ordering};
 
 /// Наименьшая ёмкость кольца в словах (больше самой длинной сырой записи).
 #[cfg(not(loom))]

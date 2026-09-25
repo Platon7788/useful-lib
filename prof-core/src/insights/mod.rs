@@ -43,8 +43,9 @@ pub use budgets::{
     RegressionBudget, ThreadBudget, ZoneBudget,
 };
 pub use rules::{
-    DataLossRule, FrameBudgetRule, FrameHitchRule, IdleMainRule, InstrumentationRule, NoisyRule,
-    ProfilerRule, RegressionRule, ReservedRule, RestrictedRule, ZoneBudgetRule, builtin_rules,
+    DataLossRule, FrameBudgetRule, FrameHitchRule, IdleMainRule, InstrumentationRule, LockRule,
+    NoisyRule, ProfilerRule, RegressionRule, ReservedRule, RestrictedRule, ZoneBudgetRule,
+    builtin_rules,
 };
 
 /// Серьёзность.
@@ -166,11 +167,7 @@ impl InsightKind {
     pub const fn is_reserved(self) -> bool {
         matches!(
             self,
-            Self::ThreadStarved
-                | Self::LockHotspot
-                | Self::LockLongHold
-                | Self::AllocChurn
-                | Self::AllocLeak
+            Self::ThreadStarved | Self::AllocChurn | Self::AllocLeak
         )
     }
 }

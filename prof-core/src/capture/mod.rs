@@ -10,6 +10,7 @@
 mod chunked;
 mod control;
 mod lane;
+mod locks;
 mod lod;
 mod series;
 mod stats;
@@ -31,6 +32,7 @@ use crate::snapshot::Snapshot;
 pub use chunked::{ChunkIter, ChunkSlice, Zones};
 pub use control::{CallsiteControl, FilteredZones, RecordingSettings, StateChange};
 pub use lane::{Lane, LodRun, MessageEvent, OPEN, Zone};
+pub use locks::{LockHold, LockKey, LockTrack, LockWaitSpan};
 pub use series::{FrameSet, Series, SeriesKind};
 pub use stats::{Histogram, ScopeStats, StatsOrder, StatsScratch};
 
@@ -277,6 +279,7 @@ pub struct Capture {
     clock_calib: Vec<(u64, u64)>,
     gaps: Vec<GapEvent>,
     control: control::ControlState,
+    locks: locks::Locks,
     totals: Vec<Acc>,
     tree: HistoryTree,
     integrity: Integrity,
@@ -313,6 +316,7 @@ impl Capture {
             clock_calib: Vec::new(),
             gaps: Vec::new(),
             control: control::ControlState::default(),
+            locks: locks::Locks::default(),
             totals: Vec::new(),
             tree: HistoryTree::default(),
             integrity: Integrity::default(),
@@ -544,8 +548,16 @@ impl Capture {
         m.other += self.frames.iter().map(FrameSet::heap_bytes).sum::<usize>()
             + self.series.iter().map(Series::heap_bytes).sum::<usize>()
             + self.gaps.capacity() * std::mem::size_of::<GapEvent>()
+            + self.locks.heap_bytes()
             + self.locations.capacity() * std::mem::size_of::<Location>();
         m
+    }
+
+    /// Блокировки (`prof_core::sync`): удержания и ожидания по
+    /// экземплярам, в порядке появления.
+    #[must_use]
+    pub fn locks(&self) -> &[LockTrack] {
+        self.locks.tracks()
     }
 
     /// Самый ранний хранимый момент.
@@ -972,6 +984,38 @@ impl Capture {
                     self.control.apply(record, info);
                 }
             }
+            Record::LockWait {
+                tick,
+                lock,
+                instance,
+            } => {
+                let t = self.stamp_opt(lane, info.ticks_to_ns(tick));
+                self.locks.wait(thread, LockKey { lock, instance }, t);
+            }
+            Record::LockMark {
+                lock,
+                instance,
+                site,
+                ..
+            } => self.locks.mark(thread, LockKey { lock, instance }, site),
+            Record::LockObtain {
+                tick,
+                lock,
+                instance,
+                shared,
+            } => {
+                let t = self.stamp_opt(lane, info.ticks_to_ns(tick));
+                self.locks
+                    .obtain(thread, LockKey { lock, instance }, t, shared);
+            }
+            Record::LockRelease {
+                tick,
+                lock,
+                instance,
+            } => {
+                let t = self.stamp_opt(lane, info.ticks_to_ns(tick));
+                self.locks.release(thread, LockKey { lock, instance }, t);
+            }
             Record::DropReport { .. } => {}
             Record::ThreadExit { stream_id } => {
                 let lane = lane.unwrap_or_else(|| self.lane_index(stream_id, ""));
@@ -1262,6 +1306,7 @@ impl Capture {
         let k = self.gaps.partition_point(|g| g.to_ns < cut_ns);
         self.gaps.drain(..k);
         self.control.retain_since(cut_ns);
+        self.locks.retain_since(cut_ns);
         self.start_ns = cut_ns.min(self.end_ns);
         self.generation += 1;
     }

@@ -88,13 +88,16 @@ pub mod kind {
     pub const PLOT: u8 = 0x10;
     /// `dt, level u8, color u32 LE, text, [callstack_id], [callsite]`.
     pub const MESSAGE: u8 = 0x11;
-    /// Блокировки (резерв, `prof_core::sync`).
+    /// `dt, lock callsite, instance varint` — поток ждёт блокировку
+    /// (`prof_core::sync`; пишется только при конкуренции).
     pub const LOCK_WAIT: u8 = 0x18;
-    /// Резерв.
+    /// `dt, lock callsite, instance varint, flags varint` — захвачена
+    /// (бит 0 — разделяемо, `RwLock::read`).
     pub const LOCK_OBTAIN: u8 = 0x19;
-    /// Резерв.
+    /// `dt, lock callsite, instance varint` — отпущена.
     pub const LOCK_RELEASE: u8 = 0x1A;
-    /// Резерв.
+    /// `dt, lock callsite, instance varint, site callsite` — место
+    /// захвата (при конкуренции).
     pub const LOCK_MARK: u8 = 0x1B;
     /// Async-задачи (резерв).
     pub const FIBER_ENTER: u8 = 0x20;
@@ -1322,6 +1325,29 @@ impl BlockWriter {
         });
     }
 
+    /// `LockWait` / `LockObtain` / `LockRelease` / `LockMark`: `op` —
+    /// вид записи (`kind::LOCK_*`), `site` — для `LockMark`, `shared` — для
+    /// `LockObtain`.
+    pub fn lock(
+        &mut self,
+        op: u8,
+        tick: u64,
+        lock: LocationId,
+        instance: u32,
+        shared: bool,
+        site: LocationId,
+    ) {
+        self.dt(tick);
+        put_varint(&mut self.scratch, u64::from(lock.raw()));
+        put_varint(&mut self.scratch, u64::from(instance));
+        match op {
+            kind::LOCK_OBTAIN if shared => put_varint(&mut self.scratch, 1),
+            kind::LOCK_MARK => put_varint(&mut self.scratch, u64::from(site.raw())),
+            _ => {}
+        }
+        self.emit(op);
+    }
+
     /// `FrameMark`.
     pub fn frame_mark(&mut self, tick: u64, frame_set: LocationId) {
         self.frame_event(kind::FRAME_MARK, FrameEvent::Mark, tick, frame_set);
@@ -1548,6 +1574,46 @@ pub enum Record<'a> {
         /// Набор.
         frame_set: LocationId,
     },
+    /// Поток ждёт блокировку.
+    LockWait {
+        /// Тики.
+        tick: u64,
+        /// Колсайт создания блокировки (имя).
+        lock: LocationId,
+        /// Экземпляр.
+        instance: u32,
+    },
+    /// Блокировка захвачена.
+    LockObtain {
+        /// Тики.
+        tick: u64,
+        /// Колсайт создания блокировки.
+        lock: LocationId,
+        /// Экземпляр.
+        instance: u32,
+        /// Разделяемо (`RwLock::read`).
+        shared: bool,
+    },
+    /// Блокировка отпущена.
+    LockRelease {
+        /// Тики.
+        tick: u64,
+        /// Колсайт создания блокировки.
+        lock: LocationId,
+        /// Экземпляр.
+        instance: u32,
+    },
+    /// Место захвата (при конкуренции).
+    LockMark {
+        /// Тики.
+        tick: u64,
+        /// Колсайт создания блокировки.
+        lock: LocationId,
+        /// Экземпляр.
+        instance: u32,
+        /// Колсайт места захвата.
+        site: LocationId,
+    },
     /// Начало разрывного кадра.
     FrameStart {
         /// Тики.
@@ -1691,6 +1757,10 @@ impl Record<'_> {
             Self::ZoneBegin { tick, .. }
             | Self::ZoneEnd { tick, .. }
             | Self::FrameMark { tick, .. }
+            | Self::LockWait { tick, .. }
+            | Self::LockObtain { tick, .. }
+            | Self::LockRelease { tick, .. }
+            | Self::LockMark { tick, .. }
             | Self::FrameStart { tick, .. }
             | Self::FrameEnd { tick, .. }
             | Self::Plot { tick, .. }
@@ -1809,6 +1879,28 @@ impl<'a> BlockReader<'a> {
             kind::FRAME_START => Record::FrameStart {
                 tick: self.time(&mut c)?,
                 frame_set: id(c.varint()?),
+            },
+            kind::LOCK_WAIT => Record::LockWait {
+                tick: self.time(&mut c)?,
+                lock: id(c.varint()?),
+                instance: c.varint_u32()?,
+            },
+            kind::LOCK_OBTAIN => Record::LockObtain {
+                tick: self.time(&mut c)?,
+                lock: id(c.varint()?),
+                instance: c.varint_u32()?,
+                shared: c.opt_varint()?.unwrap_or(0) & 1 != 0,
+            },
+            kind::LOCK_RELEASE => Record::LockRelease {
+                tick: self.time(&mut c)?,
+                lock: id(c.varint()?),
+                instance: c.varint_u32()?,
+            },
+            kind::LOCK_MARK => Record::LockMark {
+                tick: self.time(&mut c)?,
+                lock: id(c.varint()?),
+                instance: c.varint_u32()?,
+                site: id(c.varint()?),
             },
             kind::FRAME_END => Record::FrameEnd {
                 tick: self.time(&mut c)?,
@@ -2639,6 +2731,37 @@ fn dump_record(out: &mut String, r: &Record<'_>) {
         Record::FrameStart { tick, frame_set } => {
             write!(out, "{tick} frame_start set={}", frame_set.raw())
         }
+        Record::LockWait {
+            tick,
+            lock,
+            instance,
+        } => write!(out, "{tick} lock_wait lock={} #{instance}", lock.raw()),
+        Record::LockObtain {
+            tick,
+            lock,
+            instance,
+            shared,
+        } => write!(
+            out,
+            "{tick} lock_obtain lock={} #{instance} shared={shared}",
+            lock.raw()
+        ),
+        Record::LockRelease {
+            tick,
+            lock,
+            instance,
+        } => write!(out, "{tick} lock_release lock={} #{instance}", lock.raw()),
+        Record::LockMark {
+            tick,
+            lock,
+            instance,
+            site,
+        } => write!(
+            out,
+            "{tick} lock_mark lock={} #{instance} site={}",
+            lock.raw(),
+            site.raw()
+        ),
         Record::FrameEnd { tick, frame_set } => {
             write!(out, "{tick} frame_end set={}", frame_set.raw())
         }

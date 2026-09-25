@@ -1162,6 +1162,40 @@ impl Profiler {
         }
     }
 
+    /// Событие блокировки (`prof_core::sync`): `op` — вид записи формата
+    /// (`format::kind::LOCK_*`). Колсайт блокировки «выкл» — не пишется.
+    pub(crate) fn lock_event(
+        &self,
+        op: u8,
+        lock: LocationId,
+        instance: u32,
+        shared: bool,
+        site: LocationId,
+    ) {
+        if !self.is_enabled() || control::raw_state(lock) == 1 {
+            return;
+        }
+        let aux = u16::from(op) | if shared { 0x100 } else { 0 };
+        let packed = u64::from(instance) | (u64::from(site.raw()) << 32);
+        let clock = &self.shared.hot.clock;
+        #[cfg(all(feature = "fast", not(loom)))]
+        if self.fast_route() {
+            let time = clock.now();
+            let words = [raw::header(raw::LOCK, 2, aux, lock.raw()), time, packed];
+            self.fast_write(&words, time);
+            return;
+        }
+        with_binding(self, |b| {
+            let time = clock.now();
+            push_words(
+                b,
+                &[raw::header(raw::LOCK, 2, aux, lock.raw()), time, packed],
+                time,
+            )
+            .then_some(())
+        });
+    }
+
     /// Отсчёт графика — на текущем потоке ОС.
     pub fn plot(&self, id: LocationId, value: f64) {
         self.value(raw::PLOT, id, value);

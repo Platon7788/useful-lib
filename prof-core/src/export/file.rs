@@ -18,8 +18,8 @@ use crate::capture::{Capture, Lane, SeriesKind, Zone};
 use crate::control::{CallsiteState, ControlRecord, StateReason};
 use crate::format::{
     BlockMeta, BlockWriter, FOOTER_COMPRESSED, FileIndex, FormatError, FrameEvent, IndexAnnotation,
-    IndexBlock, IndexFrame, MAX_BLOCK_BYTES, STREAM_MAGIC, StreamInfo, StreamItem, put_block_frame,
-    put_index_and_footer, read_footer, scan_stream,
+    IndexBlock, IndexFrame, MAX_BLOCK_BYTES, STREAM_MAGIC, StreamInfo, StreamItem, kind,
+    put_block_frame, put_index_and_footer, read_footer, scan_stream,
 };
 use crate::location::LocationId;
 use crate::sink::Sink;
@@ -448,6 +448,9 @@ enum Ev {
     Frame(LocationId, FrameEvent),
     Plot(usize, usize),
     Annotation(usize),
+    /// Событие блокировки: вид записи, блокировка, экземпляр,
+    /// разделяемо, место захвата.
+    Lock(u8, LocationId, u32, bool, LocationId),
 }
 
 /// [`save_capture`] с настройками записи.
@@ -510,6 +513,40 @@ pub fn save_capture_with(
         for (i, &(t, _)) in series.points().iter().enumerate() {
             let thread = series.thread_of(i).unwrap_or(0);
             events.entry(thread).or_default().push((t, Ev::Plot(s, i)));
+        }
+    }
+    // Блокировки: ожидание (с местом) — раньше захвата того же момента.
+    let none = LocationId::from_raw(0);
+    for track in capture.locks() {
+        let key = track.key();
+        for wspan in track.waits() {
+            let list = events.entry(wspan.thread_id).or_default();
+            let lock = |op| {
+                Ev::Lock(
+                    op,
+                    key.lock,
+                    key.instance,
+                    false,
+                    wspan.site.unwrap_or(none),
+                )
+            };
+            list.push((wspan.start_ns, lock(kind::LOCK_WAIT)));
+            if wspan.site.is_some() {
+                list.push((wspan.start_ns, lock(kind::LOCK_MARK)));
+            }
+        }
+        for h in track.holds() {
+            let list = events.entry(h.thread_id).or_default();
+            list.push((
+                h.start_ns,
+                Ev::Lock(kind::LOCK_OBTAIN, key.lock, key.instance, h.shared, none),
+            ));
+            if h.end_ns != crate::capture::OPEN {
+                list.push((
+                    h.end_ns,
+                    Ev::Lock(kind::LOCK_RELEASE, key.lock, key.instance, false, none),
+                ));
+            }
         }
     }
     for (i, a) in capture.annotations().iter().enumerate() {
@@ -743,6 +780,11 @@ fn emit_event<W: Write>(
             blocks
                 .writer(w, rec)
                 .plot(tick, series.location(), value, counter);
+        }
+        Ev::Lock(op, lock, instance, shared, site) => {
+            blocks
+                .writer(w, rec)
+                .lock(op, tick, lock, instance, shared, site);
         }
         Ev::Annotation(i) => {
             if let Some(a) = capture.annotations().get(i) {

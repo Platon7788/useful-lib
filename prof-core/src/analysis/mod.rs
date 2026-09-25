@@ -26,6 +26,7 @@ mod breakdown;
 mod compare;
 mod find;
 mod frames;
+mod locks;
 mod overhead;
 mod perframe;
 mod quantile;
@@ -45,6 +46,7 @@ pub use frames::{
     Culprit, FrameAnalysis, FrameOptions, FrameStats, Hitch, analyze_all_frames, analyze_frames,
     frame_set_name, resolve_frame_set,
 };
+pub use locks::{LockSummary, lock_report};
 pub use overhead::{
     CallsiteOverhead, DataLoss, OverheadFlag, OverheadOptions, OverheadReport, PairSource,
     ThreadLoss, data_loss, overhead,

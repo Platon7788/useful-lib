@@ -145,6 +145,17 @@ the `state_changes` journal, `filtered_zones*` and `recording_settings`;
 `export::save_capture` writes them again, and the `data.restricted`
 insight tells that those callsites' counts are partial on purpose.
 
+## Locks
+
+`prof_core::sync::{Mutex, RwLock}` are drop-in `std::sync` wrappers: the name
+is the creation call site (`Mutex::named("assets", v)` adds a name),
+instances are numbered. Uncontended acquisitions record only obtain/release
+(`try_lock` first); contention records the wait and the acquiring call site
+(`#[track_caller]`). `Capture::locks()` gives holds and waits per instance
+(with the holder at wait start), `analysis::lock_report` the summary,
+insights `lock.hotspot` / `lock.long_hold` (budgets `[lock."name"]
+wait_total_pct / max_hold_us`).
+
 ## Read
 
 ```rust

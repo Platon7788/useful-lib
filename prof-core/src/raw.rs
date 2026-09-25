@@ -63,6 +63,10 @@ pub const FRAME_START: u8 = 13;
 pub const FRAME_END: u8 = 14;
 /// Аннотация интервала.
 pub const ANNOTATION: u8 = 15;
+/// Событие блокировки: `aux` — вид записи формата (`kind::LOCK_*`) и бит
+/// `0x100` «разделяемо», `id` — колсайт блокировки; слова: время,
+/// экземпляр | колсайт места захвата << 32.
+pub const LOCK: u8 = 16;
 
 /// Флаг `END`: конец синтезирован (внутренний гард забыт).
 pub const END_UNTERMINATED: u32 = 1;
@@ -514,6 +518,17 @@ impl Transcoder {
                 FRAME => self.writer.frame_mark(tick, id),
                 FRAME_START => self.writer.frame_start(tick, id),
                 FRAME_END => self.writer.frame_end(tick, id),
+                LOCK if h.len >= 2 => {
+                    let w = words.at(start + 2);
+                    self.writer.lock(
+                        (h.aux & 0xFF) as u8,
+                        tick,
+                        id,
+                        w as u32,
+                        h.aux & 0x100 != 0,
+                        LocationId::from_raw((w >> 32) as u32),
+                    );
+                }
                 PLOT | COUNTER if h.len >= 2 => {
                     let value = f64::from_bits(words.at(start + 2));
                     self.writer.plot(tick, id, value, h.kind == COUNTER);
