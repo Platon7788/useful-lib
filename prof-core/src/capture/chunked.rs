@@ -701,6 +701,10 @@ impl<T> ChunkedVec<T> {
 
     /// Элемент `index` на запись: копия его куска или подкуска, если его
     /// держит снимок (последние ≤ 64 элементов — без копий).
+    ///
+    /// Элемент открытой части — сразу, без спуска по частям (узлы
+    /// дерева вызовов на каждом закрытии зоны: их обычно меньше 64).
+    #[inline]
     pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut T>
     where
         T: Clone,
@@ -709,6 +713,21 @@ impl<T> ChunkedVec<T> {
             return None;
         }
         let p = self.head + index;
+        // Позиция начала открытой части (срез начала может оставить в ней
+        // удалённые элементы — считаем по позициям, а не по длине).
+        let open_from = (self.chunks.len() << CHUNK_BITS) + (self.subs.len() << SUB_BITS);
+        if p >= open_from {
+            return self.open.get_mut(p - open_from);
+        }
+        self.sealed_mut(p)
+    }
+
+    /// Элемент закрытой части на позиции `p` на запись.
+    #[inline(never)]
+    fn sealed_mut(&mut self, p: usize) -> Option<&mut T>
+    where
+        T: Clone,
+    {
         self.piece_at_mut(p).first_mut()
     }
 
@@ -1536,6 +1555,33 @@ mod tests {
             }
         }
         check(&c, &v);
+    }
+
+    #[test]
+    fn get_mut_in_open_part_after_front_drain() {
+        // Срез начала оставляет удалённые элементы в открытой части:
+        // быстрый путь `get_mut` считает по позициям, а не по длине.
+        let mut c: ChunkedVec<usize> = (0..SUB / 2).collect();
+        c.drain_front(10);
+        *c.get_mut(0).unwrap() = 100;
+        *c.get_mut(c.len() - 1).unwrap() = 200;
+        let mut v: Vec<usize> = (10..SUB / 2).collect();
+        v[0] = 100;
+        *v.last_mut().unwrap() = 200;
+        check(&c, &v);
+        // То же, когда перед открытой частью есть куски и подкуски.
+        let mut c: ChunkedVec<usize> = (0..CHUNK + SUB * 2 + 7).collect();
+        c.drain_front(CHUNK + 3);
+        let n = c.len();
+        for i in [0, SUB, n - 7, n - 1] {
+            *c.get_mut(i).unwrap() = usize::MAX - i;
+        }
+        let mut v: Vec<usize> = (CHUNK + 3..CHUNK + SUB * 2 + 7).collect();
+        for i in [0, SUB, n - 7, n - 1] {
+            v[i] = usize::MAX - i;
+        }
+        check(&c, &v);
+        assert!(c.get_mut(n).is_none());
     }
 
     #[test]

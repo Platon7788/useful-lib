@@ -978,6 +978,32 @@ impl Capture {
                     break;
                 }
             };
+            // Горячий путь — начало и конец зоны потока (почти все записи
+            // блока): прямо здесь, без общего `apply`. Он разросся
+            // (блокировки, служебные записи) и перестал встраиваться, а
+            // вызов на каждую запись с повторной проверкой дорожки стоил
+            // заметной доли приёма.
+            if let Some(lane) = lane {
+                match record {
+                    Record::ZoneBegin {
+                        tick,
+                        callsite,
+                        text: None,
+                        value: None,
+                        color: None,
+                    } => {
+                        let t = self.stamp(lane, info.ticks_to_ns(tick));
+                        self.begin(lane, t, callsite, None, None, None);
+                        continue;
+                    }
+                    Record::ZoneEnd { tick, unterminated } if self.lanes[lane].open > 0 => {
+                        let t = self.stamp(lane, info.ticks_to_ns(tick));
+                        self.close_top(lane, t, unterminated);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             self.apply(lane, &info, record);
         }
         // Держатели ожиданий, чьи удержания пришли этим блоком; рубеж —
@@ -1303,7 +1329,7 @@ impl Capture {
 
     /// Время записи дорожки: монотонно по потоку (защита от TSC разных
     /// ядер и испорченных файлов).
-    #[inline]
+    #[inline(always)]
     fn stamp(&mut self, lane: usize, t: u64) -> u64 {
         let l = self.lanes[lane].get_mut();
         let t = t.max(l.last_ns);
@@ -1319,7 +1345,7 @@ impl Capture {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn note_time(&mut self, t: u64) -> u64 {
         if !self.has_time {
             self.has_time = true;
@@ -1329,6 +1355,7 @@ impl Capture {
         t
     }
 
+    #[inline]
     fn begin(
         &mut self,
         lane: usize,
@@ -1383,6 +1410,7 @@ impl Capture {
         self.lane_mut(lane).exited = true;
     }
 
+    #[inline]
     fn close_top(&mut self, lane: usize, t: u64, orphan: bool) {
         let l = self.lanes[lane].get_mut();
         if l.open == 0 {
