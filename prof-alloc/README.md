@@ -75,9 +75,19 @@ disabled, on-demand mode without a viewer).
 ## Call stacks
 
 `callstack_depth > 0` captures up to 62 return addresses per recorded
-allocation with `ntdll!RtlCaptureStackBackTrace` and deduplicates them in a
-lock-free table (open addressing on a 64-bit hash, frames compared on a
-hash match; ≈ 20 MiB of virtual memory, touched as it fills). Stacks start
+allocation and deduplicates them in a lock-free table (open addressing on a 64-bit hash, frames compared on a
+hash match; ≈ 20 MiB of virtual memory, touched as it fills).
+
+On Windows x86-64 the stack is walked by a built-in unwinder over the
+images' unwind tables (`UNWIND_INFO`, chained entries, `RBP` frames) with
+a per-thread cache "return address → frame recipe" (256 sets × 2 ways,
+8 KiB, failures cached too): in the steady state a frame is a cache probe
+and one bounds-checked stack read — ≈ 6 ns per frame against ≈ 75 ns for
+`ntdll!RtlCaptureStackBackTrace`, which stays the fallback (a frame the
+fast path cannot handle — machine frame, frame register other than `RBP`
+— stops the walk; if the very first one fails, the OS walker is used) and
+the only walker on AArch64. `tests/unwind.rs` checks the fast walker
+against it frame for frame. Stacks start
 at the caller of `alloc::alloc::alloc` — the allocator machinery (hook,
 `GlobalAlloc`, `__rust_alloc`) is skipped by a one-time calibration that
 allocates from a known function and locates it with
@@ -111,9 +121,24 @@ On targets other than Windows x86-64 / AArch64 there are no stacks
 
 ## Performance
 
-`benches/alloc.rs` (divan), `System` inner allocator, Windows,
-release — see the table in `CHANGELOG.md` and `prof-core/docs/SPEC.md` §14
-("Фаза 6 — итог").
+`benches/alloc.rs` (divan), `System` inner allocator, Windows 11,
+i7-11700, release; the hook is called directly so divan's own allocations
+stay out. Medians of three runs on a loaded machine; cost = measurement −
+base.
+
+| Bench | Median | Cost | Target (SPEC §12) |
+|---|---|---|---|
+| `base_system_pair` (alloc + free, no wrapper) | 28–32 ns | — | — |
+| `pair_accounting_off` (`set_enabled(false)`) | 28–39 ns | ≈ 0 (one load; within noise) | ≈ 0 |
+| `alloc_recorded` (free not recorded) | 44–50 ns | ≈ 13–18 ns | ≤ 50 ns |
+| `free_recorded` | 38–49 ns | ≈ 10–17 ns | — |
+| `pair_recorded` (both recorded) | 52–65 ns | ≈ 25–34 ns | — |
+| `alloc_recorded_stack12` (depth 12) | 143–170 ns | ≈ 115–140 ns | ≤ 300 ns |
+| `realloc_recorded` (64 → 128 → 64) vs `base_system_realloc` | 67–75 vs 42–53 ns | ≈ 12–16 ns per realloc | — |
+| `capture12_fast` (raw 12-frame walk) | 70–80 ns | — | — |
+| `capture12_rtl` (`RtlCaptureStackBackTrace`, 12 frames) | 880–960 ns | — | — |
+
+No events were lost in any run (`потеряно событий: 0`).
 
 ## Example
 

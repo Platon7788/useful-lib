@@ -58,7 +58,8 @@ message ≤ 65 535 bytes (`xshm::MAX_MESSAGE_SIZE`).
 
 Producer → viewer, in this order: `HELLO` (stream header; nothing is
 accepted before it, a broken `HELLO` is refused), `DEFS` × N (one
-system-stream block ≤ 60 KiB per message with call sites, threads and plots
+system-stream block ≤ 60 KiB per message with call sites, threads, plots and
+extension definitions (`prof-alloc` modules and call stacks)
 from the latest drain tables — any number of call sites fits), `DATA` with
 the `BACKLOG` flag (history), `BACKLOG_END`, then live `DATA` (wire blocks,
 `len u32` + block, packed up to the message size; if a system block had to

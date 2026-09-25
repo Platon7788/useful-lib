@@ -2,6 +2,19 @@
 
 ## Не выпущено
 
+### Фаза 6 — учёт памяти
+
+- `prof info` / `prof stats`: строка памяти (выделения, освобождения,
+  прирост, живое на конец, пик, пулы, группы утечек) и таблицы «память по
+  зонам», «живое на конец» (стеки `модуль+смещение`), «пулы» — только если
+  в записи есть учёт памяти; `stats` — за окно `--range`. `--json` —
+  объект `memory`.
+- `prof check`: правила `alloc.churn` и `alloc.leak` с бюджетами `[alloc]
+  per_frame_max, bytes_per_frame_max, leak_frames, leak_min_bytes,
+  live_at_exit_max_bytes`; доказательство `Evidence::Callstack` в
+  text/md/json/junit. «Резерв» у `alloc.*` снят.
+- Снимки `info_memory`, `stats_memory`, `check_memory`, тесты бюджетов.
+
 ### Финальный аудит 25.09.2026
 
 - Определение `hold_total_ns` в сводке блокировок исправлено: сумма

@@ -174,6 +174,66 @@ by, the last reader for a writer), `analysis::lock_report` the summary,
 insights `lock.hotspot` (share of the waiting thread's lifetime) /
 `lock.long_hold` (budgets `[lock."name"] wait_total_pct / max_hold_us`).
 
+## Memory
+
+Memory accounting (phase 6) is recorded by the opt-in crate
+[`prof-alloc`](../prof-alloc) (a `#[global_allocator]` wrapper with call
+stacks) or by hand — `prof_core::mem` has everything that needs no
+`unsafe`: named pools (`pool!("textures")`, `Pool::scope` for heap
+allocations of the thread, `record_alloc` / `record_free` /
+`record_realloc` for your own allocators and arenas), byte sampling
+(`mem::set_sample_bytes`, unbiased weights), `mem::quiet()` for code whose
+allocations are not the program's, and `Profiler::record_mem_*` for
+direct records. Records `MemAlloc` / `MemFree` / `MemRealloc` /
+`MemSampleMark`, `DefModule` / `DefCallstack` — format minor 2 (SPEC §3.4).
+
+```rust
+use prof_core::analysis::{MemoryQuery, memory_report};
+use prof_core::format::AllocRecord;
+use prof_core::{Capture, Location, LocationSlot, Profiler, TimeRange};
+
+let p = Profiler::manual();
+p.set_enabled(true);
+let load = LocationSlot::new();
+{
+    let _z = p.zone(&load, Location::new("load", file!(), line!(), "doc"));
+    p.advance(10);
+    let block = |ptr, size| AllocRecord { ptr, size, align: 8, ..AllocRecord::default() };
+    assert!(p.record_mem_alloc(&block(0x1000, 100)));   // freed below
+    assert!(p.record_mem_alloc(&block(0x2000, 64)));    // never freed
+    p.advance(10);
+    assert!(p.record_mem_free(0x1000, 0));
+}
+let mut capture = Capture::new();
+capture.ingest(&p.sync());
+
+let m = capture.mem();                                  // O(1) snapshot like the rest
+assert_eq!((m.live_count(), m.live_bytes()), (1, 64));
+assert_eq!(m.total().peak().map(|(bytes, _)| bytes), Some(164)); // (bytes, when)
+let report = memory_report(&capture, &MemoryQuery::new(TimeRange::all()));
+assert_eq!(report.leaks[0].bytes, 64);                  // live at the end, grouped
+assert_eq!(report.callsites[0].net(), 64);              // delta by zone
+```
+
+`Capture::mem()` keeps the live set (`ptr → allocation`, versions of a
+reused address are ordered by time), every event attributed to the
+innermost open zone of its thread (a free keeps the allocation's zone
+too), usage series per pool and in total with a min/max pyramid
+(`envelope` for plots, `peak`, `value_at`), per-callsite alloc/free
+counts and bytes, a size histogram, modules and stacks. A pause of
+accounting (profiler disabled, sampling changed) is a `MemSampleMark`:
+blocks live before it get an "unknown fate" and are neither leaks nor
+live memory. Frees that arrive before their allocation (another thread
+drained earlier) wait in the batch until the ingest frontier; lost frees
+are counted (`MemTrack::integrity`). `analysis::memory_report` gives the
+summary, top callsites (`MemOrder`), pools, leaks grouped by stack (or
+zone), churn per frame, growth without return, and
+`analysis::callstack_text` prints a stack as `module+offset`. Insights
+`alloc.churn` / `alloc.leak` use budgets `[alloc] per_frame_max,
+bytes_per_frame_max, leak_frames, leak_min_bytes,
+live_at_exit_max_bytes`. Ingest: ≈ 0.4 s for 1.74 M events (262 k live),
+≈ 105 B per event (`benches/memory.rs`).
+
 ## Read
 
 ```rust
@@ -257,8 +317,9 @@ assert!(report.has_errors());                            // frame.budget, zone.r
 | `analysis::find_zones` | all instances of a callsite / name / substring: exact summary, log and linear histograms, groups by thread/parent/text, next/prev, longest |
 | `analysis::overhead`, `data_loss` | instrumentation cost from the calibrated pair cost (`StreamInfo::zone_pair_ns`), flagged callsites; drops, `Gap` records (`Capture::gaps`), lost blocks |
 | `analysis::compare` | two captures matched by `(name, file, function)`: Δ time per frame or per call, bootstrap / Welch noise, symmetric significance |
+| `analysis::memory_report` | memory in a window: totals, peak, per-callsite alloc/free/net, pools, leaks grouped by stack, churn per frame, size histogram, growth without return; `callstack_text` |
 | `analysis::synth` | deterministic synthetic captures written through the real wire format (tests, benches) |
-| `insights::run`, `Rule`, `Budgets` | rules `frame.hitch`, `frame.budget`, `zone.budget`, `zone.regression`, `overhead.*`, `data.loss`, `data.restricted`, `thread.idle_main`, `zone.noisy`, `lock.hotspot`, `lock.long_hold`; reserved `alloc.*`, `thread.starved`; `Report` with evidence links |
+| `insights::run`, `Rule`, `Budgets` | rules `frame.hitch`, `frame.budget`, `zone.budget`, `zone.regression`, `overhead.*`, `data.loss`, `data.restricted`, `thread.idle_main`, `zone.noisy`, `lock.hotspot`, `lock.long_hold`, `alloc.churn`, `alloc.leak`; reserved `thread.starved`; `Report` with evidence links (time range, callsite, thread, frame, lock, call stack) |
 
 ## Stream format and files
 
@@ -271,7 +332,10 @@ in ~256 KiB lz4 segments (default), an index (blocks, frame events, user
 annotations) and a CRC-protected footer; a file cut by a crash
 (`kill -9`) loads up to the last whole frame and `export::file_index`
 rebuilds the index by scanning. `format::dump` prints a stable textual
-dump (golden tests in `tests/golden/`). `export::write_chrome_trace`
+dump (golden tests in `tests/golden/`). The current version is 1.2
+(minor 2 — memory records; extension records never move the `dt`
+chain, so older readers skip them without shifting times).
+`export::write_chrome_trace`
 (feature `chrome`) writes Chrome Trace Event JSON.
 
 ## Features
@@ -301,8 +365,8 @@ cargo test -p prof-cli                              # the `prof` CLI: golden out
 
 ## Not here
 
-Sampling and allocation tracking need `unsafe` or OS APIs; they are planned
-as separate opt-in crates (`prof-alloc`, `prof-sys`) writing into the same
-stream (reserved record kinds `0x80–0xBF`). Locks are here
-(`prof_core::sync`); the `unsafe` TLS front-end is `prof-fast` (feature
-`fast`).
+The global allocator hook and call stacks need `unsafe` and OS APIs:
+they are the opt-in crate `prof-alloc` (records `0x80–0x83` here, in
+`prof_core::mem`). CPU sampling and context switches (ETW) are planned as
+`prof-sys` (kinds `0xA0–0xBF`). Locks are here (`prof_core::sync`); the
+`unsafe` TLS front-end is `prof-fast` (feature `fast`).

@@ -17,8 +17,8 @@ cargo install --path prof-cli        # or: cargo run -p prof-cli -- <command>
 
 | Command | What it prints |
 |---|---|
-| `prof info <file>` | header (app, system, clock), zone pair cost and instrumentation overhead, zones/threads/callsites, integrity (drops, gaps, lost blocks), recording restrictions (`min_zone_ns`, on-demand, auto-mute, callsites off/sampled, filtered zones — only when present), frame sets, per-thread utilization; `prof_core::sync` locks — only when the capture has them: instances and names, acquisitions (shared), contention, total/max wait and hold, holds with a lost end, top 5 locks by wait |
-| `prof stats <file> [--top N] [--thread] [--sort self\|total\|count\|mean\|p95\|max] [--range A..B] [--frame SET]` | per-callsite table: count, total, self, self %, mean, p50/p95/p99, max, calls per frame; `--thread` — one table per thread; `--range` — window in ms from the capture start; when the capture has locks — the same lock summary and the top `N` locks by wait for the window |
+| `prof info <file>` | header (app, system, clock), zone pair cost and instrumentation overhead, zones/threads/callsites, integrity (drops, gaps, lost blocks), recording restrictions (`min_zone_ns`, on-demand, auto-mute, callsites off/sampled, filtered zones — only when present), frame sets, per-thread utilization; `prof_core::sync` locks — only when the capture has them: instances and names, acquisitions (shared), contention, total/max wait and hold, holds with a lost end, top 5 locks by wait; memory (`prof-alloc` / `prof_core::mem`) — only when the capture has memory records: allocations, frees, net, live at the end, peak, pools, leak groups in one line, then tables: memory by zone (allocs, bytes, frees, net, live, max per frame), live at end grouped by stack (`module+offset` frames) or zone, pools (live, peak, allocs, frees); sampled captures say so |
+| `prof stats <file> [--top N] [--thread] [--sort self\|total\|count\|mean\|p95\|max] [--range A..B] [--frame SET]` | per-callsite table: count, total, self, self %, mean, p50/p95/p99, max, calls per frame; `--thread` — one table per thread; `--range` — window in ms from the capture start; when the capture has locks — the same lock summary and the top `N` locks by wait for the window; when it has memory records — the memory line and tables for the window (top `N` zones) |
 | `prof hitches <file> [--frame SET] [--budget-ms X] [--k 2] [--window 120] [--top N] [--culprits N]` | frame distribution (mean, median, p95/p99, max, jitter), hitches (frame > budget **or** > k × rolling median) with culprits: callsites whose self time exceeds their median over normal frames |
 | `prof find <file> <name> [--contains] [--thread ID] [--group thread\|parent\|text\|callsite] [--top N]` | all instances of a zone: exact summary, log histogram, groups, longest instances (thread, depth, start) |
 | `prof diff <base> <new> [--top N] [--all] [--rel 0.10] [--min-abs-us 1] [--sigma 3] [--metric auto\|frame\|call] [--fail-on-regression]` | frame distribution before/after, significant regressions and improvements per callsite (Δ, relative Δ, z-score) |
@@ -28,7 +28,10 @@ cargo install --path prof-cli        # or: cargo run -p prof-cli -- <command>
 Every command except `export` accepts `--json` (`check`: `--format json`)
 for machine-readable output. `info --json` and `stats --json` add a `locks`
 object (totals and `top` with per-lock acquisition sites, waiters and
-blockers) only when the capture has locks. Tables use ASCII units (`ns`,
+blockers) only when the capture has locks, and a `memory` object
+(totals, `peak` / `peak_all`, `uncertain`, sampling, integrity counters,
+`top_callsites`, `pools`, `leaks` with stack ids and `where` text, `churn`,
+`growth`, `sizes`) only when it has memory records. Tables use ASCII units (`ns`,
 `us`, `ms`, `s`).
 
 **Exit codes:** `0` — success; `1` — `check` found an `Error` (or
@@ -109,8 +112,12 @@ max_idle_main_pct = 60    # main thread idle inside frames (Error above)
 [hygiene]
 noisy_ratio = 4           # p99/p50 >= 4 = "noisy" callsite (Info)
 
-[alloc]                   # reserved (prof-alloc): parsed, reported as "not evaluated"
-per_frame_max = 200
+[alloc]                   # memory accounting (prof-alloc / prof_core::mem)
+per_frame_max = 200       # allocations in any main frame (Error above)
+bytes_per_frame_max = 1048576   # allocated bytes in any main frame (Error above)
+leak_frames = 120         # window of "growth without return", frames
+leak_min_bytes = 1048576  # growth that is an Error (default Warn from 1 MiB)
+live_at_exit_max_bytes = 0      # live bytes at the end of the capture (Error above)
 [lock."assets"]           # prof_core::sync lock by name (Mutex::named)
 wait_total_pct = 1        # a thread waits >= 1 % of its lifetime (Error above)
 max_hold_us = 2000        # any hold longer than 2 ms (Error above)
@@ -132,9 +139,20 @@ max_hold_us = 2000        # any hold longer than 2 ms (Error above)
 | `zone.noisy` | Info | long tail (p99 ≫ p50) on a callsite with a noticeable share of time |
 | `lock.hotspot` | Warn over 5 % / Error over `lock."name".wait_total_pct` | a thread waits for a `prof_core::sync` lock for a large share of **its own lifetime** in the capture (first to last event of the thread); lists acquisition sites, holders and the worst wait. Also Warn: a lock budget names no lock in the capture, or has an invalid threshold |
 | `lock.long_hold` | Warn over 16 ms / Error over `lock."name".max_hold_us` | without a budget — the longest hold **somebody waited for** is longer than a frame; with a budget — any hold over it |
-| `alloc.*`, `thread.starved` | Info | reserved: a budget is configured but the data (prof-alloc, prof-sys) does not exist yet |
+| `alloc.churn` | Warn when p95 allocations per frame ≥ 1000 / Error over `alloc.per_frame_max`, `alloc.bytes_per_frame_max` | allocation churn per main frame; the worst frame and its hottest zones. Warn: an `[alloc]` budget but no memory records; Info: a per-frame budget but no frames |
+| `alloc.leak` | Warn / Error with `alloc.leak_min_bytes`, `alloc.live_at_exit_max_bytes` | growth without return: over the last `leak_frames` frames the floor of used memory (per-frame minimum) grew by ≥ 1 MiB and rose in ≥ 1/8 of them (not a single loading step); live memory at the end when the program exited (every recording thread finished) — or over the budget regardless. Evidence: zone, call stack (`module+offset`), time range, frame |
+| `thread.starved` | Info | reserved: a budget is configured but the data (prof-sys) does not exist yet |
 
 ## How the numbers are computed
+
+- **Memory** (`info`, `stats`, `alloc.*`):
+  `prof_core::analysis::memory_report`. Every event belongs to the
+  innermost open zone of its thread (a free also to the allocation's
+  zone); "live at end" are allocations of the window still live at its
+  end, grouped by call stack (or zone without stacks) and pool; with byte
+  sampling all byte counts are unbiased estimates (sample weights). Blocks
+  live before an accounting restart (`MemSampleMark`) have an unknown fate
+  and are not counted as live or leaked.
 
 - **Locks** (`info`, `stats`): `prof_core::analysis::lock_report` grouped
   by lock name (creation callsite). Acquisitions are the ones made in the

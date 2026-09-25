@@ -166,14 +166,16 @@ pub mod kind {
     pub const HEARTBEAT: u8 = 0x65;
     /// Резерв.
     pub const END_OF_STREAM: u8 = 0x66;
-    /// `dt, ptr, size, align, pool, callstack, [weight], [space]` —
-    /// выделение памяти (`prof-alloc`, [`crate::mem`]).
+    /// `dt, ptr, size, align, pool, callstack, [weight], [space], [zone],
+    /// [thread]` — выделение памяти (`prof-alloc`, [`crate::mem`]).
+    /// `zone` / `thread` пишет только сохранение истории (живые до её
+    /// начала — снимком в системном потоке, без события).
     pub const MEM_ALLOC: u8 = 0x80;
-    /// `dt, ptr, [space]` — освобождение.
+    /// `dt, ptr, [space], [zone]` — освобождение.
     pub const MEM_FREE: u8 = 0x81;
     /// `dt, old_ptr, new_ptr, new_size, align, pool, callstack, free_lead,
-    /// [weight], [space]` — перевыделение: освобождение старого блока за
-    /// `free_lead` тиков до `dt` и выделение нового в `dt`.
+    /// [weight], [space], [zone]` — перевыделение: освобождение старого
+    /// блока за `free_lead` тиков до `dt` и выделение нового в `dt`.
     pub const MEM_REALLOC: u8 = 0x82;
     /// `dt, sample_bytes` — учёт памяти (пере)запущен (системный поток):
     /// выделения, живые до отметки, дальше не отслеживаются надёжно;

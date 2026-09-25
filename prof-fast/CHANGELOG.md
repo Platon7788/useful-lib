@@ -2,6 +2,12 @@
 
 ## Не выпущено
 
+### Фаза 6 — учёт памяти
+
+- `armed::MEMORY` (бит 4 слова макросов): учёт памяти включён —
+  `prof_core::mem::is_recording` читает `ENABLED | MEMORY` одной
+  загрузкой.
+
 - `barrier::heavy` на Windows зовёт `ntdll!NtFlushProcessWriteBuffers` с прямой
   линковкой ntdll (как NT-слой xshm) вместо `kernel32!FlushProcessWriteBuffers`
   (переходника к ней): без kernel32 и без привязки к номерам сисколов.

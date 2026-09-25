@@ -5,7 +5,7 @@ edition.workspace      = true
 rust-version.workspace = true
 license.workspace      = true
 authors.workspace      = true
-description            = "Opt-in #[global_allocator] wrapper for prof-core memory accounting: allocation/free/realloc events, byte sampling, deduplicated call stacks (ntdll RtlCaptureStackBackTrace), modules. Minimal audited unsafe."
+description            = "Opt-in #[global_allocator] wrapper for prof-core memory accounting: allocation/free/realloc events, byte sampling, deduplicated call stacks (cached x64 unwinder, ntdll fallback), modules. Minimal audited unsafe."
 
 # Учёт памяти prof-core (SPEC фаза 6): обёртка `#[global_allocator]` над
 # любым `GlobalAlloc`. Запись, пулы, семплинг, формат и анализ — в prof-core
@@ -13,7 +13,9 @@ description            = "Opt-in #[global_allocator] wrapper for prof-core memor
 # `unsafe` невозможно:
 #
 # * реализация `GlobalAlloc` (трейт `unsafe`);
-# * захват стека `RtlCaptureStackBackTrace`, границы функций
+# * захват стека: быстрая раскрутка x86-64 по таблицам раскрутки образов
+#   с кэшем рецептов на поток (`src/unwind.rs`), откат и AArch64 —
+#   `RtlCaptureStackBackTrace`; границы функций
 #   `RtlLookupFunctionEntry` (калибровка), модули `RtlPcToFileHeader` /
 #   `RtlImageNtHeader` / `LdrGetDllFullName` под `LdrAddRefDll` — прямой
 #   линковкой с ntdll (Windows x86-64 и AArch64; на прочих целях стеков
