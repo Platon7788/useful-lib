@@ -8,7 +8,7 @@
 
 [workspace]
 resolver = "2"
-members = ["proc_enum", "drv_enum", "disasm-knowledge", "prof-core", "prof-core-macros", "prof-cli", "prof-fast"]
+members = ["proc_enum", "drv_enum", "disasm-knowledge", "prof-core", "prof-core-macros", "prof-cli", "prof-fast", "prof-shm"]
 
 [workspace.package]
 version      = "0.1.0"
