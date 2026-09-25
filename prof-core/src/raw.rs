@@ -26,9 +26,12 @@
 //! | `ZONE_VALUE` | глубина | тег значения | биты значения |
 //! | `ZONE_COLOR` | глубина | `0xRRGGBB` | — |
 //! | `ANNOTATION` | — | колсайт | тик конца, цвет, длина, текст |
+//! | `LOCK` | вид записи, «разделяемо» | блокировка | экземпляр \| место << 32 |
+//! | `MEM` | операция, флаги | пул / пространство | см. [`MEM`] |
 
 use crate::format::{
-    BlockMeta, BlockWriter, Level, LockOp, MAX_BLOCK_BYTES, ZoneValue, color_of, kind as wire,
+    AllocRecord, BlockMeta, BlockWriter, Level, LockOp, MAX_BLOCK_BYTES, ReallocRecord, ZoneValue,
+    color_of, kind as wire,
 };
 use std::collections::HashMap;
 
@@ -69,6 +72,27 @@ pub const ANNOTATION: u8 = 15;
 /// `0x100` «разделяемо», `id` — колсайт блокировки; слова: время,
 /// экземпляр | колсайт места захвата << 32.
 pub const LOCK: u8 = 16;
+
+/// Событие учёта памяти ([`crate::mem`]): `aux` — операция (`MEM_ALLOC`,
+/// `MEM_FREE`, `MEM_REALLOC`) и флаги `MEM_WEIGHTED` / `MEM_OWN_SPACE`,
+/// `id` — пул (у освобождения — адресное пространство). Слова после тика:
+///
+/// * выделение: адрес, размер, `align | стек << 32`, `[вес]`;
+/// * освобождение: адрес;
+/// * перевыделение: старый адрес, новый адрес, размер,
+///   `align | стек << 32`, тик освобождения, `[вес]`.
+pub const MEM: u8 = 17;
+/// Операция `MEM`: выделение.
+pub const MEM_ALLOC: u16 = 0;
+/// Операция `MEM`: освобождение.
+pub const MEM_FREE: u16 = 1;
+/// Операция `MEM`: перевыделение.
+pub const MEM_REALLOC: u16 = 2;
+/// Флаг `MEM`: последнее слово — учётный вес (семплинг).
+pub const MEM_WEIGHTED: u16 = 0x10;
+/// Флаг `MEM`: адресное пространство — сам пул (ручной учёт своего
+/// аллокатора), а не куча процесса.
+pub const MEM_OWN_SPACE: u16 = 0x20;
 
 /// Флаг `END`: конец синтезирован (внутренний гард забыт).
 pub const END_UNTERMINATED: u32 = 1;
@@ -166,10 +190,12 @@ pub trait BlockSink {
 /// пока не станет ясно, лист ли она и коротка ли; следующая запись
 /// (или выход потока) выпускает его — порядок записей не меняется.
 /// Время отброшенных листьев остаётся в собственном времени родителя.
-/// События блокировок внутри придержанной зоны её не выпускают (иначе
-/// каждая зона с `lock()` проходила бы фильтр): они придерживаются
-/// вместе с ней и пишутся следом за её началом или — если зона
-/// отброшена — сами по себе, в том же порядке.
+/// События блокировок и учёта памяти внутри придержанной зоны её не
+/// выпускают (иначе каждая зона с `lock()` или выделением проходила бы
+/// фильтр): они придерживаются вместе с ней и пишутся следом за её
+/// началом или — если зона отброшена — сами по себе, в том же порядке
+/// (выделения тогда приписываются родителю: «дельта по зоне» идёт к
+/// ближайшей записанной зоне).
 ///
 /// # Перепись колсайтов
 ///
@@ -188,8 +214,10 @@ pub struct Transcoder {
     /// Придержанное начало зоны (фильтр коротких зон).
     pending: Option<Pending>,
     pending_text: Vec<u8>,
-    /// События блокировок внутри придержанной зоны.
-    pending_locks: Vec<PendingLock>,
+    /// События блокировок и памяти внутри придержанной зоны.
+    held: Vec<Held>,
+    /// Записей учёта памяти перекодировано за жизнь перекодировщика.
+    memory_records: u64,
     /// Отброшенные фильтром зоны по колсайтам (индекс — сырой id).
     filtered: Accs,
     /// Всего отброшено фильтром за жизнь перекодировщика.
@@ -206,16 +234,18 @@ struct Pending {
     text: bool,
 }
 
-/// Придержанное событие блокировки (сырая запись `LOCK`).
+/// Придержанная сырая запись (`LOCK` или `MEM`) целиком: заголовок, тик,
+/// слова.
 #[derive(Copy, Clone, Debug)]
-struct PendingLock {
-    tick: u64,
-    aux: u16,
-    id: u32,
-    word: u64,
+struct Held {
+    len: usize,
+    words: [u64; MAX_HELD_WORDS],
 }
 
-/// Предел придержанных событий блокировок: больше — зона выпускается.
+/// Самая длинная придерживаемая запись, слов (перевыделение с весом — 8).
+const MAX_HELD_WORDS: usize = 8;
+
+/// Предел придержанных записей: больше — зона выпускается.
 const MAX_PENDING_LOCKS: usize = 64;
 
 /// Событие блокировки из сырой записи: `aux` — вид записи и бит
@@ -340,7 +370,8 @@ impl Transcoder {
             min_zone_ticks: 0,
             pending: None,
             pending_text: Vec::new(),
-            pending_locks: Vec::new(),
+            held: Vec::new(),
+            memory_records: 0,
             filtered: Accs::default(),
             filtered_count: 0,
             census: None,
@@ -384,6 +415,14 @@ impl Transcoder {
     #[must_use]
     pub fn filtered_zones(&self) -> u64 {
         self.filtered_count
+    }
+
+    /// Записей учёта памяти (`MemAlloc`/`MemFree`/`MemRealloc`),
+    /// перекодированных за жизнь перекодировщика.
+    #[inline]
+    #[must_use]
+    pub fn memory_records(&self) -> u64 {
+        self.memory_records
     }
 
     /// Включить или выключить перепись колсайтов.
@@ -435,18 +474,19 @@ impl Transcoder {
             } else {
                 self.writer.zone_begin(p.tick, id);
             }
-            self.write_pending_locks(sink);
+            self.write_held(sink);
         }
     }
 
-    /// Записать придержанные события блокировок.
-    fn write_pending_locks(&mut self, sink: &mut dyn BlockSink) {
-        for i in 0..self.pending_locks.len() {
-            let l = self.pending_locks[i];
+    /// Записать придержанные события блокировок и памяти.
+    fn write_held(&mut self, sink: &mut dyn BlockSink) {
+        for i in 0..self.held.len() {
+            let held = self.held[i];
             self.ensure(sink);
-            self.write_lock(l.tick, l.aux, l.id, l.word);
+            let words = &held.words[..held.len];
+            self.write_record(head(words[0]), words[1], words, 0, held.len);
         }
-        self.pending_locks.clear();
+        self.held.clear();
     }
 
     fn write_lock(&mut self, tick: u64, aux: u16, id: u32, word: u64) {
@@ -491,6 +531,149 @@ impl Transcoder {
         self.write_filtered(sink);
         self.ensure(sink);
         self.writer.thread_exit(self.stream_id);
+    }
+
+    /// Придержать запись `words[start..end]` вместе с придержанным началом
+    /// зоны, если та ещё может оказаться короткой. `false` — не
+    /// придержана (выпустить зону и писать как обычно).
+    fn hold<W: Words + ?Sized>(&mut self, words: &W, start: usize, end: usize, tick: u64) -> bool {
+        let len = end - start;
+        let Some(p) = self.pending else {
+            return false;
+        };
+        if tick.saturating_sub(p.tick) >= self.min_zone_ticks
+            || self.held.len() >= MAX_PENDING_LOCKS
+            || len > MAX_HELD_WORDS
+        {
+            return false;
+        }
+        let mut held = Held {
+            len,
+            words: [0; MAX_HELD_WORDS],
+        };
+        for (k, slot) in held.words[..len].iter_mut().enumerate() {
+            *slot = words.at(start + k);
+        }
+        self.held.push(held);
+        true
+    }
+
+    /// Записать одну сырую запись `words[start..end]` (блок открыт).
+    fn write_record<W: Words + ?Sized>(
+        &mut self,
+        h: Head,
+        tick: u64,
+        words: &W,
+        start: usize,
+        end: usize,
+    ) {
+        let id = LocationId::from_raw(h.id);
+        match h.kind {
+            BEGIN => self.writer.zone_begin(tick, id),
+            BEGIN_TEXT => {
+                let text = read_text(&mut self.text, words, start + 2, end);
+                self.writer.zone_begin_text(tick, id, text);
+            }
+            END => self.writer.zone_end(tick, h.id & END_UNTERMINATED != 0),
+            FRAME => self.writer.frame_mark(tick, id),
+            FRAME_START => self.writer.frame_start(tick, id),
+            FRAME_END => self.writer.frame_end(tick, id),
+            LOCK if h.len >= 2 => {
+                let w = words.at(start + 2);
+                self.write_lock(tick, h.aux, h.id, w);
+            }
+            PLOT | COUNTER if h.len >= 2 => {
+                let value = f64::from_bits(words.at(start + 2));
+                self.writer.plot(tick, id, value, h.kind == COUNTER);
+            }
+            MESSAGE if h.len >= 2 => {
+                let color = color_of(words.at(start + 2) as u32);
+                let text = read_text(&mut self.text, words, start + 3, end);
+                self.writer
+                    .message(tick, Level::from_u8(h.aux as u8), color, id, text);
+            }
+            GAP if h.len >= 3 => {
+                let events = words.at(start + 2);
+                let from_tick = words.at(start + 3);
+                self.writer
+                    .gap(self.stream_id, from_tick, tick, events, h.aux);
+            }
+            EXT => {
+                let kind = u8::try_from(h.aux).unwrap_or(0xFF);
+                let bytes = read_bytes(&mut self.text, words, start + 2, end);
+                if h.id & 1 != 0 {
+                    self.writer.raw_timed(kind, tick, bytes);
+                } else {
+                    self.writer.raw(kind, bytes);
+                }
+            }
+            ZONE_TEXT => {
+                let text = read_text(&mut self.text, words, start + 2, end);
+                self.writer.zone_text(text);
+            }
+            ZONE_VALUE if h.len >= 2 => {
+                if let Some(value) = ZoneValue::from_raw(h.id as u8, words.at(start + 2)) {
+                    self.writer.zone_value(value);
+                }
+            }
+            ZONE_COLOR => self.writer.zone_color(h.id),
+            ANNOTATION if h.len >= 3 => {
+                let end_tick = words.at(start + 2);
+                let color = color_of(words.at(start + 3) as u32);
+                let text = read_text(&mut self.text, words, start + 4, end);
+                self.writer.annotation(tick, end_tick, color, text);
+            }
+            MEM => self.write_mem(h, tick, words, start),
+            _ => {}
+        }
+    }
+
+    /// Сырая запись `MEM` → `MemAlloc` / `MemFree` / `MemRealloc`.
+    fn write_mem<W: Words + ?Sized>(&mut self, h: Head, tick: u64, words: &W, start: usize) {
+        let w = |k: usize| words.at(start + k);
+        let own = h.aux & MEM_OWN_SPACE != 0;
+        let weighted = h.aux & MEM_WEIGHTED != 0;
+        let space = if own { h.id } else { 0 };
+        match h.aux & 0xF {
+            MEM_ALLOC if h.len >= 4 + usize::from(weighted) => {
+                let packed = w(4);
+                self.writer.mem_alloc(
+                    tick,
+                    &AllocRecord {
+                        ptr: w(2),
+                        size: w(3),
+                        align: packed & 0xFFFF_FFFF,
+                        pool: h.id,
+                        callstack: (packed >> 32) as u32,
+                        weight: if weighted { w(5) } else { 0 },
+                        space,
+                        zone: 0,
+                        thread: 0,
+                    },
+                );
+            }
+            MEM_FREE if h.len >= 2 => self.writer.mem_free(tick, w(2), h.id, 0),
+            MEM_REALLOC if h.len >= 6 + usize::from(weighted) => {
+                let packed = w(5);
+                self.writer.mem_realloc(
+                    tick,
+                    &ReallocRecord {
+                        old_ptr: w(2),
+                        new_ptr: w(3),
+                        new_size: w(4),
+                        align: packed & 0xFFFF_FFFF,
+                        pool: h.id,
+                        callstack: (packed >> 32) as u32,
+                        free_tick: w(6).min(tick),
+                        weight: if weighted { w(7) } else { 0 },
+                        space,
+                        zone: 0,
+                    },
+                );
+            }
+            _ => return,
+        }
+        self.memory_records += 1;
     }
 
     /// Перекодировать сырые записи `words[from..to]`. Возвращает, сколько
@@ -553,8 +736,9 @@ impl Transcoder {
                             self.pending = None;
                             self.filtered.add(p.id, ticks);
                             self.filtered_count += 1;
-                            // Блокировки отброшенной зоны — сами по себе.
-                            self.write_pending_locks(sink);
+                            // Блокировки и память отброшенной зоны — сами
+                            // по себе.
+                            self.write_held(sink);
                             continue;
                         }
                     }
@@ -568,83 +752,20 @@ impl Transcoder {
                     // (взаимоблокировка), и придержанное ожидание вместе с
                     // началом зоны не дошло бы до истории вовсе.
                     let op = (h.aux & 0xFF) as u8;
-                    if let Some(p) = self.pending
-                        && (op == wire::LOCK_OBTAIN || op == wire::LOCK_RELEASE)
-                        && tick.saturating_sub(p.tick) < self.min_zone_ticks
-                        && self.pending_locks.len() < MAX_PENDING_LOCKS
+                    if (op == wire::LOCK_OBTAIN || op == wire::LOCK_RELEASE)
+                        && self.hold(words, end - h.len - 1, end, tick)
                     {
-                        self.pending_locks.push(PendingLock {
-                            tick,
-                            aux: h.aux,
-                            id: h.id,
-                            word: words.at(end - h.len + 1),
-                        });
                         continue;
                     }
                     self.release_pending(sink);
                 }
+                // Память внутри придержанной зоны — придержать вместе с
+                // ней (как «захвачена»/«отпущена»).
+                MEM if self.hold(words, end - h.len - 1, end, tick) => continue,
                 _ => self.release_pending(sink),
             }
             self.ensure(sink);
-            let start = end - h.len - 1;
-            let id = LocationId::from_raw(h.id);
-            match h.kind {
-                BEGIN => self.writer.zone_begin(tick, id),
-                BEGIN_TEXT => {
-                    let text = read_text(&mut self.text, words, start + 2, end);
-                    self.writer.zone_begin_text(tick, id, text);
-                }
-                END => self.writer.zone_end(tick, h.id & END_UNTERMINATED != 0),
-                FRAME => self.writer.frame_mark(tick, id),
-                FRAME_START => self.writer.frame_start(tick, id),
-                FRAME_END => self.writer.frame_end(tick, id),
-                LOCK if h.len >= 2 => {
-                    let w = words.at(start + 2);
-                    self.write_lock(tick, h.aux, h.id, w);
-                }
-                PLOT | COUNTER if h.len >= 2 => {
-                    let value = f64::from_bits(words.at(start + 2));
-                    self.writer.plot(tick, id, value, h.kind == COUNTER);
-                }
-                MESSAGE if h.len >= 2 => {
-                    let color = color_of(words.at(start + 2) as u32);
-                    let text = read_text(&mut self.text, words, start + 3, end);
-                    self.writer
-                        .message(tick, Level::from_u8(h.aux as u8), color, id, text);
-                }
-                GAP if h.len >= 3 => {
-                    let events = words.at(start + 2);
-                    let from_tick = words.at(start + 3);
-                    self.writer
-                        .gap(self.stream_id, from_tick, tick, events, h.aux);
-                }
-                EXT => {
-                    let kind = u8::try_from(h.aux).unwrap_or(0xFF);
-                    let bytes = read_bytes(&mut self.text, words, start + 2, end);
-                    if h.id & 1 != 0 {
-                        self.writer.raw_timed(kind, tick, bytes);
-                    } else {
-                        self.writer.raw(kind, bytes);
-                    }
-                }
-                ZONE_TEXT => {
-                    let text = read_text(&mut self.text, words, start + 2, end);
-                    self.writer.zone_text(text);
-                }
-                ZONE_VALUE if h.len >= 2 => {
-                    if let Some(value) = ZoneValue::from_raw(h.id as u8, words.at(start + 2)) {
-                        self.writer.zone_value(value);
-                    }
-                }
-                ZONE_COLOR => self.writer.zone_color(h.id),
-                ANNOTATION if h.len >= 3 => {
-                    let end_tick = words.at(start + 2);
-                    let color = color_of(words.at(start + 3) as u32);
-                    let text = read_text(&mut self.text, words, start + 4, end);
-                    self.writer.annotation(tick, end_tick, color, text);
-                }
-                _ => {}
-            }
+            self.write_record(h, tick, words, end - h.len - 1, end);
         }
         i - from
     }

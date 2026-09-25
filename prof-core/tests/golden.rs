@@ -465,3 +465,129 @@ fn golden_samples_survive_bit_flips_without_panic() {
         }
     }
 }
+
+/// Образец minor 2: учёт памяти — выделения (с весом семплинга, ручной
+/// пул со своим адресным пространством), перевыделение, освобождения,
+/// отметка перезапуска, модуль и стек, колсайт-пул; чужое расширение со
+/// временем между ними (цепочку `dt` не двигает, SPEC §3.1).
+fn build_v1_2() -> Vec<u8> {
+    use prof_core::format::{AllocRecord, ReallocRecord};
+    let info = StreamInfo { minor: 2, ..info() };
+    let mut rec = StreamRecorder::with_writer(
+        Vec::new(),
+        &info,
+        RecorderOptions {
+            compression: Compression::None,
+            flush_interval: std::time::Duration::MAX,
+        },
+    )
+    .unwrap();
+    let mut w = BlockWriter::new();
+    let mut blocks = Vec::new();
+    w.begin(Vec::new(), 0, 0, 0);
+    w.def_callsite(id(1), &Location::new("load", "src/load.rs", 7, "app::load"));
+    w.def_callsite(
+        id(2),
+        &Location::new("arena", "src/arena.rs", 3, "app::arena").with_role(Role::Pool),
+    );
+    w.def_thread(1, 777, "main");
+    w.def_module(1, 0x7FF6_1000_0000, 0x4_0000, r"C:\golden\golden.exe");
+    w.def_callstack(1, &[0x7FF6_1000_1234, 0x7FF6_1000_2345, 0x7FF6_1000_3456]);
+    blocks.push((0, w.finish()));
+
+    w.begin(Vec::new(), 1, 0, 0);
+    w.zone_begin(2000, id(1));
+    w.mem_alloc(
+        2010,
+        &AllocRecord {
+            ptr: 0x1_0000,
+            size: 256,
+            align: 16,
+            callstack: 1,
+            ..AllocRecord::default()
+        },
+    );
+    w.raw_timed(0xE7, 2015, &[5]);
+    w.mem_alloc(
+        2020,
+        &AllocRecord {
+            ptr: 0x2_0000,
+            size: 24,
+            align: 8,
+            weight: 4096,
+            ..AllocRecord::default()
+        },
+    );
+    w.mem_alloc(
+        2030,
+        &AllocRecord {
+            ptr: 0x1_0000,
+            size: 64,
+            align: 8,
+            pool: 2,
+            space: 2,
+            ..AllocRecord::default()
+        },
+    );
+    w.mem_realloc(
+        2050,
+        &ReallocRecord {
+            old_ptr: 0x1_0000,
+            new_ptr: 0x3_0000,
+            new_size: 512,
+            align: 16,
+            callstack: 1,
+            free_tick: 2040,
+            ..ReallocRecord::default()
+        },
+    );
+    w.zone_end(2100, false);
+    w.mem_free(2110, 0x1_0000, 2, 0);
+    w.mem_free(2120, 0x2_0000, 0, 0);
+    blocks.push((1, w.finish()));
+
+    w.begin(Vec::new(), 0, 1, 0);
+    w.mem_sample_mark(2200, 1 << 19);
+    blocks.push((0, w.finish()));
+
+    for (stream, bytes) in blocks {
+        rec.write_block(stream, &bytes, format::BlockMeta::scan(&bytes));
+    }
+    rec.finish().unwrap()
+}
+
+#[test]
+fn golden_v1_2_memory() {
+    let fresh = build_v1_2();
+    check("v1_2_memory", &fresh, true);
+    let c = load_capture(&fresh).unwrap();
+    assert_eq!(c.info().unwrap().minor, 2);
+    let m = c.mem();
+    // Живой — новый блок перевыделения (512); образец 24 байт весил 4096
+    // и освобождён; блок арены освобождён.
+    let live: Vec<_> = m.live().map(|a| (a.ptr, a.size, a.bytes)).collect();
+    assert_eq!(live, [(0x3_0000, 512, 512)]);
+    assert_eq!(
+        m.uncertain(),
+        (1, 512),
+        "перезапуск в конце — живые под вопросом"
+    );
+    assert_eq!(m.live_bytes(), 0);
+    assert!(m.is_sampled());
+    // 0,5 нс на тик от эпохи 1000: 2050 тиков → 525 нс.
+    assert_eq!(
+        m.total().peak(),
+        Some((4672, 525)),
+        "4096 + 64 + 512 после перевыделения"
+    );
+    assert_eq!(m.pool(2).and_then(|p| p.series().peak()), Some((64, 515)));
+    assert_eq!(m.callstack(1).map(<[u64]>::len), Some(3));
+    let (module, offset) = m.module_of(0x7FF6_1000_2345).unwrap();
+    assert_eq!((module.file_name(), offset), ("golden.exe", 0x2345));
+    // Приписка к зоне и чужое расширение не сдвинули времена.
+    let z = c.lane(1).unwrap().zones(0)[0];
+    assert_eq!((z.start_ns, z.end_ns), (500, 550));
+    let by_zone = m.callsite(id(1)).unwrap();
+    assert_eq!((by_zone.allocs, by_zone.frees), (4, 1));
+    assert_eq!(m.epochs(), [(600, 1 << 19)]);
+}

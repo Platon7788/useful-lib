@@ -14,12 +14,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::capture::{Capture, Lane, SeriesKind, Zone};
+use crate::capture::{Capture, Lane, MemEvent, MemEventKind, SeriesKind, Zone, mem_flags};
 use crate::control::{CallsiteState, ControlRecord, StateReason};
 use crate::format::{
-    BlockMeta, BlockWriter, FOOTER_COMPRESSED, FileIndex, FormatError, FrameEvent, IndexAnnotation,
-    IndexBlock, IndexFrame, LockOp, MAX_BLOCK_BYTES, STREAM_MAGIC, StreamInfo, StreamItem,
-    put_block_frame, put_index_and_footer, read_footer, scan_stream,
+    AllocRecord, BlockMeta, BlockWriter, FOOTER_COMPRESSED, FileIndex, FormatError, FrameEvent,
+    IndexAnnotation, IndexBlock, IndexFrame, LockOp, MAX_BLOCK_BYTES, ReallocRecord, STREAM_MAGIC,
+    StreamInfo, StreamItem, put_block_frame, put_index_and_footer, read_footer, scan_stream,
 };
 use crate::location::LocationId;
 use crate::sink::Sink;
@@ -466,6 +466,13 @@ impl<W: Write + Send> Sink for StreamRecorder<W> {
 /// записи, состояние колсайтов на начало истории (снимками), журнал смен,
 /// агрегаты фильтра `min_zone_ns`.
 ///
+/// Учёт памяти: события — в потоках своих потоков ОС по времени, с явным
+/// колсайтом зоны (приписка переживает файл точно); стеки, модули и
+/// перезапуски учёта — в системном потоке; живые выделения из-за начала
+/// истории (их события срезаны удержанием) — снимком `MemAlloc` в
+/// системном потоке с потоком и зоной. Выравнивание блоков история не
+/// хранит — в файле 0.
+///
 /// # Errors
 ///
 /// Ошибка записи `w`.
@@ -484,6 +491,8 @@ enum Ev {
     Lock(LockOp, LocationId, u32),
     /// «Отпущена» с флагом «конец потерян» (`LockHold::lost_end`).
     LockLost(LocationId, u32),
+    /// Событие памяти (номер в `Capture::mem().events()`).
+    Mem(usize),
 }
 
 /// [`save_capture`] с настройками записи.
@@ -526,6 +535,40 @@ pub fn save_capture_with(
     for record in control_records(capture, &info) {
         let (kind, payload) = record.encode();
         sys.writer(&mut writer, &mut rec).raw(kind, &payload);
+    }
+    let mem = capture.mem();
+    for m in mem.modules() {
+        sys.writer(&mut writer, &mut rec)
+            .def_module(m.id, m.base, m.size, &m.path);
+    }
+    for id in 1..=u32::try_from(mem.callstack_count()).unwrap_or(u32::MAX) {
+        if let Some(frames) = mem.callstack(id) {
+            sys.writer(&mut writer, &mut rec).def_callstack(id, frames);
+        }
+    }
+    for &(t, sample) in mem.epochs() {
+        sys.writer(&mut writer, &mut rec)
+            .mem_sample_mark(info.ns_to_ticks(t), sample);
+    }
+    // Живые выделения из-за начала истории: их событий в истории нет.
+    let first_event = mem.events().first().map_or(u64::MAX, |e| e.time_ns);
+    let mut old: Vec<_> = mem.live().filter(|a| a.time_ns < first_event).collect();
+    old.sort_by_key(|a| (a.time_ns, a.ptr));
+    for a in old {
+        sys.writer(&mut writer, &mut rec).mem_alloc(
+            info.ns_to_ticks(a.time_ns),
+            &AllocRecord {
+                ptr: a.ptr,
+                size: a.size,
+                align: 0,
+                pool: a.pool,
+                callstack: a.stack,
+                weight: a.bytes,
+                space: a.space,
+                zone: a.callsite.raw(),
+                thread: a.thread,
+            },
+        );
     }
 
     // События по потокам: кадры, точки, сообщения, аннотации.
@@ -573,6 +616,22 @@ pub fn save_capture_with(
                 list.push((h.end_ns, release));
             }
         }
+    }
+    // События памяти — в потоке своего потока ОС. Прежний блок
+    // перевыделения пишется вместе с новым (`MemRealloc`); освобождения,
+    // выведенные анализом (`MISSED`), не пишутся — перечитывание выведет
+    // их снова.
+    let pairs = realloc_pairs(capture);
+    for (i, e) in capture.mem().events().iter().enumerate() {
+        let paired_free =
+            e.kind == MemEventKind::ReallocFree && pairs.contains(&(e.thread, e.time_ns));
+        if e.flags & mem_flags::MISSED != 0 || paired_free {
+            continue;
+        }
+        events
+            .entry(e.thread)
+            .or_default()
+            .push((e.time_ns, Ev::Mem(i)));
     }
     for (i, a) in capture.annotations().iter().enumerate() {
         if a.user {
@@ -823,6 +882,74 @@ fn emit_event<W: Write>(
                     &a.text,
                 );
             }
+        }
+        Ev::Mem(i) => {
+            if let Some(e) = capture.mem().events().get(i) {
+                emit_mem(capture, e, info, blocks.writer(w, rec));
+            }
+        }
+    }
+}
+
+/// Прежние блоки перевыделений, у которых есть новый: `(поток, момент
+/// освобождения)`.
+fn realloc_pairs(capture: &Capture) -> std::collections::HashSet<(u32, u64)> {
+    capture
+        .mem()
+        .events()
+        .iter()
+        .filter(|e| e.kind == MemEventKind::ReallocAlloc)
+        .map(|e| (e.thread, e.alloc_ns))
+        .collect()
+}
+
+/// Событие памяти истории — записью потока (с явным колсайтом зоны).
+fn emit_mem(capture: &Capture, e: &MemEvent, info: &StreamInfo, w: &mut BlockWriter) {
+    let tick = info.ns_to_ticks(e.time_ns);
+    match e.kind {
+        MemEventKind::Alloc => w.mem_alloc(
+            tick,
+            &AllocRecord {
+                ptr: e.ptr,
+                size: e.size,
+                align: 0,
+                pool: e.pool,
+                callstack: e.stack,
+                weight: e.bytes,
+                space: e.space(),
+                zone: e.callsite.raw(),
+                thread: 0,
+            },
+        ),
+        MemEventKind::Free | MemEventKind::ReallocFree => {
+            w.mem_free(tick, e.ptr, e.space(), e.callsite.raw());
+        }
+        MemEventKind::ReallocAlloc => {
+            // Прежний блок — событие `ReallocFree` того же потока в момент
+            // освобождения; нет (адрес был неизвестен) — адрес 0.
+            let events = capture.mem().events();
+            let lo = events.partition_point(|x| x.time_ns < e.alloc_ns);
+            let hi = events.partition_point(|x| x.time_ns <= e.alloc_ns);
+            let old = events
+                .slice(lo..hi.max(lo))
+                .iter()
+                .find(|x| x.kind == MemEventKind::ReallocFree && x.thread == e.thread)
+                .map_or(0, |x| x.ptr);
+            w.mem_realloc(
+                tick,
+                &ReallocRecord {
+                    old_ptr: old,
+                    new_ptr: e.ptr,
+                    new_size: e.size,
+                    align: 0,
+                    pool: e.pool,
+                    callstack: e.stack,
+                    free_tick: info.ns_to_ticks(e.alloc_ns),
+                    weight: e.bytes,
+                    space: e.space(),
+                    zone: e.callsite.raw(),
+                },
+            );
         }
     }
 }

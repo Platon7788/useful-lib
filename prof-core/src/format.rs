@@ -44,7 +44,16 @@ pub const FORMAT_MAJOR: u16 = 1;
 /// необязательное поле в конце payload (правило §3.1), читатель 1.1 без
 /// его поддержки видит обычное «отпущена» в тот же момент — как и до
 /// появления флага; новых видов и сдвигов времени нет.
-pub const FORMAT_MINOR: u16 = 1;
+///
+/// 2 — учёт памяти (`prof-alloc`, фаза 6): записи `0x80–0x83`
+/// (`MemAlloc`, `MemFree`, `MemRealloc`, `MemSampleMark`), определения
+/// `DefModule` (`0x48`) и `DefCallstack` (`0x49`), роль колсайта
+/// [`Role::Pool`], и нормативно — записи расширений со временем **не
+/// двигают** цепочку `dt` (SPEC §3.1). Читатель 1.0/1.1 пропускает новые
+/// виды без потери времён остальных записей (они для него — неизвестные
+/// расширения, которые он и раньше не читал как записи со временем);
+/// колсайт-пул видит обычным колсайтом зоны.
+pub const FORMAT_MINOR: u16 = 2;
 /// Потолок тела блока.
 pub const MAX_BLOCK_BYTES: usize = 60 * 1024;
 /// Максимум байт текста аргумента зоны (обрезается по границе символа).
@@ -133,6 +142,14 @@ pub mod kind {
     pub const DEF_FRAME_SET: u8 = 0x44;
     /// `id, format u8, style u8, color u32 LE, value_type u8`.
     pub const DEF_PLOT: u8 = 0x45;
+    /// `id, base u64 LE, size varint, path` — модуль образа процесса
+    /// (исполняемый файл, DLL): стеки ([`DEF_CALLSTACK`]) показываются как
+    /// «модуль + смещение», символизация — на стороне вьюера (фаза 5b).
+    pub const DEF_MODULE: u8 = 0x48;
+    /// `id, count varint, count × адрес varint` — стек вызовов (адреса
+    /// возврата, от места события наружу; абсолютные — модуль по
+    /// [`DEF_MODULE`]).
+    pub const DEF_CALLSTACK: u8 = 0x49;
     /// `text`.
     pub const APP_INFO: u8 = 0x4C;
     /// `tick u64 LE, os_ns u64 LE`.
@@ -149,6 +166,20 @@ pub mod kind {
     pub const HEARTBEAT: u8 = 0x65;
     /// Резерв.
     pub const END_OF_STREAM: u8 = 0x66;
+    /// `dt, ptr, size, align, pool, callstack, [weight], [space]` —
+    /// выделение памяти (`prof-alloc`, [`crate::mem`]).
+    pub const MEM_ALLOC: u8 = 0x80;
+    /// `dt, ptr, [space]` — освобождение.
+    pub const MEM_FREE: u8 = 0x81;
+    /// `dt, old_ptr, new_ptr, new_size, align, pool, callstack, free_lead,
+    /// [weight], [space]` — перевыделение: освобождение старого блока за
+    /// `free_lead` тиков до `dt` и выделение нового в `dt`.
+    pub const MEM_REALLOC: u8 = 0x82;
+    /// `dt, sample_bytes` — учёт памяти (пере)запущен (системный поток):
+    /// выделения, живые до отметки, дальше не отслеживаются надёжно;
+    /// `sample_bytes` — средний шаг семплинга по байтам (0 — каждое
+    /// выделение).
+    pub const MEM_SAMPLE_MARK: u8 = 0x83;
 
     /// Вид ядра со временем: `0x01–0x3F`, кроме приписок к открытой зоне
     /// (`ZoneText`, `ZoneValue`, `ZoneColor`). Правило SPEC §3.1 (minor 1):
@@ -156,6 +187,24 @@ pub mod kind {
     #[must_use]
     pub const fn is_timed_core(kind: u8) -> bool {
         matches!(kind, 0x01..=0x3F) && !matches!(kind, ZONE_TEXT | ZONE_VALUE | ZONE_COLOR)
+    }
+
+    /// Вид расширения (`0x80–0xFE`: `prof-alloc`, `prof-sys`, GPU,
+    /// пользовательские). Запись расширения со временем тоже начинается с
+    /// `dt`, но **цепочку времени блока не двигает** (SPEC §3.1): `dt` —
+    /// от последней записи ядра, следующая запись ядра считает свою дельту
+    /// от неё же. Читатель, не знающий вида, пропускает запись целиком —
+    /// времена остальных записей блока у него верны.
+    #[must_use]
+    pub const fn is_extension(kind: u8) -> bool {
+        matches!(kind, 0x80..=0xFE)
+    }
+
+    /// Известный этой версии вид учёта памяти (`0x80–0x83`): со временем,
+    /// цепочку не двигает ([`is_extension`]).
+    #[must_use]
+    pub const fn is_memory(kind: u8) -> bool {
+        matches!(kind, MEM_ALLOC..=MEM_SAMPLE_MARK)
     }
 }
 
@@ -265,6 +314,9 @@ pub enum Role {
     Lock = 4,
     /// Аннотация.
     Annotation = 5,
+    /// Пул учёта памяти ([`crate::mem::Pool`]): id колсайта — id пула в
+    /// записях `MemAlloc`/`MemRealloc` (0 — общий пул кучи).
+    Pool = 6,
 }
 
 impl Role {
@@ -277,6 +329,7 @@ impl Role {
             3 => Self::Message,
             4 => Self::Lock,
             5 => Self::Annotation,
+            6 => Self::Pool,
             _ => Self::Zone,
         }
     }
@@ -291,7 +344,88 @@ impl Role {
             Self::Message => "message",
             Self::Lock => "lock",
             Self::Annotation => "annotation",
+            Self::Pool => "pool",
         }
+    }
+}
+
+/// Выделение памяти (запись [`kind::MEM_ALLOC`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AllocRecord {
+    /// Адрес блока.
+    pub ptr: u64,
+    /// Запрошенный размер, байт.
+    pub size: u64,
+    /// Выравнивание.
+    pub align: u64,
+    /// Пул учёта (колсайт с ролью [`Role::Pool`]; 0 — общий).
+    pub pool: u32,
+    /// Стек выделения (`DefCallstack`; 0 — нет).
+    pub callstack: u32,
+    /// Учётный вес, байт (семплинг: запись представляет столько байт);
+    /// 0 в потоке — равен `size`. Читатель подставляет `size`.
+    pub weight: u64,
+    /// Адресное пространство: 0 — куча процесса, иначе id ручного пула
+    /// (свой аллокатор/арена, адреса которого могут совпадать с кучей).
+    pub space: u32,
+    /// Колсайт зоны выделения, заданный явно (0 — самая внутренняя
+    /// открытая зона потока записи). Пишет сохранение истории для живых
+    /// выделений из-за её начала (запись в системном потоке).
+    pub zone: u32,
+    /// Поток выделения, заданный явно (0 — поток блока); как `zone`.
+    pub thread: u32,
+}
+
+/// Перевыделение (запись [`kind::MEM_REALLOC`]): старый блок освобождён в
+/// `free_tick`, новый выделен в тик записи.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ReallocRecord {
+    /// Прежний адрес.
+    pub old_ptr: u64,
+    /// Новый адрес (может совпасть с прежним).
+    pub new_ptr: u64,
+    /// Новый размер, байт.
+    pub new_size: u64,
+    /// Выравнивание.
+    pub align: u64,
+    /// Пул учёта нового блока.
+    pub pool: u32,
+    /// Стек перевыделения (0 — нет).
+    pub callstack: u32,
+    /// Тик освобождения прежнего блока (не позже тика записи).
+    pub free_tick: u64,
+    /// Учётный вес нового блока (как у [`AllocRecord::weight`]).
+    pub weight: u64,
+    /// Адресное пространство (как у [`AllocRecord::space`]).
+    pub space: u32,
+    /// Колсайт зоны, заданный явно (как у [`AllocRecord::zone`]).
+    pub zone: u32,
+}
+
+/// Адреса стека записи `DefCallstack` (разбираются по требованию).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CallstackFrames<'a> {
+    count: u32,
+    bytes: &'a [u8],
+}
+
+impl<'a> CallstackFrames<'a> {
+    /// Кадров.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    /// Нет кадров.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Адреса по порядку (от места события наружу).
+    pub fn iter(&self) -> impl Iterator<Item = u64> + 'a {
+        let mut c = Cursor::new(self.bytes);
+        (0..self.count).map_while(move |_| c.varint().ok())
     }
 }
 
@@ -1559,22 +1693,157 @@ impl BlockWriter {
         self.emit(kind);
     }
 
-    /// Сырая запись расширения со временем: `dt`, затем `payload`.
-    /// Диапазон тиков в [`BlockMeta`] ведут только записи ядра (читатель
-    /// не знает, есть ли время у чужого вида) — тик расширения туда не
-    /// попадает.
+    /// Сырая запись со временем: `dt`, затем `payload`.
+    ///
+    /// Вид ядра (`0x01–0x3F`, будущий) двигает цепочку времени, как любая
+    /// запись ядра. Вид расширения ([`kind::is_extension`]) — нет (SPEC
+    /// §3.1): `dt` от последней записи ядра, следующая запись ядра считает
+    /// дельту от неё же, так что читатель, пропускающий незнакомый вид,
+    /// времён не теряет. Диапазон тиков в [`BlockMeta`] ведут записи со
+    /// временем, которые знает читатель этой версии (ядро и учёт памяти);
+    /// тик чужого расширения туда не попадает.
     pub fn raw_timed(&mut self, kind: u8, tick: u64, payload: &[u8]) {
-        let meta = (self.has_base, self.meta.first_tick, self.meta.last_tick);
-        self.dt(tick);
-        if meta.0 {
-            self.meta.last_tick = meta.2;
+        if kind::is_extension(kind) {
+            self.ext_dt(tick, kind::is_memory(kind));
+        } else {
+            // Будущий вид ядра: читатель этой версии видит его как
+            // неизвестный (без тика) — в диапазон блока тик не входит.
+            let meta = (self.has_base, self.meta.last_tick);
+            self.dt(tick);
+            if meta.0 {
+                self.meta.last_tick = meta.1;
+            }
         }
         self.scratch.extend_from_slice(payload);
         self.emit(kind);
     }
+
+    /// `dt` записи расширения: от текущего тика цепочки, цепочку не
+    /// двигает (первая запись блока задаёт `base_tick`). `known` —
+    /// читатель этой версии знает вид и учитывает его тик в [`BlockMeta`].
+    #[inline]
+    fn ext_dt(&mut self, tick: u64, known: bool) {
+        if !self.has_base {
+            self.has_base = true;
+            if let Some(base) = self.buf.get_mut(self.base_at..self.base_at + 8) {
+                base.copy_from_slice(&tick.to_le_bytes());
+            }
+            self.last_tick = tick;
+            self.meta.first_tick = tick;
+            self.meta.last_tick = tick;
+        }
+        let delta = tick.wrapping_sub(self.last_tick) as i64;
+        if known {
+            self.meta.last_tick = tick;
+        }
+        put_varint(&mut self.scratch, zigzag(delta));
+    }
+
+    /// `MemAlloc` (SPEC §3.4): необязательные поля пишутся, только если
+    /// отличаются от умолчаний (вес = размер, пространство — куча).
+    pub fn mem_alloc(&mut self, tick: u64, a: &AllocRecord) {
+        self.ext_dt(tick, true);
+        put_varint(&mut self.scratch, a.ptr);
+        put_varint(&mut self.scratch, a.size);
+        put_varint(&mut self.scratch, a.align);
+        put_varint(&mut self.scratch, u64::from(a.pool));
+        put_varint(&mut self.scratch, u64::from(a.callstack));
+        self.mem_tail(
+            a.weight,
+            a.size,
+            &[u64::from(a.space), u64::from(a.zone), u64::from(a.thread)],
+        );
+        self.emit(kind::MEM_ALLOC);
+    }
+
+    /// `MemFree` блока `ptr` пространства `space` (0 — куча); `zone` —
+    /// колсайт зоны, заданный явно (0 — самая внутренняя открытая зона
+    /// потока записи).
+    pub fn mem_free(&mut self, tick: u64, ptr: u64, space: u32, zone: u32) {
+        self.ext_dt(tick, true);
+        put_varint(&mut self.scratch, ptr);
+        if space != 0 || zone != 0 {
+            put_varint(&mut self.scratch, u64::from(space));
+        }
+        if zone != 0 {
+            put_varint(&mut self.scratch, u64::from(zone));
+        }
+        self.emit(kind::MEM_FREE);
+    }
+
+    /// `MemRealloc`: освобождение `r.free_tick`, выделение — `tick`.
+    pub fn mem_realloc(&mut self, tick: u64, r: &ReallocRecord) {
+        self.ext_dt(tick, true);
+        put_varint(&mut self.scratch, r.old_ptr);
+        put_varint(&mut self.scratch, r.new_ptr);
+        put_varint(&mut self.scratch, r.new_size);
+        put_varint(&mut self.scratch, r.align);
+        put_varint(&mut self.scratch, u64::from(r.pool));
+        put_varint(&mut self.scratch, u64::from(r.callstack));
+        put_varint(&mut self.scratch, tick.saturating_sub(r.free_tick));
+        self.mem_tail(
+            r.weight,
+            r.new_size,
+            &[u64::from(r.space), u64::from(r.zone)],
+        );
+        self.emit(kind::MEM_REALLOC);
+    }
+
+    /// Необязательный хвост выделения: `[weight]`, затем `rest` (`space`,
+    /// у `MemAlloc` ещё `zone`, `thread`) — до последнего ненулевого поля
+    /// (пропущенные — нули; вес 0 — равен размеру).
+    fn mem_tail(&mut self, weight: u64, size: u64, rest: &[u64]) {
+        let weight = if weight != 0 && weight != size {
+            weight
+        } else {
+            0
+        };
+        let used = rest.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+        if weight != 0 || used > 0 {
+            put_varint(&mut self.scratch, weight);
+        }
+        for &v in &rest[..used] {
+            put_varint(&mut self.scratch, v);
+        }
+    }
+
+    /// `MemSampleMark`: учёт памяти (пере)запущен в `tick` с шагом
+    /// семплинга `sample_bytes` (0 — каждое выделение).
+    pub fn mem_sample_mark(&mut self, tick: u64, sample_bytes: u64) {
+        self.ext_dt(tick, true);
+        put_varint(&mut self.scratch, sample_bytes);
+        self.emit(kind::MEM_SAMPLE_MARK);
+    }
+
+    /// `DefModule`: модуль `id` образа процесса `[base, base + size)`.
+    pub fn def_module(&mut self, id: u32, base: u64, size: u64, path: &str) {
+        put_varint(&mut self.scratch, u64::from(id));
+        self.scratch.extend_from_slice(&base.to_le_bytes());
+        put_varint(&mut self.scratch, size);
+        put_str(&mut self.scratch, path);
+        self.emit(kind::DEF_MODULE);
+    }
+
+    /// `DefCallstack`: стек `id` — адреса от места события наружу.
+    pub fn def_callstack(&mut self, id: u32, frames: &[u64]) {
+        put_varint(&mut self.scratch, u64::from(id));
+        put_varint(&mut self.scratch, frames.len() as u64);
+        for &f in frames {
+            put_varint(&mut self.scratch, f);
+        }
+        self.emit(kind::DEF_CALLSTACK);
+    }
 }
 
 // ── Блок: чтение ────────────────────────────────────────────────────────
+
+/// Необязательное поле-id в конце payload (нет — 0).
+fn opt_u32(c: &mut Cursor<'_>) -> Result<u32, FormatError> {
+    match c.opt_varint()? {
+        Some(v) => u32::try_from(v).map_err(|_| FormatError::Malformed("id больше u32")),
+        None => Ok(0),
+    }
+}
 
 /// Заголовок блока.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1803,6 +2072,57 @@ pub enum Record<'a> {
         /// Поток.
         stream_id: u32,
     },
+    /// Выделение памяти (`MemAlloc`).
+    MemAlloc {
+        /// Тики.
+        tick: u64,
+        /// Поля записи (вес уже подставлен: 0 в потоке → размер).
+        alloc: AllocRecord,
+    },
+    /// Освобождение (`MemFree`).
+    MemFree {
+        /// Тики.
+        tick: u64,
+        /// Адрес.
+        ptr: u64,
+        /// Адресное пространство (0 — куча).
+        space: u32,
+        /// Колсайт зоны, заданный явно (0 — открытая зона потока).
+        zone: u32,
+    },
+    /// Перевыделение (`MemRealloc`): освобождение в `realloc.free_tick`,
+    /// выделение — в `tick`.
+    MemRealloc {
+        /// Тики выделения нового блока.
+        tick: u64,
+        /// Поля записи (вес подставлен).
+        realloc: ReallocRecord,
+    },
+    /// Учёт памяти (пере)запущен (`MemSampleMark`).
+    MemSampleMark {
+        /// Тики.
+        tick: u64,
+        /// Средний шаг семплинга, байт (0 — каждое выделение).
+        sample_bytes: u64,
+    },
+    /// Модуль образа процесса (`DefModule`).
+    DefModule {
+        /// Id модуля.
+        id: u32,
+        /// Адрес загрузки.
+        base: u64,
+        /// Размер образа, байт.
+        size: u64,
+        /// Путь к файлу.
+        path: &'a str,
+    },
+    /// Стек вызовов (`DefCallstack`).
+    DefCallstack {
+        /// Id стека.
+        id: u32,
+        /// Адреса.
+        frames: CallstackFrames<'a>,
+    },
     /// Неизвестный или зарезервированный вид — пропущен (вид ядра —
     /// прочитав его `dt`, [`kind::is_timed_core`]).
     Unknown {
@@ -1829,7 +2149,11 @@ impl Record<'_> {
             | Self::FrameEnd { tick, .. }
             | Self::Plot { tick, .. }
             | Self::Message { tick, .. }
-            | Self::Annotation { tick, .. } => Some(tick),
+            | Self::Annotation { tick, .. }
+            | Self::MemAlloc { tick, .. }
+            | Self::MemFree { tick, .. }
+            | Self::MemRealloc { tick, .. }
+            | Self::MemSampleMark { tick, .. } => Some(tick),
             _ => None,
         }
     }
@@ -1881,6 +2205,23 @@ impl<'a> BlockReader<'a> {
         let dt = unzigzag(c.varint()?);
         self.tick = self.tick.wrapping_add(dt as u64);
         Ok(self.tick)
+    }
+
+    /// Время записи расширения: `dt` от текущего тика, цепочку не
+    /// двигает (SPEC §3.1).
+    #[inline]
+    fn ext_time(&self, c: &mut Cursor<'_>) -> Result<u64, FormatError> {
+        let dt = unzigzag(c.varint()?);
+        Ok(self.tick.wrapping_add(dt as u64))
+    }
+
+    /// Хвост выделения `[weight], [space]` (вес 0 или нет — `size`).
+    fn mem_tail(c: &mut Cursor<'_>, size: u64) -> Result<(u64, u32), FormatError> {
+        let weight = match c.opt_varint()? {
+            Some(w) if w != 0 => w,
+            _ => size,
+        };
+        Ok((weight, opt_u32(c)?))
     }
 
     fn decode(&mut self, kind: u8, payload: &'a [u8]) -> Result<Record<'a>, FormatError> {
@@ -2098,6 +2439,97 @@ impl<'a> BlockReader<'a> {
             kind::THREAD_EXIT => Record::ThreadExit {
                 stream_id: c.varint_u32()?,
             },
+            kind::MEM_ALLOC => {
+                let tick = self.ext_time(&mut c)?;
+                let ptr = c.varint()?;
+                let size = c.varint()?;
+                let align = c.varint()?;
+                let pool = c.varint_u32()?;
+                let callstack = c.varint_u32()?;
+                let (weight, space) = Self::mem_tail(&mut c, size)?;
+                let zone = opt_u32(&mut c)?;
+                let thread = opt_u32(&mut c)?;
+                Record::MemAlloc {
+                    tick,
+                    alloc: AllocRecord {
+                        ptr,
+                        size,
+                        align,
+                        pool,
+                        callstack,
+                        weight,
+                        space,
+                        zone,
+                        thread,
+                    },
+                }
+            }
+            kind::MEM_FREE => {
+                let tick = self.ext_time(&mut c)?;
+                let ptr = c.varint()?;
+                let space = opt_u32(&mut c)?;
+                let zone = opt_u32(&mut c)?;
+                Record::MemFree {
+                    tick,
+                    ptr,
+                    space,
+                    zone,
+                }
+            }
+            kind::MEM_REALLOC => {
+                let tick = self.ext_time(&mut c)?;
+                let old_ptr = c.varint()?;
+                let new_ptr = c.varint()?;
+                let new_size = c.varint()?;
+                let align = c.varint()?;
+                let pool = c.varint_u32()?;
+                let callstack = c.varint_u32()?;
+                let lead = c.varint()?;
+                let (weight, space) = Self::mem_tail(&mut c, new_size)?;
+                let zone = opt_u32(&mut c)?;
+                Record::MemRealloc {
+                    tick,
+                    realloc: ReallocRecord {
+                        old_ptr,
+                        new_ptr,
+                        new_size,
+                        align,
+                        pool,
+                        callstack,
+                        free_tick: tick.saturating_sub(lead),
+                        weight,
+                        space,
+                        zone,
+                    },
+                }
+            }
+            kind::MEM_SAMPLE_MARK => Record::MemSampleMark {
+                tick: self.ext_time(&mut c)?,
+                sample_bytes: c.varint()?,
+            },
+            kind::DEF_MODULE => Record::DefModule {
+                id: c.varint_u32()?,
+                base: c.u64_le()?,
+                size: c.varint()?,
+                path: c.str()?,
+            },
+            kind::DEF_CALLSTACK => {
+                let id = c.varint_u32()?;
+                let count = c.varint_u32()?;
+                let start = c.pos();
+                // Проверить рамку сразу: испорченный стек — ошибка записи,
+                // а не молча короткий стек при чтении.
+                for _ in 0..count {
+                    c.varint()?;
+                }
+                Record::DefCallstack {
+                    id,
+                    frames: CallstackFrames {
+                        count,
+                        bytes: &payload[start..c.pos()],
+                    },
+                }
+            }
             _ => {
                 // Неизвестный вид ядра (SPEC §3.1): первое поле — `dt`,
                 // время цепочки сдвигается, остальное пропускается.
@@ -2933,6 +3365,62 @@ fn dump_record(out: &mut String, r: &Record<'_>) {
             write!(out, "drop_report stream={stream_id} total={total}")
         }
         Record::ThreadExit { stream_id } => write!(out, "thread_exit stream={stream_id}"),
+        Record::MemAlloc { tick, alloc: a } => {
+            let _ = write!(
+                out,
+                "{tick} mem_alloc ptr=0x{:X} size={} align={} pool={} stack={} weight={} space={}",
+                a.ptr, a.size, a.align, a.pool, a.callstack, a.weight, a.space
+            );
+            if a.zone != 0 || a.thread != 0 {
+                write!(out, " zone={} thread={}", a.zone, a.thread)
+            } else {
+                Ok(())
+            }
+        }
+        Record::MemFree {
+            tick,
+            ptr,
+            space,
+            zone,
+        } => {
+            let _ = write!(out, "{tick} mem_free ptr=0x{ptr:X} space={space}");
+            if *zone != 0 {
+                write!(out, " zone={zone}")
+            } else {
+                Ok(())
+            }
+        }
+        Record::MemRealloc { tick, realloc: r } => write!(
+            out,
+            "{tick} mem_realloc old=0x{:X} new=0x{:X} size={} align={} pool={} stack={} \
+             free_tick={} weight={} space={} zone={}",
+            r.old_ptr,
+            r.new_ptr,
+            r.new_size,
+            r.align,
+            r.pool,
+            r.callstack,
+            r.free_tick,
+            r.weight,
+            r.space,
+            r.zone
+        ),
+        Record::MemSampleMark { tick, sample_bytes } => {
+            write!(out, "{tick} mem_sample_mark sample_bytes={sample_bytes}")
+        }
+        Record::DefModule {
+            id,
+            base,
+            size,
+            path,
+        } => write!(
+            out,
+            "def_module id={id} base=0x{base:X} size={size} path={path:?}"
+        ),
+        Record::DefCallstack { id, frames } => {
+            let list: Vec<String> = frames.iter().map(|f| format!("0x{f:X}")).collect();
+            write!(out, "def_callstack id={id} frames=[{}]", list.join(", "))
+        }
         Record::Unknown { kind, payload } => {
             write!(out, "unknown kind=0x{kind:02X} len={}", payload.len())
         }
@@ -3139,6 +3627,145 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn memory_records_round_trip_without_moving_the_chain() {
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 2, 0, 0);
+        // Первая запись блока — расширение: задаёт `base_tick`.
+        w.mem_alloc(
+            500,
+            &AllocRecord {
+                ptr: 0x1000,
+                size: 64,
+                align: 8,
+                pool: 0,
+                callstack: 3,
+                weight: 64,
+                space: 0,
+                zone: 0,
+                thread: 0,
+            },
+        );
+        w.zone_begin(510, LocationId::from_raw(1));
+        w.mem_alloc(
+            515,
+            &AllocRecord {
+                ptr: 0x2000,
+                size: 16,
+                align: 16,
+                pool: 7,
+                callstack: 0,
+                weight: 4096,
+                space: 7,
+                zone: 0,
+                thread: 0,
+            },
+        );
+        w.raw_timed(0xE7, 517, &[1]); // чужое расширение со временем
+        w.mem_realloc(
+            530,
+            &ReallocRecord {
+                old_ptr: 0x1000,
+                new_ptr: 0x1000,
+                new_size: 128,
+                align: 8,
+                pool: 0,
+                callstack: 3,
+                free_tick: 526,
+                weight: 0,
+                space: 0,
+                zone: 0,
+            },
+        );
+        w.mem_free(540, 0x2000, 7, 0);
+        w.zone_end(550, false);
+        w.mem_sample_mark(560, 1 << 19);
+        w.def_module(1, 0x7FF6_0000_0000, 0x2_0000, r"C:\app\app.exe");
+        w.def_callstack(3, &[0x7FF6_0000_1234, 0x7FF6_0000_5678]);
+        let meta = w.meta().clone();
+        let block = w.finish();
+        assert_eq!(meta, BlockMeta::scan(&block));
+        assert_eq!((meta.first_tick, meta.last_tick), (500, 560));
+        let recs: Vec<_> = BlockReader::new(&block)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let ticks: Vec<Option<u64>> = recs.iter().map(Record::tick).collect();
+        assert_eq!(
+            ticks,
+            [
+                Some(500),
+                Some(510),
+                Some(515),
+                None,
+                Some(530),
+                Some(540),
+                Some(550),
+                Some(560),
+                None,
+                None
+            ],
+            "записи расширений не сдвинули времена записей ядра"
+        );
+        assert!(matches!(
+            recs[2],
+            Record::MemAlloc {
+                alloc: AllocRecord {
+                    weight: 4096,
+                    space: 7,
+                    pool: 7,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            recs[4],
+            Record::MemRealloc {
+                realloc: ReallocRecord {
+                    free_tick: 526,
+                    weight: 128,
+                    new_size: 128,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert_eq!(
+            recs[5],
+            Record::MemFree {
+                tick: 540,
+                ptr: 0x2000,
+                space: 7,
+                zone: 0
+            }
+        );
+        assert_eq!(
+            recs[8],
+            Record::DefModule {
+                id: 1,
+                base: 0x7FF6_0000_0000,
+                size: 0x2_0000,
+                path: r"C:\app\app.exe"
+            }
+        );
+        let Record::DefCallstack { id: 3, frames } = recs[9] else {
+            panic!("{:?}", recs[9]);
+        };
+        assert_eq!(
+            frames.iter().collect::<Vec<_>>(),
+            [0x7FF6_0000_1234, 0x7FF6_0000_5678]
+        );
+        // Читатель без поддержки видов памяти (всё как `Unknown`)
+        // пропускает их, не сдвигая времени: имитация — разбор без них.
+        let core: Vec<u64> = recs
+            .iter()
+            .filter(|r| matches!(r, Record::ZoneBegin { .. } | Record::ZoneEnd { .. }))
+            .filter_map(Record::tick)
+            .collect();
+        assert_eq!(core, [510, 550]);
     }
 
     #[test]

@@ -1,0 +1,25 @@
+header v1.2 clock=tsc tps=2000000000 epoch=1000 invariant_tsc=true zone_pair_ns=12.5
+  pid=4242 cores=8 wall=1700000000000000000 app="golden" version="1.0.0" info="phase=1"
+  exe="golden.exe" cmdline="golden.exe --record" host="host" os="windows-x86_64" cpu="Test CPU"
+block @158 stream=0 seq=0 base=0 dropped_before=0 bytes=161
+  def_callsite id=1 role=zone name="load" fn="app::load" file="src/load.rs":7 color=- cat=""
+  def_callsite id=2 role=pool name="arena" fn="app::arena" file="src/arena.rs":3 color=- cat=""
+  def_thread stream=1 os_tid=777 name="main" group="" sort=0 fiber=false
+  def_module id=1 base=0x7FF610000000 size=262144 path="C:\\golden\\golden.exe"
+  def_callstack id=1 frames=[0x7FF610001234, 0x7FF610002345, 0x7FF610003456]
+block @324 stream=1 seq=0 base=2000 dropped_before=0 bytes=86
+  2000 zone_begin cs=1 text=None value=- color=-
+  2010 mem_alloc ptr=0x10000 size=256 align=16 pool=0 stack=1 weight=256 space=0
+  unknown kind=0xE7 len=2
+  2020 mem_alloc ptr=0x20000 size=24 align=8 pool=0 stack=0 weight=4096 space=0
+  2030 mem_alloc ptr=0x10000 size=64 align=8 pool=2 stack=0 weight=64 space=2
+  2050 mem_realloc old=0x10000 new=0x30000 size=512 align=16 pool=0 stack=1 free_tick=2040 weight=512 space=0 zone=0
+  2100 zone_end unterminated=false
+  2110 mem_free ptr=0x10000 space=2
+  2120 mem_free ptr=0x20000 space=0
+block @415 stream=0 seq=1 base=2200 dropped_before=0 bytes=17
+  2200 mem_sample_mark sample_bytes=524288
+footer index@437 len=31 flags=0
+  idx block stream=0 @158 ticks=0..0 records=5
+  idx block stream=1 @324 ticks=2000..2120 records=9
+  idx block stream=0 @415 ticks=2200..2200 records=1

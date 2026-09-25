@@ -1,0 +1,464 @@
+//! Учёт памяти (фаза 6): запись через API профайлера, приём в
+//! `Capture` (приписка к зонам, живое множество, пулы, ряды, перезапуск
+//! учёта), фильтр коротких зон, сохранение и загрузка `.prof`, свойство
+//! «сумма выделений − освобождений = живая память на каждом шаге».
+
+use std::collections::HashMap;
+
+use prof_core::export::{load_capture, save_capture};
+use prof_core::format::{AllocRecord, BlockWriter, ReallocRecord};
+use prof_core::{
+    Capture, ClockSource, Location, LocationId, LocationSlot, MemEventKind, Profiler, TimeRange,
+};
+use proptest::prelude::*;
+
+fn callsite(name: &'static str) -> Location {
+    Location::new(name, file!(), line!(), "memory")
+}
+
+fn manual() -> Profiler {
+    let p = Profiler::manual();
+    p.set_enabled(true);
+    p
+}
+
+fn alloc(ptr: u64, size: u64) -> AllocRecord {
+    AllocRecord {
+        ptr,
+        size,
+        align: 8,
+        ..AllocRecord::default()
+    }
+}
+
+fn name(c: &Capture, id: LocationId) -> String {
+    c.location(id)
+        .map_or_else(|| "-".into(), |l| l.name.to_string())
+}
+
+#[test]
+fn allocations_are_attributed_to_the_innermost_open_zone() {
+    let p = manual();
+    let (load, parse) = (LocationSlot::new(), LocationSlot::new());
+    {
+        let _l = p.zone(&load, callsite("mem.load"));
+        p.advance(10);
+        assert!(p.record_mem_alloc(&alloc(0x1000, 100)));
+        {
+            let _z = p.zone(&parse, callsite("mem.parse"));
+            p.advance(10);
+            assert!(p.record_mem_alloc(&alloc(0x2000, 30)));
+            assert!(p.record_mem_alloc(&alloc(0x3000, 20)));
+            p.advance(10);
+            assert!(p.record_mem_free(0x3000, 0));
+        }
+        p.advance(10);
+        assert!(p.record_mem_realloc(&ReallocRecord {
+            old_ptr: 0x1000,
+            new_ptr: 0x4000,
+            new_size: 200,
+            align: 8,
+            ..ReallocRecord::default()
+        }));
+    }
+    p.advance(10);
+    assert!(p.record_mem_free(0x2000, 0));
+    let mut c = Capture::new();
+    c.ingest(&p.sync());
+    let m = c.mem();
+    let by_name: HashMap<String, _> = m.callsites().map(|(id, s)| (name(&c, id), s)).collect();
+    let parse = by_name["mem.parse"];
+    assert_eq!(
+        (
+            parse.allocs,
+            parse.alloc_bytes,
+            parse.frees,
+            parse.free_bytes
+        ),
+        (2, 50, 1, 20)
+    );
+    assert_eq!(parse.net(), 30);
+    let load = by_name["mem.load"];
+    // 100 выделено, перевыделение: освобождено 100, выделено 200.
+    assert_eq!(
+        (load.allocs, load.alloc_bytes, load.frees, load.free_bytes),
+        (2, 300, 1, 100)
+    );
+    let outside = by_name["-"];
+    assert_eq!((outside.frees, outside.free_bytes), (1, 30));
+    // Освобождение вне зон помнит зону выделения.
+    let last = m.events().last().copied().unwrap();
+    assert_eq!(name(&c, last.alloc_callsite), "mem.parse");
+    // Живое: только новый блок перевыделения.
+    let live: Vec<_> = m.live().map(|a| (a.ptr, a.size)).collect();
+    assert_eq!(live, [(0x4000, 200)]);
+    assert_eq!(m.live_bytes(), 200);
+    assert_eq!(m.total().last(), 200);
+    // Пик: 100 + 30 + 20 = 150 до освобождения, потом 100 + 30 → 30 + 200.
+    assert_eq!(m.total().peak().map(|p| p.0), Some(230));
+    let kinds: Vec<_> = m.events().iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            MemEventKind::Alloc,
+            MemEventKind::Alloc,
+            MemEventKind::Alloc,
+            MemEventKind::Free,
+            MemEventKind::ReallocFree,
+            MemEventKind::ReallocAlloc,
+            MemEventKind::Free
+        ]
+    );
+    assert_eq!(m.totals().reallocs, 1);
+    assert_eq!(m.sizes().total(), 4);
+}
+
+#[test]
+fn manual_pools_have_their_own_address_space() {
+    let p = manual();
+    let pool = LocationSlot::new();
+    let id = pool
+        .get_or_intern(|| callsite("mem.arena").with_role(prof_core::Role::Pool))
+        .raw();
+    // Блок кучи и блок арены с тем же адресом.
+    assert!(p.record_mem_alloc(&alloc(0x5000, 4096)));
+    assert!(p.record_mem_alloc(&AllocRecord {
+        pool: id,
+        space: id,
+        ..alloc(0x5000, 64)
+    }));
+    assert!(p.record_mem_free(0x5000, id));
+    let mut c = Capture::new();
+    c.ingest(&p.sync());
+    let m = c.mem();
+    let live: Vec<_> = m.live().map(|a| (a.space, a.size)).collect();
+    assert_eq!(live, [(0, 4096)], "освобождён блок арены, куча цела");
+    assert_eq!(m.pool(id).map(|p| p.live_bytes()), Some(0));
+    assert_eq!(m.pool(0).map(|p| p.live_bytes()), Some(4096));
+    assert_eq!(
+        m.pool(id).and_then(|p| p.series().peak()).map(|x| x.0),
+        Some(64)
+    );
+}
+
+#[test]
+fn pause_and_resume_restart_accounting() {
+    let p = manual();
+    assert!(p.record_mem_alloc(&alloc(0x10, 100)));
+    p.advance(10);
+    let mut c = Capture::new();
+    c.ingest(&p.sync());
+    assert_eq!(c.mem().live_bytes(), 100);
+    // Пауза: освобождение не записано.
+    p.set_enabled(false);
+    assert!(!p.record_mem_free(0x10, 0));
+    p.advance(10);
+    p.set_enabled(true);
+    p.advance(10);
+    assert!(p.record_mem_alloc(&alloc(0x20, 7)));
+    c.ingest(&p.sync());
+    let m = c.mem();
+    assert_eq!(m.epochs().len(), 1, "отметка перезапуска");
+    assert_eq!(m.uncertain(), (1, 100));
+    assert_eq!(m.live_bytes(), 7);
+    assert!(m.live().any(|a| a.ptr == 0x10 && m.is_uncertain(a)));
+}
+
+#[test]
+fn short_filtered_zone_gives_its_memory_to_the_parent() {
+    let p = Profiler::builder()
+        .clock(ClockSource::Manual)
+        .min_zone_ns(1_000)
+        .enabled(true)
+        .build();
+    let (outer, inner) = (LocationSlot::new(), LocationSlot::new());
+    {
+        let _o = p.zone(&outer, callsite("mem.outer"));
+        p.advance(10);
+        {
+            let _i = p.zone(&inner, callsite("mem.inner"));
+            p.advance(1);
+            assert!(p.record_mem_alloc(&alloc(0x100, 8)));
+            p.advance(1);
+        }
+        p.advance(5_000);
+    }
+    let mut c = Capture::new();
+    c.ingest(&p.sync());
+    let owners: Vec<_> = c
+        .mem()
+        .events()
+        .iter()
+        .map(|e| name(&c, e.callsite))
+        .collect();
+    assert_eq!(owners, ["mem.outer"], "короткая зона отброшена фильтром");
+    assert_eq!(c.zone_count(), 1);
+}
+
+/// История с памятью, стеками, модулями, перезапуском и срезом начала.
+fn rich_capture() -> Capture {
+    let id = LocationId::from_raw;
+    let mut w = BlockWriter::new();
+    let mut c = Capture::new();
+    w.begin(Vec::new(), 0, 0, 0);
+    w.def_callsite(id(1), &Location::new("work", "src/w.rs", 1, "w"));
+    w.def_callsite(
+        id(2),
+        &Location::new("arena", "src/a.rs", 2, "a").with_role(prof_core::Role::Pool),
+    );
+    w.def_thread(1, 11, "main");
+    w.def_module(1, 0x7000_0000, 0x10_0000, r"C:\app\app.exe");
+    w.def_callstack(1, &[0x7000_1000, 0x7000_2000]);
+    c.ingest_block(&w.finish());
+    w.begin(Vec::new(), 1, 0, 0);
+    // Старое живое выделение (переживёт срез начала).
+    w.mem_alloc(
+        100,
+        &AllocRecord {
+            callstack: 1,
+            ..alloc(0xA, 1000)
+        },
+    );
+    w.zone_begin(200, id(1));
+    w.mem_alloc(210, &alloc(0xB, 10));
+    w.mem_alloc(
+        220,
+        &AllocRecord {
+            pool: 2,
+            space: 2,
+            weight: 500,
+            ..alloc(0xC, 5)
+        },
+    );
+    w.mem_realloc(
+        240,
+        &ReallocRecord {
+            old_ptr: 0xB,
+            new_ptr: 0xD,
+            new_size: 40,
+            align: 8,
+            free_tick: 230,
+            ..ReallocRecord::default()
+        },
+    );
+    w.zone_end(300, false);
+    w.mem_free(310, 0xC, 2, 0);
+    w.mem_free(320, 0xFFFF, 0, 0); // неизвестный адрес
+    c.ingest_block(&w.finish());
+    w.begin(Vec::new(), 0, 1, 0);
+    w.mem_sample_mark(350, 0);
+    c.ingest_block(&w.finish());
+    w.begin(Vec::new(), 1, 1, 0);
+    w.zone_begin(400, id(1));
+    w.mem_alloc(410, &alloc(0xE, 3));
+    w.zone_end(500, false);
+    c.ingest_block(&w.finish());
+    c.retain_since(150);
+    c
+}
+
+#[test]
+fn saved_history_keeps_memory() {
+    let c = rich_capture();
+    let m = c.mem();
+    assert_eq!(m.integrity().unknown_frees, 1);
+    assert_eq!(m.live_len(), 3, "A (старое), D, E");
+    assert_eq!(m.uncertain().1, 1000 + 40, "живые до перезапуска");
+    let mut bytes = Vec::new();
+    save_capture(&c, &mut bytes).unwrap();
+    let r = load_capture(&bytes).unwrap();
+    let rm = r.mem();
+    let key = |m: &prof_core::MemTrack| {
+        let mut v: Vec<_> = m
+            .live()
+            .map(|a| {
+                (
+                    a.ptr, a.space, a.time_ns, a.size, a.bytes, a.pool, a.stack, a.callsite,
+                )
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(key(m), key(rm));
+    assert_eq!(rm.live_bytes(), m.live_bytes());
+    assert_eq!(rm.uncertain(), m.uncertain());
+    assert_eq!(rm.epochs(), m.epochs());
+    let events = |m: &prof_core::MemTrack| {
+        m.events()
+            .iter()
+            .map(|e| {
+                (
+                    e.time_ns,
+                    e.kind,
+                    e.ptr,
+                    e.bytes,
+                    e.callsite,
+                    e.alloc_callsite,
+                    e.pool,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(events(m), events(rm));
+    assert_eq!(rm.callstack(1), Some(&[0x7000_1000, 0x7000_2000][..]));
+    assert_eq!(
+        rm.module_of(0x7000_1000).map(|(m, off)| (m.id, off)),
+        Some((1, 0x1000))
+    );
+    assert_eq!(
+        rm.total().max_in(TimeRange::new(150, 600)),
+        m.total().max_in(TimeRange::new(150, 600))
+    );
+    let mut a: Vec<_> = m.callsites().collect();
+    let mut b: Vec<_> = rm.callsites().collect();
+    a.sort_by_key(|x| x.0.raw());
+    b.sort_by_key(|x| x.0.raw());
+    assert_eq!(a, b);
+}
+
+// ── Свойство: сумма выделений − освобождений = живая память ────────────
+
+#[derive(Clone, Debug)]
+enum Op {
+    /// Поток, слот адреса, размер, вес.
+    Alloc(u8, u8, u16, u16),
+    /// Поток, слот адреса.
+    Free(u8, u8),
+    /// Поток, старый слот, новый слот, размер.
+    Realloc(u8, u8, u8, u16),
+    /// Слив: блоки потоков — в перемешанном порядке.
+    Drain(u8),
+    /// Срез начала истории.
+    Retain,
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        4 => (0..3u8, 0..24u8, 1..512u16, 0..3u16).prop_map(|(t, s, z, w)| Op::Alloc(t, s, z, w)),
+        3 => (0..3u8, 0..24u8).prop_map(|(t, s)| Op::Free(t, s)),
+        2 => (0..3u8, 0..24u8, 0..24u8, 1..512u16).prop_map(|(t, a, b, z)| Op::Realloc(t, a, b, z)),
+        1 => any::<u8>().prop_map(Op::Drain),
+        1 => Just(Op::Retain),
+    ]
+}
+
+/// Поток записи для модели: блок потока строится по ходу.
+struct Stream {
+    writer: BlockWriter,
+    seq: u64,
+    open: bool,
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: if cfg!(miri) { 4 } else { 96 }, ..ProptestConfig::default() })]
+
+    #[test]
+    fn allocated_minus_freed_is_live_at_every_step(ops in prop::collection::vec(op(), 1..160)) {
+        let mut c = Capture::new();
+        let mut streams: Vec<Stream> = (0..3)
+            .map(|_| Stream { writer: BlockWriter::new(), seq: 0, open: false })
+            .collect();
+        // Модель: слот → (адрес, вес); живое только в модели.
+        let mut live: HashMap<u8, (u64, u64)> = HashMap::new();
+        let next_ptr = 0x1000u64;
+        let mut t = 1_000u64;
+        let mut freed_in_history = false;
+        let write = |streams: &mut Vec<Stream>, thread: u8| -> usize {
+            let s = &mut streams[thread as usize];
+            if !s.open {
+                s.writer.begin(Vec::new(), u32::from(thread) + 1, s.seq, 0);
+                s.seq += 1;
+                s.open = true;
+            }
+            thread as usize
+        };
+        for op in ops {
+            t += 10;
+            match op {
+                Op::Alloc(th, slot, size, w) => {
+                    if live.contains_key(&slot) {
+                        continue;
+                    }
+                    // Адреса переиспользуются (после освобождения).
+                    let ptr = next_ptr + u64::from(slot) * 0x100;
+                    let weight = u64::from(size) * (1 + u64::from(w));
+                    let i = write(&mut streams, th);
+                    streams[i].writer.mem_alloc(t, &AllocRecord {
+                        weight,
+                        ..alloc(ptr, u64::from(size))
+                    });
+                    live.insert(slot, (ptr, weight));
+                }
+                Op::Free(th, slot) => {
+                    let Some((ptr, _)) = live.remove(&slot) else { continue };
+                    let i = write(&mut streams, th);
+                    streams[i].writer.mem_free(t, ptr, 0, 0);
+                }
+                Op::Realloc(th, a, b, size) => {
+                    if a != b && live.contains_key(&b) {
+                        continue;
+                    }
+                    let Some((old, _)) = live.remove(&a) else { continue };
+                    let new = next_ptr + 0x10_0000 + u64::from(b) * 0x100;
+                    let i = write(&mut streams, th);
+                    streams[i].writer.mem_realloc(t, &ReallocRecord {
+                        old_ptr: old,
+                        new_ptr: new,
+                        new_size: u64::from(size),
+                        align: 8,
+                        free_tick: t - 3,
+                        ..ReallocRecord::default()
+                    });
+                    live.insert(b, (new, u64::from(size)));
+                }
+                Op::Drain(order) => {
+                    let mut blocks: Vec<(u32, Vec<u8>)> = streams
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(_, s)| s.open)
+                        .map(|(i, s)| {
+                            s.open = false;
+                            (u32::try_from(i).unwrap() + 1, s.writer.finish())
+                        })
+                        .collect();
+                    let n = blocks.len().max(1);
+                    blocks.rotate_left(usize::from(order) % n);
+                    if order % 2 == 1 {
+                        blocks.reverse();
+                    }
+                    let mut snap = prof_core::Snapshot::new();
+                    snap.blocks = blocks
+                        .into_iter()
+                        .map(|(stream_id, bytes)| prof_core::WireBlock {
+                            stream_id,
+                            bytes,
+                            ..prof_core::WireBlock::default()
+                        })
+                        .collect();
+                    c.ingest(&snap);
+                    let m = c.mem();
+                    let want: u64 = live.values().map(|v| v.1).sum();
+                    prop_assert_eq!(m.live_bytes(), want);
+                    prop_assert_eq!(m.live_count(), live.len() as u64);
+                    prop_assert_eq!(m.total().last(), want);
+                    prop_assert_eq!(m.integrity().unknown_frees + m.integrity().missed_frees, 0);
+                    if !freed_in_history {
+                        let tot = m.totals();
+                        prop_assert_eq!(tot.alloc_bytes - tot.free_bytes, want);
+                    }
+                }
+                Op::Retain => {
+                    c.retain_since(t.saturating_sub(200));
+                    freed_in_history = true;
+                }
+            }
+        }
+        // Сохранение и загрузка — то же живое.
+        let mut bytes = Vec::new();
+        save_capture(&c, &mut bytes).unwrap();
+        let r = load_capture(&bytes).unwrap();
+        prop_assert_eq!(r.mem().live_bytes(), c.mem().live_bytes());
+        prop_assert_eq!(r.mem().live_len(), c.mem().live_len());
+    }
+}

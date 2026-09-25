@@ -450,6 +450,18 @@ struct Shared {
     /// проверка на холодном пути без блокировки.
     waker_ignore: AtomicU32,
     next_waker: AtomicU64,
+    /// Состояние учёта памяти для отметки перезапуска (`MemSampleMark`).
+    mem_epoch: Mutex<MemEpoch>,
+}
+
+/// Учёт памяти: пишется ли он и с каким шагом семплинга; поколение
+/// растёт при каждом (пере)запуске — коллектор пишет отметку.
+#[derive(Copy, Clone, Debug, Default)]
+struct MemEpoch {
+    on: bool,
+    sample: u64,
+    generation: u64,
+    tick: u64,
 }
 
 /// Обработчик «данные появились».
@@ -496,6 +508,13 @@ struct Consumer {
     census_since: Option<Instant>,
     /// Слив для [`Profiler::drain_now`].
     snapshot: Snapshot,
+    /// Записи учёта памяти уже были (отметка перезапуска нужна только
+    /// после них).
+    mem_seen: bool,
+    /// Поколение [`MemEpoch`], отметка которого уже записана.
+    mem_epoch_seen: u64,
+    /// Позиции в источниках определений расширений ([`crate::mem`]).
+    def_cursors: Vec<u64>,
 }
 
 struct RingState {
@@ -655,6 +674,9 @@ impl Profiler {
                     census: HashMap::new(),
                     census_since: None,
                     snapshot: Snapshot::new(),
+                    mem_seen: false,
+                    mem_epoch_seen: 0,
+                    def_cursors: Vec::new(),
                 }),
                 sinks: Mutex::new(SinkSet {
                     next_id: 1,
@@ -667,8 +689,10 @@ impl Profiler {
                 wakers: Mutex::new(Vec::new()),
                 waker_ignore: AtomicU32::new(0),
                 next_waker: AtomicU64::new(1),
+                mem_epoch: Mutex::new(MemEpoch::default()),
             }),
         };
+        profiler.shared.note_mem_state();
         if let Some(interval) = config.collector_interval {
             profiler.start_collector(interval);
         }
@@ -1390,12 +1414,18 @@ impl Profiler {
     /// в wire-запись идёт дельта времени (как у записей ядра). Читатели,
     /// не знающие вида, пропускают его по длине.
     ///
-    /// `false` — запись выключена, вид вне диапазона расширений, `payload`
-    /// длиннее 1984 байт или событие потеряно (кольцо полно).
+    /// Запись расширения со временем цепочку времени блока не двигает
+    /// (SPEC §3.1). Виды учёта памяти `0x80–0x83` пишет только
+    /// [`crate::mem`] (их разбирает анализ).
+    ///
+    /// `false` — запись выключена, вид вне диапазона расширений (или вид
+    /// учёта памяти), `payload` длиннее 1984 байт или событие потеряно
+    /// (кольцо полно).
     #[allow(clippy::must_use_candidate)]
     pub fn ext_record(&self, wire_kind: u8, timed: bool, payload: &[u8]) -> bool {
         if !self.is_enabled()
-            || !(0x80..=0xFE).contains(&wire_kind)
+            || !crate::format::kind::is_extension(wire_kind)
+            || crate::format::kind::is_memory(wire_kind)
             || payload.len() > MAX_MESSAGE_BYTES
         {
             return false;
@@ -1410,12 +1440,161 @@ impl Profiler {
         written
     }
 
+    // ── Учёт памяти ─────────────────────────────────────────────────────
+
+    /// Записать выделение `a` в поток текущего потока ОС (ручной учёт;
+    /// хук аллокатора пишет через [`crate::mem::enter`]). Вес 0 — равен
+    /// размеру. `false` — запись выключена или событие потеряно.
+    #[allow(clippy::must_use_candidate)]
+    pub fn record_mem_alloc(&self, a: &crate::format::AllocRecord) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let _quiet = crate::mem::quiet();
+        self.mem_raw_alloc(
+            a.pool,
+            a.space != 0 && a.space == a.pool,
+            a.ptr,
+            a.size,
+            a.align,
+            a.callstack,
+            a.weight,
+        )
+    }
+
+    /// Записать освобождение блока `ptr` пространства `space` (0 — куча).
+    #[allow(clippy::must_use_candidate)]
+    pub fn record_mem_free(&self, ptr: u64, space: u32) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let _quiet = crate::mem::quiet();
+        self.mem_raw_free(space, ptr)
+    }
+
+    /// Записать перевыделение `r` (`r.free_tick` 0 — освобождение в тот
+    /// же момент, что и выделение).
+    #[allow(clippy::must_use_candidate)]
+    pub fn record_mem_realloc(&self, r: &crate::format::ReallocRecord) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let _quiet = crate::mem::quiet();
+        let free_tick = if r.free_tick == 0 {
+            self.now_ticks()
+        } else {
+            r.free_tick
+        };
+        self.mem_raw_realloc(
+            r.pool,
+            r.space != 0 && r.space == r.pool,
+            free_tick,
+            r.old_ptr,
+            r.new_ptr,
+            r.new_size,
+            r.align,
+            r.callstack,
+            r.weight,
+        )
+    }
+
+    /// Состояние учёта памяти изменилось ([`crate::mem::set_enabled`],
+    /// шаг семплинга): зеркало слова макросов и отметка перезапуска.
+    pub(crate) fn mem_state_changed(&self) {
+        let shared = &self.shared;
+        shared
+            .hot
+            .gate
+            .sync_mirror(&shared.gate_lock, |w| shared.mirror(w));
+        shared.note_mem_state();
+    }
+
+    /// Сырая запись выделения (после проверок включения).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn mem_raw_alloc(
+        &self,
+        pool: u32,
+        own_space: bool,
+        ptr: u64,
+        size: u64,
+        align: u64,
+        stack: u32,
+        weight: u64,
+    ) -> bool {
+        let mut words = [0u64; 8];
+        let n =
+            crate::mem::alloc_words(&mut words, pool, own_space, ptr, size, align, stack, weight);
+        self.mem_write(&mut words[..n], None)
+    }
+
+    /// Сырая запись освобождения (в момент записи).
+    #[inline]
+    pub(crate) fn mem_raw_free(&self, space: u32, ptr: u64) -> bool {
+        let mut words = [raw::header(raw::MEM, 2, raw::MEM_FREE, space), 0, ptr];
+        self.mem_write(&mut words, None)
+    }
+
+    /// Сырая запись освобождения с тиком `tick` (раньше момента записи:
+    /// освобождение прежнего блока неудачного по семплингу
+    /// перевыделения).
+    pub(crate) fn mem_raw_free_at(&self, space: u32, ptr: u64, tick: u64) -> bool {
+        let mut words = [raw::header(raw::MEM, 2, raw::MEM_FREE, space), 0, ptr];
+        self.mem_write(&mut words, Some(tick))
+    }
+
+    /// Сырая запись перевыделения.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn mem_raw_realloc(
+        &self,
+        pool: u32,
+        own_space: bool,
+        free_tick: u64,
+        old: u64,
+        new: u64,
+        size: u64,
+        align: u64,
+        stack: u32,
+        weight: u64,
+    ) -> bool {
+        let mut words = [0u64; 8];
+        let n = crate::mem::realloc_words(
+            &mut words, pool, own_space, free_tick, old, new, size, align, stack, weight,
+        );
+        self.mem_write(&mut words[..n], None)
+    }
+
+    /// Записать сырую запись `MEM` (тик — сейчас или `tick`) в полосу
+    /// потока. Спящий коллектор будит проверка слова после записи, как у
+    /// любой записи.
+    #[inline]
+    fn mem_write(&self, words: &mut [u64], tick: Option<u64>) -> bool {
+        let clock = &self.shared.hot.clock;
+        #[cfg(all(feature = "fast", not(loom)))]
+        if self.fast_route() {
+            let time = tick.unwrap_or_else(|| clock.now());
+            words[1] = time;
+            // Спящий коллектор будит сама полоса (`prof_fast::armed`).
+            return self.fast_write(words, time);
+        }
+        let written = with_binding(self, |b| {
+            let time = tick.unwrap_or_else(|| clock.now());
+            words[1] = time;
+            push_words(b, words, time).then_some(())
+        })
+        .is_some();
+        self.shared.after_write();
+        written
+    }
+
     // ── Синки и коллектор ───────────────────────────────────────────────
 
     /// Добавить синк. Первым он получит преамбулу со всеми определениями.
     /// В режиме «по требованию» первый синк включает запись.
     #[allow(clippy::must_use_candidate)]
     pub fn add_sink(&self, sink: Box<dyn Sink>) -> SinkId {
+        let _quiet = crate::mem::quiet();
         let id = {
             let mut sinks = lock(&self.shared.sinks);
             let id = SinkId(sinks.next_id);
@@ -1480,6 +1659,7 @@ impl Profiler {
     /// или поток не создался.
     #[allow(clippy::must_use_candidate)]
     pub fn start_collector(&self, interval: Duration) -> bool {
+        let _quiet = crate::mem::quiet();
         let mut slot = lock(&self.shared.collector);
         if let Some(thread) = slot.as_mut() {
             // Уже запущен (возможно, неявно — арендой): теперь он явный и
@@ -1496,6 +1676,7 @@ impl Profiler {
     /// [`Profiler::release_collector`]. `None` — поток не создался (аренды
     /// нет).
     pub(crate) fn lease_collector(&self, interval: Duration) -> Option<u64> {
+        let _quiet = crate::mem::quiet();
         let mut slot = lock(&self.shared.collector);
         if let Some(thread) = slot.as_mut() {
             thread.leases += 1;
@@ -1509,6 +1690,7 @@ impl Profiler {
     /// [`Profiler::stop_collector`]). Поток другого поколения (прежний
     /// уже остановлен и запущен новый) аренду не знает — не трогаем.
     pub(crate) fn release_collector(&self, generation: u64) {
+        let _quiet = crate::mem::quiet();
         let thread = {
             let mut slot = lock(&self.shared.collector);
             match slot.as_mut() {
@@ -1563,6 +1745,7 @@ impl Profiler {
     /// продолжает работать на арендаторов — снимается только отметка
     /// «явный»; остановит его уход последнего арендатора.
     pub fn stop_collector(&self) {
+        let _quiet = crate::mem::quiet();
         let thread = {
             let mut slot = lock(&self.shared.collector);
             match slot.as_mut() {
@@ -1590,6 +1773,7 @@ impl Profiler {
     /// синк. Установленный профайлер живёт до конца процесса: зовите
     /// `shutdown` перед выходом, чтобы файл был полным.
     pub fn shutdown(&self) {
+        let _quiet = crate::mem::quiet();
         self.stop_collector();
         self.drain_now();
         let slots = {
@@ -1613,6 +1797,7 @@ impl Profiler {
     /// нет) обработчик не будят. Возвращает номер для
     /// [`Profiler::remove_data_waker`].
     pub(crate) fn add_data_waker(&self, hook: DataHook, ignore: u32) -> u64 {
+        let _quiet = crate::mem::quiet();
         let id = self.shared.next_waker.fetch_add(1, Ordering::Relaxed);
         let mut wakers = lock(&self.shared.wakers);
         wakers.push(DataWaker { id, hook, ignore });
@@ -1622,6 +1807,7 @@ impl Profiler {
 
     /// Снять обработчик [`Profiler::add_data_waker`].
     pub(crate) fn remove_data_waker(&self, id: u64) {
+        let _quiet = crate::mem::quiet();
         let mut wakers = lock(&self.shared.wakers);
         wakers.retain(|w| w.id != id);
         self.shared.update_waker_ignore(&wakers);
@@ -1687,6 +1873,9 @@ impl Profiler {
         if fast::state() != fast::State::Unbound {
             return false;
         }
+        // Выделения привязки полосы не пишутся: хук аллокатора иначе
+        // вернулся бы сюда же (полоса ещё не привязана) под замками.
+        let _quiet = crate::mem::quiet();
         let id = self.id();
         let migrated = LOCAL
             .try_with(|local| {
@@ -1890,6 +2079,7 @@ pub(crate) fn fast_scope(_id: LocationId) -> Guard<'static> {
 /// уснуть без таймера нельзя — тогда простой опрашивается раз в
 /// [`POLL_INTERVAL`].
 fn collector_loop(weak: &Weak<Shared>, stop: &AtomicBool, interval: Duration) {
+    crate::mem::quiet_thread();
     // Пустых сливов подряд.
     let mut empty = 0u32;
     loop {
@@ -2032,6 +2222,7 @@ impl Shared {
         self.hot
             .gate
             .set_enabled(&self.gate_lock, on, |w| self.mirror(w));
+        self.note_mem_state();
         // Разбудить коллектор: новый синк ждёт преамбулу, настройки
         // записи — в поток. Хвосты после выключения будят его сами
         // (проверка слова после каждой записи). Одно пробуждение на
@@ -2043,8 +2234,26 @@ impl Shared {
     /// зовётся под замком ворот).
     fn mirror(&self, word: u8) {
         if self.installed.load(Ordering::Relaxed) {
-            ARMED.store(word, Ordering::SeqCst);
+            // Бит учёта памяти — только в зеркале (хук аллокатора читает
+            // `ENABLED | MEMORY` одной загрузкой); слово ворот его не несёт.
+            ARMED.store(word | crate::mem::mirror_bits(), Ordering::SeqCst);
         }
+    }
+
+    /// Учёт памяти пишется, если запись включена и он разрешён
+    /// ([`crate::mem::set_enabled`]). Переход в «пишется» (или смена шага
+    /// семплинга) — новое поколение: коллектор запишет отметку
+    /// перезапуска `MemSampleMark` с моментом перехода.
+    fn note_mem_state(&self) {
+        let on = self.hot.gate.is_enabled() && crate::mem::is_enabled();
+        let sample = crate::mem::sample_bytes();
+        let mut e = lock(&self.mem_epoch);
+        if on && (!e.on || e.sample != sample) {
+            e.generation += 1;
+            e.tick = self.hot.clock.now();
+        }
+        e.on = on;
+        e.sample = sample;
     }
 
     /// Разбудить фоновый коллектор (если он есть).
@@ -2114,6 +2323,9 @@ impl Shared {
     /// а без него — обработчики синхронных потребителей (кроме
     /// игнорирующих текущий поток). Обработчики зовутся вне блокировок.
     fn notify_data(&self) {
+        // Обработчики и список — под замками профайлера: выделения здесь
+        // не пишутся (хук аллокатора не должен вернуться в эти замки).
+        let _quiet = crate::mem::quiet();
         if let Some(thread) = lock(&self.collector).as_ref() {
             thread.handle.thread().unpark();
             return;
@@ -2181,6 +2393,9 @@ impl Shared {
     /// Новое кольцо текущего потока из бюджета; коллектор подхватит его
     /// при следующем сливе.
     fn register_ring(&self) -> Arc<RingEntry> {
+        // Выделения привязки — не выделения программы; под замком
+        // `new_rings` хук аллокатора не должен сюда вернуться.
+        let _quiet = crate::mem::quiet();
         let thread_id = current_thread_id();
         let ring = Arc::new(ThreadRing::with_budget(
             &self.budget,
@@ -2295,6 +2510,9 @@ impl Shared {
     }
 
     fn drain(&self, c: &mut Consumer, out: &mut Snapshot) {
+        // Выделения слива (блоки, синки) — память профайлера, не
+        // программы: их запись порождала бы новые события на каждом сливе.
+        let _quiet = crate::mem::quiet();
         // Преамбула для новых синков — из определений, объявленных **до**
         // этого слива: новые придут в самом сливе, в порядке появления.
         let prelude = lock(&self.sinks)
@@ -2373,6 +2591,25 @@ impl Shared {
             sys.writer(c, out).def_plot(*id, def);
         }
         c.plots_sent = c.plots_sent.max(plots.len());
+        // Определения расширений (стеки, модули `prof-alloc`).
+        let sources = crate::mem::def_sources();
+        if c.def_cursors.len() < sources.len() {
+            c.def_cursors.resize(sources.len(), 0);
+        }
+        for (i, source) in sources.iter().enumerate() {
+            let from = c.def_cursors[i];
+            let to = source.definitions(from, &mut |d| write_definition(sys.writer(c, out), d));
+            c.def_cursors[i] = to;
+        }
+        // Учёт памяти перезапущен (после паузы или смены семплинга) —
+        // отметка, если записи памяти уже были.
+        let epoch = *lock(&self.mem_epoch);
+        if epoch.generation != c.mem_epoch_seen {
+            c.mem_epoch_seen = epoch.generation;
+            if c.mem_seen {
+                sys.writer(c, out).mem_sample_mark(epoch.tick, epoch.sample);
+            }
+        }
         if c.threads_dirty {
             for i in 0..c.rings.len() {
                 let name = Arc::clone(&lock(&c.rings[i].entry.name));
@@ -2428,6 +2665,7 @@ impl Shared {
         let mut filtered = 0;
         for r in &mut c.rings {
             finished |= drain_ring(r, out);
+            c.mem_seen |= r.transcoder.memory_records() > 0;
             filtered += r.transcoder.filtered_zones() - r.filtered_seen;
             r.filtered_seen = r.transcoder.filtered_zones();
             if census {
@@ -2549,6 +2787,12 @@ impl Shared {
             let (kind, payload) = self.config_record(&c.settings).encode();
             w.raw(kind, &payload);
         }
+        for source in crate::mem::def_sources() {
+            source.definitions(0, &mut |d| {
+                roll(&mut w, &mut out, &mut open);
+                write_definition(&mut w, d);
+            });
+        }
         let tick = self.hot.clock.now();
         for (id, state) in control::callsite_states() {
             if id.index().is_some_and(|i| i < c.callsites_sent) {
@@ -2600,6 +2844,19 @@ impl Drop for Shared {
                 slot.sink.on_close();
             }
         }
+    }
+}
+
+/// Определение расширения — в системный блок.
+fn write_definition(w: &mut BlockWriter, d: crate::mem::Definition<'_>) {
+    match d {
+        crate::mem::Definition::Module {
+            id,
+            base,
+            size,
+            path,
+        } => w.def_module(id, base, size, path),
+        crate::mem::Definition::Callstack { id, frames } => w.def_callstack(id, frames),
     }
 }
 
@@ -2959,6 +3216,7 @@ impl Local {
     #[cold]
     #[inline(never)]
     fn bind_slow(&mut self, profiler: &Profiler) -> Option<&mut Binding> {
+        let _quiet = crate::mem::quiet();
         let id = profiler.id();
         if let Some(index) = self.bindings.iter().position(|b| b.id == id) {
             self.bindings.swap(0, index);

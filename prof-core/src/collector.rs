@@ -422,6 +422,9 @@ impl Collector {
     /// Как [`Collector::update`], но сперва показывает принятое `tee`
     /// (например, запись в свой файл) — и на паузе тоже.
     pub fn update_with(&mut self, tee: impl FnOnce(&Snapshot)) -> bool {
+        // Приём истории — память профайлера, а не программы: не писать её
+        // выделения (иначе каждый приём порождал бы новые события).
+        let _quiet = crate::mem::quiet();
         take_backlog(
             &self.profiler,
             &self.backlog,

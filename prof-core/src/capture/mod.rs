@@ -13,6 +13,8 @@ mod cow;
 mod lane;
 mod locks;
 mod lod;
+mod memory;
+mod pmap;
 mod series;
 mod stats;
 mod tree;
@@ -35,6 +37,10 @@ pub use control::{CallsiteControl, FilteredZones, RecordingSettings, StateChange
 pub use lane::{Lane, LodRun, MessageEvent, OPEN, Zone};
 pub use locks::{
     LockHold, LockKey, LockTrack, LockWaitSpan, ThreadWait, ThreadWaits, WaitRun, WaitRuns,
+};
+pub use memory::{
+    CallsiteMem, LiveAlloc, MemBucket, MemEvent, MemEventKind, MemIntegrity, MemSeries, MemTotals,
+    MemTrack, Module, PoolTrack, SIZE_BUCKETS, SizeHistogram, mem_flags,
 };
 pub use series::{FrameSet, Series, SeriesKind};
 pub use stats::{Histogram, ScopeStats, StatsOrder, StatsScratch};
@@ -214,13 +220,16 @@ pub struct MemoryUsage {
     pub text: usize,
     /// Кадры, графики, блокировки, прочее.
     pub other: usize,
+    /// Учёт памяти программы: события, живое множество, ряды, стеки
+    /// ([`Capture::mem`]).
+    pub allocations: usize,
 }
 
 impl MemoryUsage {
     /// Всего, байт.
     #[must_use]
     pub const fn total(&self) -> usize {
-        self.zones + self.indexes + self.lod + self.text + self.other
+        self.zones + self.indexes + self.lod + self.text + self.other + self.allocations
     }
 }
 
@@ -303,6 +312,7 @@ pub struct Capture {
     gaps: Arc<Vec<GapEvent>>,
     control: control::ControlState,
     locks: locks::Locks,
+    mem: memory::MemTrack,
     totals: Vec<CowCell<Acc>>,
     tree: HistoryTree,
     integrity: Integrity,
@@ -344,6 +354,7 @@ impl Capture {
             gaps: Arc::default(),
             control: control::ControlState::default(),
             locks: locks::Locks::default(),
+            mem: memory::MemTrack::default(),
             totals: Vec::new(),
             tree: HistoryTree::default(),
             integrity: Integrity::default(),
@@ -377,6 +388,7 @@ impl Capture {
             series.share();
         }
         self.locks.share();
+        self.mem.share();
         self.clone()
     }
 
@@ -608,7 +620,17 @@ impl Capture {
             + self.gaps.capacity() * std::mem::size_of::<GapEvent>()
             + self.locks.heap_bytes()
             + self.locations.capacity() * std::mem::size_of::<Location>();
+        m.allocations = self.mem.heap_bytes();
         m
+    }
+
+    /// Учёт памяти программы (`prof-alloc`, [`crate::mem`]): события
+    /// выделений и освобождений по времени, живое множество, ряды занятой
+    /// памяти по пулам, агрегаты по колсайтам зон, стеки и модули. Отчёт
+    /// для UI — [`crate::analysis::memory_report`].
+    #[must_use]
+    pub const fn mem(&self) -> &MemTrack {
+        &self.mem
     }
 
     /// Блокировки (`prof_core::sync`): удержания и ожидания по
@@ -685,6 +707,7 @@ impl Capture {
             && self.series.is_empty()
             && self.annotations.is_empty()
             && self.lanes.iter().all(|l| l.messages.is_empty())
+            && self.mem.is_empty()
     }
 
     /// Зона по устойчивой ссылке.
@@ -722,8 +745,10 @@ impl Capture {
             self.ingest_tables(snapshot);
         }
         for block in &snapshot.blocks[start..end] {
-            self.ingest_block(&block.bytes);
+            self.ingest_block_inner(&block.bytes);
         }
+        // Память — партией: события всех потоков порции по времени.
+        self.flush_mem();
         if end == snapshot.blocks.len() {
             self.ingest_thread_names(snapshot);
         }
@@ -776,9 +801,17 @@ impl Capture {
                 | Record::ThreadRename { .. }
                 | Record::DefPlot { .. }
                 | Record::AppInfo { .. }
-                | Record::ClockCalib { .. } => {
+                | Record::ClockCalib { .. }
+                | Record::DefModule { .. }
+                | Record::DefCallstack { .. } => {
                     self.apply(None, &info, record);
                     changed = true;
+                }
+                // Перезапуск учёта на паузе: освобождения после него
+                // выброшены — отметка выброса, перезапуск — перед
+                // следующей партией.
+                Record::MemSampleMark { tick, .. } => {
+                    self.mem.note_skipped(info.ticks_to_ns(tick));
                 }
                 Record::Unknown { kind, payload } => {
                     // Состояния колсайтов и настройки записи — без отметки
@@ -822,10 +855,22 @@ impl Capture {
             changed |= self.locks.on_loss(thread, t);
         }
         // `ThreadExit` — последняя запись блока выхода; на испорченной
-        // записи разбор блока прекращается.
+        // записи разбор блока прекращается. Выброшенные события памяти —
+        // живое множество больше не точно: перезапуск учёта перед
+        // следующей партией.
+        let info = self.info.as_deref().cloned().unwrap_or_default();
         for record in reader {
             let stream_id = match record {
                 Ok(Record::ThreadExit { stream_id }) => stream_id,
+                Ok(
+                    Record::MemAlloc { tick, .. }
+                    | Record::MemFree { tick, .. }
+                    | Record::MemRealloc { tick, .. },
+                ) => {
+                    self.mem.note_skipped(info.ticks_to_ns(tick));
+                    changed = true;
+                    continue;
+                }
                 Ok(_) => continue,
                 Err(_) => break,
             };
@@ -902,12 +947,17 @@ impl Capture {
         // Файл идёт поток за потоком: рубежа уточнения держателей нет —
         // один проход по полной истории в конце.
         self.locks.begin_bulk();
+        // Память — одной партией на весь файл: после сортировки порядок
+        // окончателен.
+        self.mem.set_bulk(true);
         let result = scan_stream(&bytes[base..end], &mut scratch, |item| match item {
-            StreamItem::Block { bytes, .. } => self.ingest_block(bytes),
+            StreamItem::Block { bytes, .. } => self.ingest_block_inner(bytes),
             StreamItem::Index { .. } => {}
             StreamItem::Corrupt { .. } => self.integrity.malformed_records += 1,
         });
         self.locks.end_bulk();
+        self.flush_mem();
+        self.mem.set_bulk(false);
         if let Some(f) = footer {
             let at = f.index_offset + crate::format::FRAME_HEADER_BYTES;
             if let Some(index) = bytes
@@ -933,8 +983,49 @@ impl Capture {
         result
     }
 
-    /// Принять один wire-блок (сообщение транспорта).
+    /// Принять один wire-блок (сообщение транспорта). События памяти
+    /// блока применяются сразу (партия из одного блока); при приёме
+    /// сливом ([`Capture::ingest`]) — партией на весь слив.
     pub fn ingest_block(&mut self, block: &[u8]) {
+        self.ingest_block_inner(block);
+        self.flush_mem();
+    }
+
+    /// Применить накопленные события памяти (партию). Рубеж — как у
+    /// уточнения держателей блокировок: наименьший последний момент живых
+    /// потоков, не ниже конца истории на начало позапрошлой партии.
+    fn flush_mem(&mut self) {
+        let frontier = self
+            .lanes
+            .iter()
+            .filter(|l| !l.exited)
+            .map(|l| l.last_ns)
+            .min()
+            .unwrap_or(u64::MAX)
+            .max(self.locks.frontier_floor());
+        self.mem.flush(frontier);
+    }
+
+    /// Колсайт зоны события памяти: заданный явно (`explicit` ≠ 0 —
+    /// сохранённая история), иначе самая внутренняя открытая зона потока.
+    fn zone_of(&self, lane: Option<usize>, explicit: u32) -> LocationId {
+        if explicit != 0 {
+            return LocationId::from_raw(explicit);
+        }
+        lane.map_or(LocationId::NONE, |l| self.open_callsite(l))
+    }
+
+    /// Колсайт самой внутренней открытой зоны дорожки (`NONE` — вне зон).
+    fn open_callsite(&self, lane: usize) -> LocationId {
+        let l = &self.lanes[lane];
+        l.open
+            .checked_sub(1)
+            .and_then(|d| l.depths.get(d))
+            .and_then(|z| z.last())
+            .map_or(LocationId::NONE, |z| z.location)
+    }
+
+    fn ingest_block_inner(&mut self, block: &[u8]) {
         let Ok(reader) = BlockReader::new(block) else {
             self.integrity.malformed_records += 1;
             return;
@@ -1276,6 +1367,57 @@ impl Capture {
                     .release_as(thread, LockKey { lock, instance }, t, lost_end);
             }
             Record::DropReport { .. } => {}
+            Record::MemAlloc { tick, alloc } => {
+                let t = info.ticks_to_ns(tick);
+                match lane {
+                    Some(lane) => {
+                        let t = self.stamp(lane, t);
+                        let zone = self.zone_of(Some(lane), alloc.zone);
+                        let thread = if alloc.thread != 0 {
+                            alloc.thread
+                        } else {
+                            thread
+                        };
+                        self.mem.push_alloc(t, thread, zone, &alloc, false);
+                    }
+                    // Системный поток: снимок живого выделения из-за начала
+                    // истории (сохранение `.prof`) — в живое множество, без
+                    // события и без расширения истории.
+                    None => self.mem.push_alloc(
+                        t,
+                        alloc.thread,
+                        LocationId::from_raw(alloc.zone),
+                        &alloc,
+                        true,
+                    ),
+                }
+            }
+            Record::MemFree {
+                tick,
+                ptr,
+                space,
+                zone,
+            } => {
+                let t = self.stamp_opt(lane, info.ticks_to_ns(tick));
+                let zone = self.zone_of(lane, zone);
+                self.mem.push_free(t, thread, zone, ptr, space);
+            }
+            Record::MemRealloc { tick, realloc } => {
+                let t = self.stamp_opt(lane, info.ticks_to_ns(tick));
+                let free_ns = info.ticks_to_ns(realloc.free_tick).min(t);
+                let zone = self.zone_of(lane, realloc.zone);
+                self.mem.push_realloc(t, free_ns, thread, zone, &realloc);
+            }
+            Record::MemSampleMark { tick, sample_bytes } => {
+                self.mem.push_epoch(info.ticks_to_ns(tick), sample_bytes);
+            }
+            Record::DefModule {
+                id,
+                base,
+                size,
+                path,
+            } => self.mem.define_module(id, base, size, path),
+            Record::DefCallstack { id, frames } => self.mem.define_callstack(id, frames.iter()),
             Record::ThreadExit { stream_id } => {
                 let lane = lane.unwrap_or_else(|| self.lane_index(stream_id, ""));
                 let (thread, t) = (self.lanes[lane].thread_id, self.lanes[lane].last_ns);
@@ -1587,6 +1729,7 @@ impl Capture {
         }
         self.control.retain_since(cut_ns);
         self.locks.retain_since(cut_ns);
+        self.mem.retain_since(cut_ns);
         // Калибровка часов: последняя точка до среза остаётся — опора
         // перевода тиков для начала оставшейся истории.
         if let Some(info) = self.info.as_deref() {
@@ -1625,8 +1768,9 @@ impl Capture {
             let keep = age - age / RETENTION_HEADROOM;
             cut = cut.max(self.end_ns.saturating_sub(keep));
         }
-        // Удержания и ожидания блокировок — в том же пределе, что и зоны.
-        let held = self.zone_count + self.locks.len();
+        // Удержания и ожидания блокировок, события памяти — в том же
+        // пределе, что и зоны.
+        let held = self.zone_count + self.locks.len() + self.mem.len();
         if let Some(max) = retention.max_zones
             && held > max
         {
@@ -1720,7 +1864,7 @@ impl Capture {
     /// Сколько зон, удержаний и ожиданий блокировок удалит срез `t`
     /// (предел удержания [`Retention::max_zones`] считает их вместе).
     fn held_ending_before(&self, t: u64) -> usize {
-        self.zones_ending_before(t) + self.locks.ending_before(t)
+        self.zones_ending_before(t) + self.locks.ending_before(t) + self.mem.ending_before(t)
     }
 
     /// Сколько зон кончилось раньше `t`.
@@ -1743,8 +1887,11 @@ impl Capture {
         let app_info = std::mem::take(&mut self.app_info);
         let mut control = std::mem::take(&mut self.control);
         control.clear_history();
+        let mut mem = std::mem::take(&mut self.mem);
+        mem.clear();
         let generation = self.generation;
         *self = Self::new();
+        self.mem = mem;
         self.control = control;
         self.info = info;
         self.locations = locations;

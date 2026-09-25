@@ -247,7 +247,24 @@ fn every_record_kind_wakes_the_sleeping_collector() {
         (
             "расширение",
             Box::new(|p| {
-                let _ = p.ext_record(0x80, true, b"x");
+                let _ = p.ext_record(0xE0, true, b"x");
+            }),
+        ),
+        (
+            "выделение памяти",
+            Box::new(|p| {
+                let _ = p.record_mem_alloc(&prof_core::format::AllocRecord {
+                    ptr: 0x10,
+                    size: 8,
+                    align: 8,
+                    ..Default::default()
+                });
+            }),
+        ),
+        (
+            "освобождение памяти",
+            Box::new(|p| {
+                let _ = p.record_mem_free(0x10, 0);
             }),
         ),
     ];
