@@ -1,0 +1,15 @@
+header v1.1 clock=tsc tps=2000000000 epoch=1000 invariant_tsc=true zone_pair_ns=12.5
+  pid=4242 cores=8 wall=1700000000000000000 app="golden" version="1.0.0" info="phase=1"
+  exe="golden.exe" cmdline="golden.exe --record" host="host" os="windows-x86_64" cpu="Test CPU"
+block @158 stream=0 seq=0 base=0 dropped_before=0 bytes=64
+  def_callsite id=1 role=lock name="assets" fn="assets" file="src/assets.rs":5 color=- cat=""
+  def_thread stream=1 os_tid=777 name="worker" group="" sort=0 fiber=false
+block @227 stream=1 seq=0 base=2000 dropped_before=0 bytes=39
+  2000 lock_obtain lock=1 #1 shared=false
+  2200 lock_obtain lock=1 #2 shared=true
+  2300 lock_release lock=1 #2
+  2500 lock_release lock=1 #1 lost_end
+  thread_exit stream=1
+footer index@271 len=23 flags=0
+  idx block stream=0 @158 ticks=0..0 records=2
+  idx block stream=1 @227 ticks=2000..2500 records=5

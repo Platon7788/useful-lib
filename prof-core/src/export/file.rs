@@ -18,7 +18,7 @@ use crate::capture::{Capture, Lane, SeriesKind, Zone};
 use crate::control::{CallsiteState, ControlRecord, StateReason};
 use crate::format::{
     BlockMeta, BlockWriter, FOOTER_COMPRESSED, FileIndex, FormatError, FrameEvent, IndexAnnotation,
-    IndexBlock, IndexFrame, MAX_BLOCK_BYTES, STREAM_MAGIC, StreamInfo, StreamItem, kind,
+    IndexBlock, IndexFrame, LockOp, MAX_BLOCK_BYTES, STREAM_MAGIC, StreamInfo, StreamItem,
     put_block_frame, put_index_and_footer, read_footer, scan_stream,
 };
 use crate::location::LocationId;
@@ -81,6 +81,8 @@ pub struct StreamRecorder<W: Write = Vec<u8>> {
     pending: Vec<Pending>,
     buf: Vec<u8>,
     last_flush: Instant,
+    /// Есть записанное после последнего сброса.
+    unflushed: bool,
     locations_sent: usize,
     plots_sent: usize,
     threads_sent: HashMap<u32, Arc<str>>,
@@ -158,6 +160,7 @@ impl<W: Write> StreamRecorder<W> {
             pending: Vec::new(),
             buf: Vec::new(),
             last_flush: Instant::now(),
+            unflushed: false,
             locations_sent: 0,
             plots_sent: 0,
             threads_sent: HashMap::new(),
@@ -213,6 +216,7 @@ impl<W: Write> StreamRecorder<W> {
             };
             self.write_block(block.stream_id, &block.bytes, meta);
         }
+        self.unflushed = true;
         if self.last_flush.elapsed() >= self.options.flush_interval {
             let _ = self.flush();
         }
@@ -359,6 +363,7 @@ impl<W: Write> StreamRecorder<W> {
     /// Ошибка записи (или ранее случившаяся).
     pub fn flush(&mut self) -> io::Result<()> {
         self.last_flush = Instant::now();
+        self.unflushed = false;
         self.flush_segment();
         if let Some(err) = &self.error {
             return Err(io::Error::new(err.kind(), err.to_string()));
@@ -417,6 +422,33 @@ impl<W: Write + Send> Sink for StreamRecorder<W> {
         self.push(snapshot);
     }
 
+    fn on_idle(&mut self) {
+        // Данных нет, но записанное раньше ждёт сброса по времени: без
+        // этого хвост перед простоем лежал бы в памяти до следующих
+        // данных (и терялся бы при `kill -9`).
+        if self.unflushed
+            && !self.closed
+            && self.error.is_none()
+            && self.last_flush.elapsed() >= self.options.flush_interval
+        {
+            let _ = self.flush();
+        }
+    }
+
+    fn on_sleep(&mut self) {
+        // Коллектор засыпает без таймера: следующего `on_idle` не будет
+        // до новых данных — сбросить хвост сейчас, не дожидаясь
+        // `flush_interval` (`Duration::MAX` — сброс по времени выключен
+        // явно: только по размеру и при закрытии).
+        if self.unflushed
+            && !self.closed
+            && self.error.is_none()
+            && self.options.flush_interval != Duration::MAX
+        {
+            let _ = self.flush();
+        }
+    }
+
     fn on_close(&mut self) {
         let _ = self.close();
     }
@@ -448,9 +480,10 @@ enum Ev {
     Frame(LocationId, FrameEvent),
     Plot(usize, usize),
     Annotation(usize),
-    /// Событие блокировки: вид записи, блокировка, экземпляр,
-    /// разделяемо, место захвата.
-    Lock(u8, LocationId, u32, bool, LocationId),
+    /// Событие блокировки: событие, блокировка, экземпляр.
+    Lock(LockOp, LocationId, u32),
+    /// «Отпущена» с флагом «конец потерян» (`LockHold::lost_end`).
+    LockLost(LocationId, u32),
 }
 
 /// [`save_capture`] с настройками записи.
@@ -516,36 +549,28 @@ pub fn save_capture_with(
         }
     }
     // Блокировки: ожидание (с местом) — раньше захвата того же момента.
-    let none = LocationId::from_raw(0);
     for track in capture.locks() {
         let key = track.key();
-        for wspan in track.waits() {
+        let lock = |op| Ev::Lock(op, key.lock, key.instance);
+        // Идущие ожидания — «ждёт» без «захвачена»: перечитанная история
+        // покажет их идущими.
+        for wspan in track.waits().iter().chain(track.ongoing_waits()) {
             let list = events.entry(wspan.thread_id).or_default();
-            let lock = |op| {
-                Ev::Lock(
-                    op,
-                    key.lock,
-                    key.instance,
-                    false,
-                    wspan.site.unwrap_or(none),
-                )
-            };
-            list.push((wspan.start_ns, lock(kind::LOCK_WAIT)));
-            if wspan.site.is_some() {
-                list.push((wspan.start_ns, lock(kind::LOCK_MARK)));
+            list.push((wspan.start_ns, lock(LockOp::Wait)));
+            if let Some(site) = wspan.site {
+                list.push((wspan.start_ns, lock(LockOp::Mark { site })));
             }
         }
         for h in track.holds() {
             let list = events.entry(h.thread_id).or_default();
-            list.push((
-                h.start_ns,
-                Ev::Lock(kind::LOCK_OBTAIN, key.lock, key.instance, h.shared, none),
-            ));
+            list.push((h.start_ns, lock(LockOp::Obtain { shared: h.shared })));
             if h.end_ns != crate::capture::OPEN {
-                list.push((
-                    h.end_ns,
-                    Ev::Lock(kind::LOCK_RELEASE, key.lock, key.instance, false, none),
-                ));
+                let release = if h.lost_end {
+                    Ev::LockLost(key.lock, key.instance)
+                } else {
+                    lock(LockOp::Release)
+                };
+                list.push((h.end_ns, release));
             }
         }
     }
@@ -781,10 +806,13 @@ fn emit_event<W: Write>(
                 .writer(w, rec)
                 .plot(tick, series.location(), value, counter);
         }
-        Ev::Lock(op, lock, instance, shared, site) => {
+        Ev::Lock(op, lock, instance) => {
+            blocks.writer(w, rec).lock(op, tick, lock, instance);
+        }
+        Ev::LockLost(lock, instance) => {
             blocks
                 .writer(w, rec)
-                .lock(op, tick, lock, instance, shared, site);
+                .lock_release_lost(tick, lock, instance);
         }
         Ev::Annotation(i) => {
             if let Some(a) = capture.annotations().get(i) {

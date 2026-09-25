@@ -1,10 +1,21 @@
 //! Кадры, графики и счётчики.
+//!
+//! Набор кадров и ряд — ячейка «своё или общее со снимком»
+//! ([`CowCell`]), как у дорожек: снимок истории
+//! ([`super::Capture::snapshot`]) делает данные общими без копии; набор
+//! или ряд, в который с прошлого снимка ничего не пришло, не копируется
+//! вовсе, а у остальных первое событие после снимка копирует только
+//! открытые части кусочных хранилищ (≤ 64 точек или отметок). Дальше
+//! приём пишет в свою часть напрямую — одна проверка на публикацию, а не
+//! `Arc::make_mut` на каждое событие.
 
 use std::ops::Range;
 
 use crate::location::LocationId;
 
 use super::TimeRange;
+use super::chunked::{ChunkSlice, ChunkedVec};
+use super::cow::CowCell;
 
 /// Набор кадров одного колсайта.
 ///
@@ -18,82 +29,82 @@ use super::TimeRange;
 /// набора игнорируются.
 #[derive(Clone, Debug)]
 pub struct FrameSet {
-    pub(crate) location: LocationId,
-    pub(crate) discontinuous: bool,
-    pub(crate) marks: Vec<u64>,
+    data: CowCell<FrameData>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FrameData {
+    location: LocationId,
+    discontinuous: bool,
+    marks: ChunkedVec<u64>,
     /// Поток, записавший отметку (параллельно `marks`).
-    pub(crate) mark_threads: Vec<u32>,
-    pub(crate) spans: Vec<(u64, u64)>,
+    mark_threads: ChunkedVec<u32>,
+    spans: ChunkedVec<(u64, u64)>,
     /// Поток, записавший начало кадра (параллельно `spans`).
-    pub(crate) span_threads: Vec<u32>,
+    span_threads: ChunkedVec<u32>,
     /// Начатый и ещё не законченный разрывный кадр: `(начало, поток)`.
-    pub(crate) open: Option<(u64, u32)>,
+    open: Option<(u64, u32)>,
     /// Кадров удалено с начала (для стабильных номеров кадров).
-    pub(crate) first_index: u64,
+    first_index: u64,
 }
 
 impl FrameSet {
     pub(crate) fn new(location: LocationId, discontinuous: bool) -> Self {
         Self {
-            location,
-            discontinuous,
-            marks: Vec::new(),
-            mark_threads: Vec::new(),
-            spans: Vec::new(),
-            span_threads: Vec::new(),
-            open: None,
-            first_index: 0,
+            data: CowCell::Own(FrameData {
+                location,
+                discontinuous,
+                ..FrameData::default()
+            }),
         }
+    }
+
+    /// На запись: общие со снимком данные становятся своими (копия
+    /// открытых частей, только если снимок ещё жив) — одна проверка на
+    /// публикацию.
+    #[inline]
+    fn data_mut(&mut self) -> &mut FrameData {
+        self.data.get_mut()
+    }
+
+    /// Сделать данные общими без копии (перед снимком).
+    pub(crate) fn share(&mut self) {
+        self.data.share();
     }
 
     pub(crate) fn push_mark(&mut self, t: u64, thread: u32) {
-        if self.discontinuous {
+        if self.data.discontinuous {
             return;
         }
-        match self.marks.last() {
-            Some(&last) if t < last => {
-                let at = self.marks.partition_point(|&m| m <= t);
-                self.marks.insert(at, t);
-                self.mark_threads.insert(at, thread);
-            }
-            _ => {
-                self.marks.push(t);
-                self.mark_threads.push(thread);
-            }
-        }
+        let d = self.data_mut();
+        // Отметка из прошлого (другой поток слит позже) — по месту.
+        let at = match d.marks.last() {
+            Some(&last) if t < last => d.marks.view().partition_point(|&m| m <= t),
+            _ => d.marks.len(),
+        };
+        d.marks.insert(at, t);
+        d.mark_threads.insert(at, thread);
     }
 
     pub(crate) fn push_start(&mut self, t: u64, thread: u32) {
-        if !self.discontinuous {
+        if !self.data.discontinuous {
             return;
         }
+        let d = self.data_mut();
         // Начало поверх незакрытого кадра закрывает его.
-        if let Some((start, th)) = self.open.take() {
-            self.push_span(start, t.max(start), th);
+        if let Some((start, th)) = d.open.take() {
+            d.push_span(start, t.max(start), th);
         }
-        self.open = Some((t, thread));
+        d.open = Some((t, thread));
     }
 
     pub(crate) fn push_end(&mut self, t: u64) {
-        if !self.discontinuous {
+        if !self.data.discontinuous || self.data.open.is_none() {
             return;
         }
-        if let Some((start, thread)) = self.open.take() {
-            self.push_span(start, t.max(start), thread);
-        }
-    }
-
-    fn push_span(&mut self, start: u64, end: u64, thread: u32) {
-        match self.spans.last() {
-            Some(&(last, _)) if start < last => {
-                let at = self.spans.partition_point(|s| s.0 <= start);
-                self.spans.insert(at, (start, end));
-                self.span_threads.insert(at, thread);
-            }
-            _ => {
-                self.spans.push((start, end));
-                self.span_threads.push(thread);
-            }
+        let d = self.data_mut();
+        if let Some((start, thread)) = d.open.take() {
+            d.push_span(start, t.max(start), thread);
         }
     }
 
@@ -101,45 +112,47 @@ impl FrameSet {
     #[inline]
     #[must_use]
     pub fn location(&self) -> LocationId {
-        self.location
+        self.data.location
     }
 
     /// Разрывный набор (`FrameStart`/`FrameEnd`).
     #[inline]
     #[must_use]
     pub fn is_discontinuous(&self) -> bool {
-        self.discontinuous
+        self.data.discontinuous
     }
 
-    /// Отметки непрерывного набора по времени (у разрывного — пусто).
+    /// Отметки непрерывного набора по времени (у разрывного — пусто); вид
+    /// на кусочное хранилище.
     #[inline]
     #[must_use]
-    pub fn marks(&self) -> &[u64] {
-        &self.marks
+    pub fn marks(&self) -> ChunkSlice<'_, u64> {
+        self.data.marks.view()
     }
 
-    /// Кадры разрывного набора `(начало, конец)` (у непрерывного — пусто).
+    /// Кадры разрывного набора `(начало, конец)` (у непрерывного — пусто);
+    /// вид на кусочное хранилище.
     #[inline]
     #[must_use]
-    pub fn spans(&self) -> &[(u64, u64)] {
-        &self.spans
+    pub fn spans(&self) -> ChunkSlice<'_, (u64, u64)> {
+        self.data.spans.view()
     }
 
     /// Начало незаконченного разрывного кадра.
     #[inline]
     #[must_use]
     pub fn open_frame(&self) -> Option<u64> {
-        self.open.map(|(t, _)| t)
+        self.data.open.map(|(t, _)| t)
     }
 
     /// Завершённых кадров.
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        if self.discontinuous {
-            self.spans.len()
+        if self.data.discontinuous {
+            self.data.spans.len()
         } else {
-            self.marks.len().saturating_sub(1)
+            self.data.marks.len().saturating_sub(1)
         }
     }
 
@@ -154,28 +167,28 @@ impl FrameSet {
     #[inline]
     #[must_use]
     pub fn frame_number(&self, i: usize) -> u64 {
-        self.first_index + i as u64
+        self.data.first_index + i as u64
     }
 
     /// Окно кадра `i`.
     #[must_use]
     pub fn frame(&self, i: usize) -> Option<TimeRange> {
-        if self.discontinuous {
-            let &(start, end) = self.spans.get(i)?;
+        if self.data.discontinuous {
+            let &(start, end) = self.data.spans.get(i)?;
             return Some(TimeRange::new(start, end));
         }
-        let start = *self.marks.get(i)?;
-        let end = *self.marks.get(i + 1)?;
+        let start = *self.data.marks.get(i)?;
+        let end = *self.data.marks.get(i + 1)?;
         Some(TimeRange::new(start, end))
     }
 
     /// Поток, записавший кадр `i` (отметку начала или `FrameStart`).
     #[must_use]
     pub fn frame_thread(&self, i: usize) -> Option<u32> {
-        if self.discontinuous {
-            self.span_threads.get(i).copied()
+        if self.data.discontinuous {
+            self.data.span_threads.get(i).copied()
         } else {
-            self.mark_threads.get(i).copied()
+            self.data.mark_threads.get(i).copied()
         }
     }
 
@@ -194,13 +207,15 @@ impl FrameSet {
     /// Кадр, содержащий момент `t`.
     #[must_use]
     pub fn index_at(&self, t: u64) -> Option<usize> {
-        if self.discontinuous {
-            let i = self.spans.partition_point(|s| s.0 <= t).checked_sub(1)?;
-            let (start, end) = self.spans[i];
+        if self.data.discontinuous {
+            let spans = self.spans();
+            let i = spans.partition_point(|s| s.0 <= t).checked_sub(1)?;
+            let (start, end) = spans[i];
             return (t < end || start == t).then_some(i);
         }
-        let i = self.marks.partition_point(|&m| m <= t).checked_sub(1)?;
-        (i + 1 < self.marks.len()).then_some(i)
+        let marks = self.marks();
+        let i = marks.partition_point(|&m| m <= t).checked_sub(1)?;
+        (i + 1 < marks.len()).then_some(i)
     }
 
     /// Кадры, пересекающие окно.
@@ -209,18 +224,17 @@ impl FrameSet {
         if self.is_empty() || range.is_empty() {
             return 0..0;
         }
-        if self.discontinuous {
+        if self.data.discontinuous {
+            let spans = self.spans();
             // Кадры не перекрываются: концы тоже отсортированы.
-            let from = self.spans.partition_point(|s| s.1 <= range.start_ns);
-            let to = self.spans.partition_point(|s| s.0 < range.end_ns);
+            let from = spans.partition_point(|s| s.1 <= range.start_ns);
+            let to = spans.partition_point(|s| s.0 < range.end_ns);
             return from..to.max(from);
         }
+        let marks = self.marks();
         // Кадр i пересекает окно, если marks[i+1] > start и marks[i] < end.
-        let from = self.marks[1..].partition_point(|&m| m <= range.start_ns);
-        let to = self
-            .marks
-            .partition_point(|&m| m < range.end_ns)
-            .min(self.len());
+        let from = marks.tail(1).partition_point(|&m| m <= range.start_ns);
+        let to = marks.partition_point(|&m| m < range.end_ns).min(self.len());
         from..to.max(from)
     }
 
@@ -240,37 +254,66 @@ impl FrameSet {
     /// События набора с потоками: `(время, поток, вид)`, вид 0 — отметка,
     /// 1 — начало, 2 — конец (для сохранения в поток).
     pub(crate) fn events(&self) -> Vec<(u64, u32, u8)> {
-        let mut out = Vec::with_capacity(self.marks.len() + self.spans.len() * 2 + 1);
-        for (&t, &th) in self.marks.iter().zip(&self.mark_threads) {
+        let d = &*self.data;
+        let mut out = Vec::with_capacity(d.marks.len() + d.spans.len() * 2 + 1);
+        for (&t, &th) in d.marks.view().iter().zip(d.mark_threads.view()) {
             out.push((t, th, 0));
         }
-        for (&(a, b), &th) in self.spans.iter().zip(&self.span_threads) {
+        for (&(a, b), &th) in d.spans.view().iter().zip(d.span_threads.view()) {
             out.push((a, th, 1));
             out.push((b, th, 2));
         }
-        if let Some((t, th)) = self.open {
+        if let Some((t, th)) = d.open {
             out.push((t, th, 1));
         }
         out
     }
 
     pub(crate) fn retain_since(&mut self, cut: u64) {
-        if self.discontinuous {
-            let k = self.spans.partition_point(|s| s.1 < cut);
+        if self.data.discontinuous {
+            let k = self.spans().partition_point(|s| s.1 < cut);
             if k > 0 {
-                self.spans.drain(..k);
-                self.span_threads.drain(..k);
-                self.first_index += k as u64;
+                let d = self.data_mut();
+                d.spans.drain_front(k);
+                d.span_threads.drain_front(k);
+                d.first_index += k as u64;
             }
             return;
         }
         // Оставляем отметку перед срезом: кадр, пересекающий срез, цел.
-        let k = self.marks.partition_point(|&m| m < cut).saturating_sub(1);
+        let k = self.marks().partition_point(|&m| m < cut).saturating_sub(1);
         if k > 0 {
-            self.marks.drain(..k);
-            self.mark_threads.drain(..k);
-            self.first_index += k as u64;
+            let d = self.data_mut();
+            d.marks.drain_front(k);
+            d.mark_threads.drain_front(k);
+            d.first_index += k as u64;
         }
+    }
+
+    /// Оценка занятой кучи, байт.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let d = &*self.data;
+        d.marks.heap_bytes()
+            + d.mark_threads.heap_bytes()
+            + d.spans.heap_bytes()
+            + d.span_threads.heap_bytes()
+    }
+
+    /// Те же данные, что у `other` (снимок их не копировал) — для тестов.
+    #[cfg(test)]
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        self.data.same_as(&other.data)
+    }
+}
+
+impl FrameData {
+    fn push_span(&mut self, start: u64, end: u64, thread: u32) {
+        let at = match self.spans.last() {
+            Some(&(last, _)) if start < last => self.spans.view().partition_point(|s| s.0 <= start),
+            _ => self.spans.len(),
+        };
+        self.spans.insert(at, (start, end));
+        self.span_threads.insert(at, thread);
     }
 }
 
@@ -286,160 +329,188 @@ pub enum SeriesKind {
 /// Ряд значений одного колсайта.
 #[derive(Clone, Debug)]
 pub struct Series {
-    pub(crate) location: LocationId,
-    pub(crate) kind: SeriesKind,
-    pub(crate) points: Vec<(u64, f64)>,
+    data: CowCell<SeriesData>,
+}
+
+#[derive(Clone, Debug)]
+struct SeriesData {
+    location: LocationId,
+    kind: SeriesKind,
+    points: ChunkedVec<(u64, f64)>,
     /// Поток, записавший точку (параллельно `points`).
-    pub(crate) threads: Vec<u32>,
-    pub(crate) min: f64,
-    pub(crate) max: f64,
+    threads: ChunkedVec<u32>,
+    min: f64,
+    max: f64,
     /// Сумма приростов счётчика.
-    pub(crate) total: f64,
+    total: f64,
     /// Накопленное значение перед первой хранимой точкой (после удаления
     /// старых точек счётчик продолжает с того же уровня).
-    pub(crate) total_before_first: f64,
+    total_before_first: f64,
+}
+
+impl Default for SeriesData {
+    fn default() -> Self {
+        Self {
+            location: LocationId::NONE,
+            kind: SeriesKind::Plot,
+            total: 0.0,
+            total_before_first: 0.0,
+            points: ChunkedVec::default(),
+            threads: ChunkedVec::default(),
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+        }
+    }
 }
 
 impl Series {
     pub(crate) fn new(location: LocationId, kind: SeriesKind) -> Self {
         Self {
-            location,
-            kind,
-            total: 0.0,
-            total_before_first: 0.0,
-            points: Vec::new(),
-            threads: Vec::new(),
-            min: f64::INFINITY,
-            max: f64::NEG_INFINITY,
+            data: CowCell::Own(SeriesData {
+                location,
+                kind,
+                ..SeriesData::default()
+            }),
         }
+    }
+
+    /// Сделать данные общими без копии (перед снимком).
+    pub(crate) fn share(&mut self) {
+        self.data.share();
     }
 
     pub(crate) fn push(&mut self, t: u64, v: f64, thread: u32) {
-        if self.kind == SeriesKind::Counter {
-            self.push_delta(t, if v.is_finite() { v } else { 0.0 }, thread);
+        let d = self.data.get_mut();
+        if d.kind == SeriesKind::Counter {
+            d.push_delta(t, if v.is_finite() { v } else { 0.0 }, thread);
             return;
         }
         if v.is_finite() {
-            self.min = self.min.min(v);
-            self.max = self.max.max(v);
+            d.min = d.min.min(v);
+            d.max = d.max.max(v);
         }
-        match self.points.last() {
-            Some(&(last, _)) if t < last => {
-                let at = self.points.partition_point(|p| p.0 <= t);
-                self.points.insert(at, (t, v));
-                self.threads.insert(at, thread);
-            }
-            _ => {
-                self.points.push((t, v));
-                self.threads.push(thread);
-            }
-        }
-    }
-
-    /// Прирост счётчика: точки хранят накопленное значение. Прирост из
-    /// прошлого (другой поток слит позже) сдвигает все последующие точки.
-    fn push_delta(&mut self, t: u64, delta: f64, thread: u32) {
-        let at = match self.points.last() {
-            Some(&(last, _)) if t < last => self.points.partition_point(|p| p.0 <= t),
-            _ => self.points.len(),
+        let at = match d.points.last() {
+            Some(&(last, _)) if t < last => d.points.view().partition_point(|p| p.0 <= t),
+            _ => d.points.len(),
         };
-        let before = at
-            .checked_sub(1)
-            .map_or(self.total_before_first, |i| self.points[i].1);
-        self.points.insert(at, (t, before + delta));
-        self.threads.insert(at, thread);
-        for p in &mut self.points[at + 1..] {
-            p.1 += delta;
-        }
-        self.total += delta;
-        for &(_, v) in &self.points[at..] {
-            self.min = self.min.min(v);
-            self.max = self.max.max(v);
-        }
+        d.points.insert(at, (t, v));
+        d.threads.insert(at, thread);
     }
 
     /// Колсайт.
     #[inline]
     #[must_use]
     pub fn location(&self) -> LocationId {
-        self.location
+        self.data.location
     }
 
     /// Вид.
     #[inline]
     #[must_use]
     pub fn kind(&self) -> SeriesKind {
-        self.kind
+        self.data.kind
     }
 
-    /// Точки `(время, значение)` по времени.
+    /// Точки `(время, значение)` по времени; вид на кусочное хранилище.
     #[inline]
     #[must_use]
-    pub fn points(&self) -> &[(u64, f64)] {
-        &self.points
+    pub fn points(&self) -> ChunkSlice<'_, (u64, f64)> {
+        self.data.points.view()
     }
 
     /// Поток ОС, записавший точку `i` (`stream_id`).
     #[inline]
     #[must_use]
     pub fn thread_of(&self, i: usize) -> Option<u32> {
-        self.threads.get(i).copied()
+        self.data.threads.get(i).copied()
     }
 
     /// Точки в окне плюс по одной соседней с каждой стороны (чтобы линия
     /// доходила до краёв).
     #[must_use]
-    pub fn points_in(&self, range: TimeRange) -> &[(u64, f64)] {
-        let from = self
-            .points
+    pub fn points_in(&self, range: TimeRange) -> ChunkSlice<'_, (u64, f64)> {
+        let points = self.points();
+        let from = points
             .partition_point(|p| p.0 < range.start_ns)
             .saturating_sub(1);
-        let to = (self.points.partition_point(|p| p.0 < range.end_ns) + 1).min(self.points.len());
-        &self.points[from..to.max(from)]
+        let to = (points.partition_point(|p| p.0 < range.end_ns) + 1).min(points.len());
+        points.slice(from..to.max(from))
     }
 
     /// Диапазон конечных значений за всю историю, `None` — нет точек.
     #[must_use]
     pub fn value_range(&self) -> Option<(f64, f64)> {
-        (self.min <= self.max).then_some((self.min, self.max))
+        let d = &*self.data;
+        (d.min <= d.max).then_some((d.min, d.max))
     }
 
     pub(crate) fn retain_since(&mut self, cut: u64) {
-        let k = self.points.partition_point(|p| p.0 < cut).saturating_sub(1);
+        let k = self
+            .points()
+            .partition_point(|p| p.0 < cut)
+            .saturating_sub(1);
         if k > 0 {
-            self.total_before_first = self.points[k - 1].1;
-            self.points.drain(..k);
-            self.threads.drain(..k);
+            let d = self.data.get_mut();
+            d.total_before_first = d.points.get(k - 1).map_or(d.total_before_first, |p| p.1);
+            d.points.drain_front(k);
+            d.threads.drain_front(k);
         }
     }
 
     /// Прирост точки `i` счётчика (для экспорта); для графика — значение.
     #[must_use]
     pub fn delta(&self, i: usize) -> f64 {
-        let v = self.points.get(i).map_or(0.0, |p| p.1);
-        if self.kind == SeriesKind::Counter {
+        let d = &*self.data;
+        let v = d.points.get(i).map_or(0.0, |p| p.1);
+        if d.kind == SeriesKind::Counter {
             v - i
                 .checked_sub(1)
-                .map_or(self.total_before_first, |j| self.points[j].1)
+                .and_then(|j| d.points.get(j))
+                .map_or(d.total_before_first, |p| p.1)
         } else {
             v
         }
     }
-}
 
-impl FrameSet {
     /// Оценка занятой кучи, байт.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.marks.capacity() * 8
-            + self.mark_threads.capacity() * 4
-            + self.spans.capacity() * 16
-            + self.span_threads.capacity() * 4
+        self.data.points.heap_bytes() + self.data.threads.heap_bytes()
+    }
+
+    /// Те же данные, что у `other` (снимок их не копировал) — для тестов.
+    #[cfg(test)]
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        self.data.same_as(&other.data)
     }
 }
 
-impl Series {
-    /// Оценка занятой кучи, байт.
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.points.capacity() * 16 + self.threads.capacity() * 4
+impl SeriesData {
+    /// Прирост счётчика: точки хранят накопленное значение. Прирост из
+    /// прошлого (другой поток слит позже) сдвигает все последующие точки
+    /// (обычно их немного — копируется только их кусок).
+    fn push_delta(&mut self, t: u64, delta: f64, thread: u32) {
+        let at = match self.points.last() {
+            Some(&(last, _)) if t < last => self.points.view().partition_point(|p| p.0 <= t),
+            _ => self.points.len(),
+        };
+        let before = at
+            .checked_sub(1)
+            .and_then(|i| self.points.get(i))
+            .map_or(self.total_before_first, |p| p.1);
+        let v = before + delta;
+        self.points.insert(at, (t, v));
+        self.threads.insert(at, thread);
+        self.min = self.min.min(v);
+        self.max = self.max.max(v);
+        let (mut min, mut max) = (self.min, self.max);
+        self.points.update_while(at + 1, |_, &(pt, pv)| {
+            let v = pv + delta;
+            min = min.min(v);
+            max = max.max(v);
+            Some((pt, v))
+        });
+        self.min = min;
+        self.max = max;
+        self.total += delta;
     }
 }

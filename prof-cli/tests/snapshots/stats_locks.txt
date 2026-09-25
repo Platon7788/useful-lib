@@ -1,0 +1,11 @@
+locks.prof: 2 zones, 2 threads, whole capture, sorted by self
+
+  name  count    total     self    self%     mean      p50      p95      p99      max
+  work      2  18.9 us  18.9 us  100.0 %  9.47 us  8.96 us  9.98 us  9.98 us  10.0 us
+
+locks: 3 instance(s) of 2 lock(s); 5 acquisitions (1 shared), 1 contended (20.0 %); wait 1.60 us total, 1.60 us max; held 6.80 us total, 4.00 us max; 1 hold(s) with lost end
+
+locks (top 2 of 2 by wait)
+  name    inst  acq  contended   cont%     wait  max wait     held  max hold  top wait site
+  assets     1    2          1  50.0 %  1.60 us   1.60 us  2.50 us   2.00 us  load_site
+  cache      2    3          0   0.0 %     0 ns      0 ns  4.30 us   4.00 us  -

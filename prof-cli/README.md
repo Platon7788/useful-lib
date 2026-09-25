@@ -17,8 +17,8 @@ cargo install --path prof-cli        # or: cargo run -p prof-cli -- <command>
 
 | Command | What it prints |
 |---|---|
-| `prof info <file>` | header (app, system, clock), zone pair cost and instrumentation overhead, zones/threads/callsites, integrity (drops, gaps, lost blocks), recording restrictions (`min_zone_ns`, on-demand, auto-mute, callsites off/sampled, filtered zones — only when present), frame sets, per-thread utilization |
-| `prof stats <file> [--top N] [--thread] [--sort self\|total\|count\|mean\|p95\|max] [--range A..B] [--frame SET]` | per-callsite table: count, total, self, self %, mean, p50/p95/p99, max, calls per frame; `--thread` — one table per thread; `--range` — window in ms from the capture start |
+| `prof info <file>` | header (app, system, clock), zone pair cost and instrumentation overhead, zones/threads/callsites, integrity (drops, gaps, lost blocks), recording restrictions (`min_zone_ns`, on-demand, auto-mute, callsites off/sampled, filtered zones — only when present), frame sets, per-thread utilization; `prof_core::sync` locks — only when the capture has them: instances and names, acquisitions (shared), contention, total/max wait and hold, holds with a lost end, top 5 locks by wait |
+| `prof stats <file> [--top N] [--thread] [--sort self\|total\|count\|mean\|p95\|max] [--range A..B] [--frame SET]` | per-callsite table: count, total, self, self %, mean, p50/p95/p99, max, calls per frame; `--thread` — one table per thread; `--range` — window in ms from the capture start; when the capture has locks — the same lock summary and the top `N` locks by wait for the window |
 | `prof hitches <file> [--frame SET] [--budget-ms X] [--k 2] [--window 120] [--top N] [--culprits N]` | frame distribution (mean, median, p95/p99, max, jitter), hitches (frame > budget **or** > k × rolling median) with culprits: callsites whose self time exceeds their median over normal frames |
 | `prof find <file> <name> [--contains] [--thread ID] [--group thread\|parent\|text\|callsite] [--top N]` | all instances of a zone: exact summary, log histogram, groups, longest instances (thread, depth, start) |
 | `prof diff <base> <new> [--top N] [--all] [--rel 0.10] [--min-abs-us 1] [--sigma 3] [--metric auto\|frame\|call] [--fail-on-regression]` | frame distribution before/after, significant regressions and improvements per callsite (Δ, relative Δ, z-score) |
@@ -26,8 +26,10 @@ cargo install --path prof-cli        # or: cargo run -p prof-cli -- <command>
 | `prof export-chrome <file> <out.json>` (= `prof export <file> --chrome <out.json>`) | Chrome Trace Event JSON (Perfetto, `chrome://tracing`): zones, messages, frames, plots |
 
 Every command except `export` accepts `--json` (`check`: `--format json`)
-for machine-readable output. Tables use ASCII units (`ns`, `us`, `ms`,
-`s`).
+for machine-readable output. `info --json` and `stats --json` add a `locks`
+object (totals and `top` with per-lock acquisition sites, waiters and
+blockers) only when the capture has locks. Tables use ASCII units (`ns`,
+`us`, `ms`, `s`).
 
 **Exit codes:** `0` — success; `1` — `check` found an `Error` (or
 `diff --fail-on-regression` found a significant regression); `2` — the
@@ -109,8 +111,9 @@ noisy_ratio = 4           # p99/p50 >= 4 = "noisy" callsite (Info)
 
 [alloc]                   # reserved (prof-alloc): parsed, reported as "not evaluated"
 per_frame_max = 200
-[lock."assets"]           # reserved (lock tracking)
-wait_total_pct = 1
+[lock."assets"]           # prof_core::sync lock by name (Mutex::named)
+wait_total_pct = 1        # a thread waits >= 1 % of its lifetime (Error above)
+max_hold_us = 2000        # any hold longer than 2 ms (Error above)
 ```
 
 ## Rules
@@ -127,10 +130,20 @@ wait_total_pct = 1
 | `overhead.instrumentation` | Warn / Error over `overhead.max_pct` | a callsite whose instrumentation (calls × calibrated pair cost) is a large share of its parent, or whose mean is within 5× the pair cost |
 | `thread.idle_main` | Info / Error over `thread.max_idle_main_pct` | the main thread is not under a top-level zone for a large share of frame time |
 | `zone.noisy` | Info | long tail (p99 ≫ p50) on a callsite with a noticeable share of time |
-| `alloc.*`, `lock.*`, `thread.starved` | Info | reserved: a budget is configured but the data (prof-alloc, lock tracking, prof-sys) does not exist yet |
+| `lock.hotspot` | Warn over 5 % / Error over `lock."name".wait_total_pct` | a thread waits for a `prof_core::sync` lock for a large share of **its own lifetime** in the capture (first to last event of the thread); lists acquisition sites, holders and the worst wait. Also Warn: a lock budget names no lock in the capture, or has an invalid threshold |
+| `lock.long_hold` | Warn over 16 ms / Error over `lock."name".max_hold_us` | without a budget — the longest hold **somebody waited for** is longer than a frame; with a budget — any hold over it |
+| `alloc.*`, `thread.starved` | Info | reserved: a budget is configured but the data (prof-alloc, prof-sys) does not exist yet |
 
 ## How the numbers are computed
 
+- **Locks** (`info`, `stats`): `prof_core::analysis::lock_report` grouped
+  by lock name (creation callsite). Acquisitions are the ones made in the
+  window (contended — those that waited first); wait time is
+  summed over waiting threads; hold time is the time *somebody* held the
+  lock (overlapping `RwLock` readers are not double-counted), summed over
+  names; maxima are whole intervals. A hold with a **lost end** was closed
+  by lost events or by its thread exiting without releasing — its end is
+  the thread's last known moment.
 - **Percentiles** in `stats` come from the per-callsite log histogram kept
   at ingest (16 buckets per octave, ≤ 3.125 % error); `find`, `hitches` and
   zone budgets use exact values.

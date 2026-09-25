@@ -45,7 +45,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt::{self, Display, Write as _};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -53,9 +53,10 @@ use std::time::{Duration, Instant};
 use crate::clock::{Clock, ClockSource};
 use crate::control::{self, AutoMute, CallsiteState, ControlRecord, MutedCallsite, StateReason};
 use crate::format::{
-    BlockWriter, ClockKind, Level, MAX_ARG_BYTES, MAX_BLOCK_BYTES, MAX_MESSAGE_BYTES, PlotDef,
-    StreamInfo, ZoneValue, wire_color,
+    BlockWriter, ClockKind, Level, LockOp, MAX_ARG_BYTES, MAX_BLOCK_BYTES, MAX_MESSAGE_BYTES,
+    PlotDef, StreamInfo, ZoneValue, wire_color,
 };
+use crate::gate::{self, Gate, GateLock, Sleep};
 use crate::location::{self, Location, LocationId, LocationSlot};
 use crate::raw::{self, Transcoder};
 use crate::ring::{Budget, RingReader, RingWriter, ThreadRing};
@@ -101,11 +102,15 @@ pub const DEFAULT_RING_BYTES: usize = 256 << 10;
 pub const MIN_RING_BYTES: usize = 32 << 10;
 /// Глобальный бюджет памяти по умолчанию (кольца + бэклог синков).
 pub const DEFAULT_MEMORY_BUDGET: usize = 64 << 20;
-/// Интервал фонового коллектора по умолчанию (адаптивно до 10 мс в
-/// простое).
+/// Интервал фонового коллектора по умолчанию, пока идут данные (в простое
+/// коллектор спит без таймера).
 pub const DEFAULT_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
-/// Максимальный интервал фонового коллектора в простое.
-const MAX_DRAIN_INTERVAL: Duration = Duration::from_millis(10);
+/// Интервал опроса там, где уснуть без таймера нельзя (нет системного
+/// асимметричного барьера, см. `prof_fast::barrier`).
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Пустых сливов подряд, после которых коллектор засыпает: пустой и
+/// контрольный (данные, пришедшие через интервал, не будят поток).
+const EMPTY_DRAINS_BEFORE_SLEEP: u32 = 2;
 /// Слив больше этого — коллектор не спит (плотный поток данных).
 const HEAVY_DRAIN_BYTES: usize = 64 << 10;
 /// Период `ClockCalib` в системном потоке.
@@ -250,8 +255,8 @@ impl ProfilerBuilder {
         self.collector_interval(DEFAULT_DRAIN_INTERVAL)
     }
 
-    /// Фоновый коллектор с интервалом `interval` (в простое — реже, до
-    /// 10 мс).
+    /// Фоновый коллектор с интервалом `interval`, пока идут данные; в
+    /// простое он спит без таймера до первой записи.
     pub fn collector_interval(mut self, interval: Duration) -> Self {
         self.config.collector_interval = Some(interval);
         self
@@ -332,20 +337,24 @@ pub struct RecorderStats {
     pub muted_callsites: usize,
     /// Установленный профайлер пишет быстрым путём `prof-fast`.
     pub fast_path: bool,
-    /// Пробуждений фонового коллектора за жизнь профайлера. При
-    /// выключенной записи он запаркован и не просыпается вовсе.
+    /// Пробуждений фонового коллектора за жизнь профайлера. В простое
+    /// (включена запись или нет) он спит без таймера: будит первая запись
+    /// после сна.
     pub collector_wakeups: u64,
 }
 
 static NEXT_PROFILER: AtomicU64 = AtomicU64::new(1);
 static NEXT_THREAD: AtomicU32 = AtomicU32::new(1);
 
-/// Быстрый флаг макросов на своей кэш-линии: читают все потоки на каждом
-/// колсайте, пишут только `set_enabled`/`install`/синки в режиме «по
-/// требованию».
+/// Быстрое слово макросов на своей кэш-линии: зеркало слова состояния
+/// установленного профайлера ([`crate::gate`]: «включено» и «коллектор
+/// спит»). Читают все потоки на каждом колсайте (`is_armed` — бит
+/// «включено») и после каждой записи быстрого пути (слово целиком против
+/// `gate::ON`); пишут только под замком ворот (`set_enabled`, `install`,
+/// синки «по требованию», сон и пробуждение коллектора).
 #[repr(align(64))]
-struct Armed(AtomicBool);
-static ARMED: Armed = Armed(AtomicBool::new(false));
+struct Armed(AtomicU8);
+static ARMED: Armed = Armed(AtomicU8::new(0));
 /// Установленный профайлер пишет быстрым путём (фича `fast`): макросам не
 /// нужно разыменовывать профайлер, чтобы это узнать.
 #[cfg(all(feature = "fast", not(loom)))]
@@ -358,9 +367,9 @@ static GLOBAL: OnceLock<Profiler> = OnceLock::new();
 #[derive(Debug)]
 struct Hot {
     id: u64,
-    /// Действующее включение: запрошено и (не «по требованию» или есть
-    /// синк).
-    enabled: AtomicBool,
+    /// Слово состояния ([`crate::gate`]): действующее включение (запрошено
+    /// и — не «по требованию» или есть синк) и «потребитель спит».
+    gate: Gate,
     clock: Clock,
     /// Этот профайлер пишет быстрым путём (установлен, фича `fast`).
     fast: AtomicBool,
@@ -423,13 +432,37 @@ struct Shared {
     /// Синков сейчас (для режима «по требованию» без блокировки синков).
     sink_count: AtomicUsize,
     collector: Mutex<Option<CollectorThread>>,
+    /// Поколение фонового коллектора: растёт при каждом запуске потока
+    /// (аренда помнит поколение и не трогает чужой поток).
+    collector_gen: AtomicU64,
+    /// Замок ворот сна ([`crate::gate`]).
+    gate_lock: GateLock,
+    /// Обработчики «данные появились» синхронных потребителей (без
+    /// фонового коллектора, [`crate::Collector::set_on_data`]).
+    wakers: Mutex<Vec<DataWaker>>,
+    /// Поток, записи которого не будят ни один обработчик (0 — нет):
+    /// проверка на холодном пути без блокировки.
+    waker_ignore: AtomicU32,
+    next_waker: AtomicU64,
+}
+
+/// Обработчик «данные появились».
+pub(crate) type DataHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Обработчик синхронного потребителя.
+struct DataWaker {
+    id: u64,
+    hook: DataHook,
+    /// Записи этого потока (`current_thread_id`) обработчик не будят —
+    /// поток UI, который сам профилирует свой кадр (0 — нет).
+    ignore: u32,
 }
 
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Shared")
             .field("id", &self.hot.id)
-            .field("enabled", &self.hot.enabled)
+            .field("gate", &self.hot.gate)
             .field("clock", &self.hot.clock)
             .field("budget", &self.budget)
             .finish_non_exhaustive()
@@ -485,6 +518,27 @@ struct SinkSet {
 struct CollectorThread {
     stop: Arc<AtomicBool>,
     handle: JoinHandle<()>,
+    /// Поколение потока ([`Shared::collector_gen`]).
+    generation: u64,
+    /// Запущен явно ([`Profiler::start_collector`], настройка): живёт до
+    /// [`Profiler::stop_collector`], аренды его не останавливают.
+    explicit: bool,
+    /// Неявных пользователей ([`crate::LiveCollector`]): последний
+    /// ушедший останавливает поток, если он не запущен явно.
+    leases: usize,
+}
+
+impl CollectorThread {
+    /// Остановить поток и дождаться последнего слива. Сам себя поток не
+    /// ждёт (остановка из синка на потоке коллектора): он выйдет, увидев
+    /// `stop`.
+    fn join(self) {
+        self.stop.store(true, Ordering::Release);
+        self.handle.thread().unpark();
+        if self.handle.thread().id() != std::thread::current().id() {
+            let _ = self.handle.join();
+        }
+    }
 }
 
 /// Инструментирующий профайлер: дешёвый клонируемый дескриптор.
@@ -559,7 +613,7 @@ impl Profiler {
                 hot: Hot {
                     id: NEXT_PROFILER.fetch_add(1, Ordering::Relaxed),
                     // Без синков «по требованию» не пишет.
-                    enabled: AtomicBool::new(config.enabled && !config.on_demand),
+                    gate: Gate::new(config.enabled && !config.on_demand),
                     clock,
                     fast: AtomicBool::new(false),
                 },
@@ -602,6 +656,11 @@ impl Profiler {
                 }),
                 sink_count: AtomicUsize::new(0),
                 collector: Mutex::new(None),
+                collector_gen: AtomicU64::new(0),
+                gate_lock: GateLock::new(),
+                wakers: Mutex::new(Vec::new()),
+                waker_ignore: AtomicU32::new(0),
+                next_waker: AtomicU64::new(1),
             }),
         };
         if let Some(interval) = config.collector_interval {
@@ -644,7 +703,7 @@ impl Profiler {
     #[inline]
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        self.shared.hot.enabled.load(Ordering::Relaxed)
+        self.shared.hot.gate.is_enabled()
     }
 
     /// Запрошена ли запись ([`Profiler::set_enabled`]), независимо от
@@ -937,7 +996,10 @@ impl Profiler {
             Some(depth)
         });
         match depth {
-            Some(depth) => Guard::safe(self, depth),
+            Some(depth) => {
+                self.shared.after_write();
+                Guard::safe(self, depth)
+            }
             None => Guard::disabled(),
         }
     }
@@ -973,6 +1035,9 @@ impl Profiler {
             b.set_depth(depth + 1);
             Some(depth)
         });
+        if depth.is_some() {
+            self.shared.after_write();
+        }
         match depth {
             Some(depth) if fast => Guard::fast(depth),
             Some(depth) => Guard::safe(self, depth),
@@ -993,6 +1058,7 @@ impl Profiler {
                 self.bind_fast();
             }
             fast::zone_end(depth);
+            self.shared.after_write();
             return;
         }
         let clock = &self.shared.hot.clock;
@@ -1018,6 +1084,10 @@ impl Profiler {
             b.depth = depth;
             Some(())
         });
+        // Конец записан (или отброшен): спящий коллектор будит первая
+        // запись после сна — одна `Relaxed`-загрузка слова состояния с той
+        // же строки кэша, что и часы (см. `crate::gate`).
+        self.shared.after_write();
     }
 
     /// Дописать текст к самой внутренней открытой зоне этого потока
@@ -1065,6 +1135,7 @@ impl Profiler {
             )
             .then_some(())
         });
+        self.shared.after_write();
     }
 
     fn zone_value_at(&self, depth: Option<u16>, value: ZoneValue) {
@@ -1090,6 +1161,7 @@ impl Profiler {
             )
             .then_some(())
         });
+        self.shared.after_write();
     }
 
     fn zone_color_at(&self, depth: Option<u16>, rgb: u32) {
@@ -1110,6 +1182,7 @@ impl Profiler {
             )
             .then_some(())
         });
+        self.shared.after_write();
     }
 
     // ── Отметки ─────────────────────────────────────────────────────────
@@ -1124,6 +1197,7 @@ impl Profiler {
         if self.fast_route() {
             let time = clock.now();
             self.fast_write(&[raw::header(kind, 1, 0, id.raw()), time], time);
+            self.shared.after_write();
             return;
         }
         with_binding(self, |b| {
@@ -1131,6 +1205,7 @@ impl Profiler {
             b.push2(raw::header(kind, 1, 0, id.raw()), time, time)
                 .then_some(())
         });
+        self.shared.after_write();
     }
 
     /// Отметка кадра набора `id` (главный цикл, проход анализа…) — на
@@ -1162,27 +1237,32 @@ impl Profiler {
         }
     }
 
-    /// Событие блокировки (`prof_core::sync`): `op` — вид записи формата
-    /// (`format::kind::LOCK_*`). Колсайт блокировки «выкл» — не пишется.
-    pub(crate) fn lock_event(
-        &self,
-        op: u8,
-        lock: LocationId,
-        instance: u32,
-        shared: bool,
-        site: LocationId,
-    ) {
-        if !self.is_enabled() || control::raw_state(lock) == 1 {
-            return;
-        }
-        let aux = u16::from(op) | if shared { 0x100 } else { 0 };
-        let packed = u64::from(instance) | (u64::from(site.raw()) << 32);
+    /// Писать ли события блокировки `lock`: запись включена и колсайт не
+    /// «выкл». Решение принимает захват; «ждёт», «захвачена» и «отпущена»
+    /// записанного захвата пишутся потом без проверки
+    /// ([`Profiler::lock_event`]), иначе пауза посреди удержания оставила
+    /// бы его открытым навсегда.
+    pub(crate) fn lock_traced(&self, lock: LocationId) -> bool {
+        self.is_enabled() && control::raw_state(lock) != 1
+    }
+
+    /// Событие блокировки (`prof_core::sync`) — без проверки включения
+    /// (см. [`Profiler::lock_traced`]).
+    pub(crate) fn lock_event(&self, op: LockOp, lock: LocationId, instance: u32) {
+        let (shared, site) = match op {
+            LockOp::Obtain { shared } => (shared, 0),
+            LockOp::Mark { site } => (false, site.raw()),
+            LockOp::Wait | LockOp::Release => (false, 0),
+        };
+        let aux = u16::from(op.kind()) | if shared { 0x100 } else { 0 };
+        let packed = u64::from(instance) | (u64::from(site) << 32);
         let clock = &self.shared.hot.clock;
         #[cfg(all(feature = "fast", not(loom)))]
         if self.fast_route() {
             let time = clock.now();
             let words = [raw::header(raw::LOCK, 2, aux, lock.raw()), time, packed];
             self.fast_write(&words, time);
+            self.shared.after_write();
             return;
         }
         with_binding(self, |b| {
@@ -1194,6 +1274,10 @@ impl Profiler {
             )
             .then_some(())
         });
+        // Событие блокировки пишется и при выключенной записи (конец
+        // удержания, начатого до выключения): спящий коллектор будит та же
+        // проверка слова, что у конца зоны.
+        self.shared.after_write();
     }
 
     /// Отсчёт графика — на текущем потоке ОС.
@@ -1220,6 +1304,7 @@ impl Profiler {
             let time = clock.now();
             let words = [raw::header(kind, 2, 0, id.raw()), time, value.to_bits()];
             self.fast_write(&words, time);
+            self.shared.after_write();
             return;
         }
         with_binding(self, |b| {
@@ -1231,6 +1316,7 @@ impl Profiler {
             )
             .then_some(())
         });
+        self.shared.after_write();
     }
 
     /// Текстовое сообщение. Форматируется только при включённой записи,
@@ -1265,6 +1351,7 @@ impl Profiler {
             )
             .then_some(())
         });
+        self.shared.after_write();
     }
 
     /// Программная аннотация интервала `[from_ticks, to_ticks]` (тики —
@@ -1286,6 +1373,7 @@ impl Profiler {
             )
             .then_some(())
         });
+        self.shared.after_write();
     }
 
     // ── Расширения ──────────────────────────────────────────────────────
@@ -1307,11 +1395,13 @@ impl Profiler {
             return false;
         }
         let clock = &self.shared.hot.clock;
-        with_lane!(self, |b| {
+        let written = with_lane!(self, |b| {
             let time = clock.now();
             push_ext(b, u16::from(wire_kind), u32::from(timed), time, payload).then_some(())
         })
-        .is_some()
+        .is_some();
+        self.shared.after_write();
+        written
     }
 
     // ── Синки и коллектор ───────────────────────────────────────────────
@@ -1378,15 +1468,67 @@ impl Profiler {
         Ok(self.add_sink(Box::new(recorder)))
     }
 
-    /// Запустить фоновый коллектор `prof-collector` (сливает каждые
-    /// `interval`, в простое реже — до 10 мс). `false` — уже запущен или
-    /// поток не создался.
+    /// Запустить фоновый коллектор `prof-collector`: пока идут данные,
+    /// сливает каждые `interval`; в простое спит без таймера, будит его
+    /// первая запись после сна ([`crate::gate`]). `false` — уже запущен
+    /// или поток не создался.
     #[allow(clippy::must_use_candidate)]
     pub fn start_collector(&self, interval: Duration) -> bool {
         let mut slot = lock(&self.shared.collector);
-        if slot.is_some() {
+        if let Some(thread) = slot.as_mut() {
+            // Уже запущен (возможно, неявно — арендой): теперь он явный и
+            // переживёт своих арендаторов.
+            thread.explicit = true;
             return false;
         }
+        self.spawn_collector(&mut slot, interval, true, 0).is_some()
+    }
+
+    /// Арендовать фоновый коллектор: запустить (`interval`), если его
+    /// нет. Поток живёт, пока есть аренды или он запущен явно. Возвращает
+    /// поколение арендованного потока — его отдают в
+    /// [`Profiler::release_collector`]. `None` — поток не создался (аренды
+    /// нет).
+    pub(crate) fn lease_collector(&self, interval: Duration) -> Option<u64> {
+        let mut slot = lock(&self.shared.collector);
+        if let Some(thread) = slot.as_mut() {
+            thread.leases += 1;
+            return Some(thread.generation);
+        }
+        self.spawn_collector(&mut slot, interval, false, 1)
+    }
+
+    /// Вернуть аренду поколения `generation`: последняя аренда неявно
+    /// запущенного коллектора останавливает его (последний слив — как у
+    /// [`Profiler::stop_collector`]). Поток другого поколения (прежний
+    /// уже остановлен и запущен новый) аренду не знает — не трогаем.
+    pub(crate) fn release_collector(&self, generation: u64) {
+        let thread = {
+            let mut slot = lock(&self.shared.collector);
+            match slot.as_mut() {
+                Some(t) if t.generation == generation => {
+                    t.leases = t.leases.saturating_sub(1);
+                    if t.leases == 0 && !t.explicit {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(thread) = thread {
+            thread.join();
+        }
+    }
+
+    fn spawn_collector(
+        &self,
+        slot: &mut Option<CollectorThread>,
+        interval: Duration,
+        explicit: bool,
+        leases: usize,
+    ) -> Option<u64> {
         let weak = Arc::downgrade(&self.shared);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_in = Arc::clone(&stop);
@@ -1396,20 +1538,37 @@ impl Profiler {
             .spawn(move || collector_loop(&weak, &stop_in, interval));
         match spawned {
             Ok(handle) => {
-                *slot = Some(CollectorThread { stop, handle });
-                true
+                let generation = self.shared.collector_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                *slot = Some(CollectorThread {
+                    stop,
+                    handle,
+                    generation,
+                    explicit,
+                    leases,
+                });
+                Some(generation)
             }
-            Err(_) => false,
+            Err(_) => None,
         }
     }
 
-    /// Остановить фоновый коллектор (дожидается последнего слива).
+    /// Остановить фоновый коллектор, запущенный явно (дожидается
+    /// последнего слива). Арендованный ([`crate::LiveCollector`]) поток
+    /// продолжает работать на арендаторов — снимается только отметка
+    /// «явный»; остановит его уход последнего арендатора.
     pub fn stop_collector(&self) {
-        let thread = lock(&self.shared.collector).take();
+        let thread = {
+            let mut slot = lock(&self.shared.collector);
+            match slot.as_mut() {
+                Some(t) if t.leases > 0 => {
+                    t.explicit = false;
+                    None
+                }
+                _ => slot.take(),
+            }
+        };
         if let Some(thread) = thread {
-            thread.stop.store(true, Ordering::Release);
-            thread.handle.thread().unpark();
-            let _ = thread.handle.join();
+            thread.join();
         }
     }
 
@@ -1419,7 +1578,8 @@ impl Profiler {
         lock(&self.shared.collector).is_some()
     }
 
-    /// Остановить коллектор, слить всё и закрыть все синки (файлы
+    /// Остановить коллектор (как [`Profiler::stop_collector`]: арендованный
+    /// поток остаётся арендаторам), слить всё и закрыть все синки (файлы
     /// получают индекс и футер). Запись дальше возможна — нужен новый
     /// синк. Установленный профайлер живёт до конца процесса: зовите
     /// `shutdown` перед выходом, чтобы файл был полным.
@@ -1435,6 +1595,38 @@ impl Profiler {
         for mut slot in slots {
             slot.sink.on_close();
         }
+    }
+
+    // ── Потребители без фонового коллектора ─────────────────────────────
+
+    /// Зарегистрировать обработчик «данные появились» синхронного
+    /// потребителя (без фонового коллектора; [`crate::Collector`]). Зовётся
+    /// из холодного пути писателя — первой записи после того, как
+    /// потребитель уснул ([`Profiler::try_sleep`]), — не чаще раза на
+    /// период простоя. Записи потока `ignore` (`current_thread_id`, 0 —
+    /// нет) обработчик не будят. Возвращает номер для
+    /// [`Profiler::remove_data_waker`].
+    pub(crate) fn add_data_waker(&self, hook: DataHook, ignore: u32) -> u64 {
+        let id = self.shared.next_waker.fetch_add(1, Ordering::Relaxed);
+        let mut wakers = lock(&self.shared.wakers);
+        wakers.push(DataWaker { id, hook, ignore });
+        self.shared.update_waker_ignore(&wakers);
+        id
+    }
+
+    /// Снять обработчик [`Profiler::add_data_waker`].
+    pub(crate) fn remove_data_waker(&self, id: u64) {
+        let mut wakers = lock(&self.shared.wakers);
+        wakers.retain(|w| w.id != id);
+        self.shared.update_waker_ignore(&wakers);
+    }
+
+    /// Синхронный потребитель (без фонового коллектора) слил всё и
+    /// засыпает: поставить «спит» ([`crate::gate`]). Первая запись после
+    /// этого зовёт обработчики [`Profiler::add_data_waker`]. При переходе в
+    /// сон синки получают `Sink::on_sleep`.
+    pub(crate) fn try_sleep(&self) -> Sleep {
+        self.shared.try_sleep()
     }
 
     // ── Слив ────────────────────────────────────────────────────────────
@@ -1494,7 +1686,10 @@ impl Profiler {
             .try_with(|local| {
                 let mut local = local.try_borrow_mut().ok()?;
                 let at = local.bindings.iter().position(|b| b.id == id)?;
-                let b = local.bindings.remove(at);
+                let mut b = local.bindings.remove(at);
+                // Кольцо переходит полосе `prof-fast` открытым — будить
+                // коллектор незачем.
+                b.exit.armed = false;
                 Some((b.entry, b.writer.into_ring(), b.depth))
             })
             .ok()
@@ -1507,12 +1702,21 @@ impl Profiler {
                 (entry, ring, 0)
             }
         };
-        let Some(producer) = ring.fast_producer() else {
+        let Some(mut producer) = ring.fast_producer() else {
             // Раскладка кольца не подошла (не бывает): кольцо закрываем,
             // коллектор его дочитает.
             ring.close();
             return false;
         };
+        // Выход потока с полосой `prof-fast` (деструктор её TLS закрывает
+        // кольцо) будит спящий коллектор, как `ExitWake` обычной привязки:
+        // в простое он спит без таймера и иначе не узнал бы о закрытии.
+        let weak = Arc::downgrade(&self.shared);
+        producer.set_on_close(move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.after_close();
+            }
+        });
         let clock = if self.shared.hot.clock.kind() == ClockKind::Tsc && prof_fast::tsc::NATIVE {
             prof_fast::Clock::Tsc
         } else {
@@ -1556,8 +1760,34 @@ fn installed_now() -> u64 {
 fn fast_open(profiler: Option<&Profiler>, id: LocationId, sample: u16) -> Option<u16> {
     // Одна проверка на горячем пути; остальное — в холодной ветке.
     match fast::zone_begin(id.raw(), sample) {
-        fast::Begin::Open(depth) => Some(depth),
+        fast::Begin::Open(depth) => {
+            fast_after_write();
+            Some(depth)
+        }
         other => fast_open_other(profiler, id, sample, other),
+    }
+}
+
+/// После записи быстрым путём: слово макросов целиком против `gate::ON`
+/// (одна `Relaxed`-загрузка уже горячей строки и ветка). Не равно —
+/// запись выключена или коллектор спит: холодный путь.
+#[cfg(all(feature = "fast", not(loom)))]
+#[inline(always)]
+fn fast_after_write() {
+    prof_fast::barrier::light();
+    if ARMED.0.load(Ordering::Relaxed) != gate::ON {
+        fast_after_write_cold();
+    }
+}
+
+/// Холодный путь [`fast_after_write`]: разбудить спящий коллектор
+/// установленного профайлера (первая запись после сна).
+#[cfg(all(feature = "fast", not(loom)))]
+#[cold]
+#[inline(never)]
+fn fast_after_write_cold() {
+    if let Some(p) = installed() {
+        p.shared.after_write_cold();
     }
 }
 
@@ -1583,7 +1813,10 @@ fn fast_open_other(
         return None;
     }
     match fast::zone_begin(id.raw(), sample) {
-        fast::Begin::Open(depth) => Some(depth),
+        fast::Begin::Open(depth) => {
+            fast_after_write();
+            Some(depth)
+        }
         _ => None,
     }
 }
@@ -1644,50 +1877,87 @@ pub(crate) fn fast_scope(_id: LocationId) -> Guard<'static> {
     Guard::disabled()
 }
 
+/// Цикл `prof-collector`.
+///
+/// Пока идут данные, коллектор сливает кольца каждые `interval`; плотный
+/// поток (слив ≥ 64 КиБ) — без сна вовсе. После двух пустых сливов подряд
+/// (пустого и контрольного) он **засыпает без таймера** по протоколу
+/// ворот ([`crate::gate`]): ставит «спит», проходит тяжёлый барьер,
+/// проверяет кольца и паркуется. Будит его первая запись после сна
+/// (любого вида: зона, текст, отметка, график, сообщение, блокировка,
+/// расширение), закрытие кольца потока (выход потока, отвязка),
+/// включение/выключение записи и новый синк (`update_armed`), остановка.
+/// Включена запись или нет — в простое ни одного пробуждения; хвосты,
+/// пришедшие после выключения (концы открытых зон, отпускания
+/// блокировок), будят его той же проверкой слова.
+///
+/// Перед сном синки получают `Sink::on_sleep` (файл сбрасывает хвост на
+/// диск: до новых данных его больше не позовут).
+///
+/// Без системного асимметричного барьера (см. `prof_fast::barrier`)
+/// уснуть без таймера нельзя — тогда простой опрашивается раз в
+/// [`POLL_INTERVAL`].
 fn collector_loop(weak: &Weak<Shared>, stop: &AtomicBool, interval: Duration) {
-    let mut sleep = interval;
+    // Пустых сливов подряд.
+    let mut empty = 0u32;
     loop {
         let Some(shared) = weak.upgrade() else { return };
         shared.collector_wakeups.fetch_add(1, Ordering::Relaxed);
         let drained = shared.drain_bytes();
-        drop(shared);
         if stop.load(Ordering::Acquire) {
             return;
         }
         if drained >= HEAVY_DRAIN_BYTES {
             // Поток данных плотный: сон (на Windows — квант таймера
             // ~15 мс, а не 1 мс) переполнил бы кольца. Сливаем сразу.
-            sleep = interval;
+            empty = 0;
+            drop(shared);
             std::thread::yield_now();
             continue;
         }
-        // Запись выключена и кольца пусты — писать нечему: парковка без
-        // таймаута, будит включение записи / новый синк / остановка
-        // (`update_armed`, `stop_collector`). Ни одного пробуждения в
-        // простое.
-        let idle = drained == 0
-            && weak
-                .upgrade()
-                .is_some_and(|s| !s.hot.enabled.load(Ordering::Acquire));
-        if idle {
-            std::thread::park();
-            sleep = interval;
+        empty = if drained > 0 {
+            0
         } else {
-            // Адаптивно: пусто — спим дольше (до 10 мс), есть данные — чаще.
-            sleep = if drained > 0 {
-                interval
-            } else {
-                (sleep * 2).min(MAX_DRAIN_INTERVAL.max(interval))
-            };
-            std::thread::park_timeout(sleep);
+            empty.saturating_add(1)
+        };
+        let forever = if empty < EMPTY_DRAINS_BEFORE_SLEEP {
+            false
+        } else {
+            match shared.try_sleep() {
+                Sleep::Slept | Sleep::StillAsleep => true,
+                Sleep::Data => {
+                    // Данные пришли между сливом и сном — слить сразу.
+                    empty = 0;
+                    continue;
+                }
+                Sleep::Unsupported => {
+                    drop(shared);
+                    std::thread::park_timeout(POLL_INTERVAL.max(interval));
+                    if stop.load(Ordering::Acquire) {
+                        final_drain(weak);
+                        return;
+                    }
+                    continue;
+                }
+            }
+        };
+        drop(shared);
+        if forever {
+            std::thread::park();
+        } else {
+            std::thread::park_timeout(interval);
         }
         if stop.load(Ordering::Acquire) {
-            // Последний слив перед остановкой.
-            if let Some(shared) = weak.upgrade() {
-                shared.drain_internal();
-            }
+            final_drain(weak);
             return;
         }
+    }
+}
+
+/// Последний слив перед остановкой коллектора.
+fn final_drain(weak: &Weak<Shared>) {
+    if let Some(shared) = weak.upgrade() {
+        shared.drain_internal();
     }
 }
 
@@ -1761,28 +2031,140 @@ fn calibrate_fast(clock: ClockSource) -> Option<f64> {
 
 impl Shared {
     /// Включить запись, если она запрошена и (не «по требованию» или есть
-    /// синк); для установленного — и флаг макросов. Под `install_lock`.
+    /// синк); для установленного — и слово макросов (зеркало, под замком
+    /// ворот). Под `install_lock`.
     fn update_armed(&self) {
         let on_demand = lock(&self.settings).on_demand;
         let on = self.requested.load(Ordering::Relaxed)
             && (!on_demand || self.sink_count.load(Ordering::Relaxed) > 0);
-        let installed = self.installed.load(Ordering::Relaxed);
-        if on {
-            self.hot.enabled.store(true, Ordering::Release);
-            if installed {
-                ARMED.0.store(true, Ordering::Release);
-            }
-            // Коллектор, запаркованный без записи, — будить.
-            if let Some(thread) = lock(&self.collector).as_ref() {
-                thread.handle.thread().unpark();
-            }
-        } else {
-            // Сначала гасим флаг макросов, потом свой.
-            if installed {
-                ARMED.0.store(false, Ordering::Release);
-            }
-            self.hot.enabled.store(false, Ordering::Release);
+        self.hot
+            .gate
+            .set_enabled(&self.gate_lock, on, |w| self.mirror(w));
+        // Разбудить коллектор: новый синк ждёт преамбулу, настройки
+        // записи — в поток. Хвосты после выключения будят его сами
+        // (проверка слова после каждой записи). Одно пробуждение на
+        // действие пользователя, не опрос.
+        self.wake_collector();
+    }
+
+    /// Зеркало слова состояния в слово макросов (только у установленного;
+    /// зовётся под замком ворот).
+    fn mirror(&self, word: u8) {
+        if self.installed.load(Ordering::Relaxed) {
+            ARMED.0.store(word, Ordering::SeqCst);
         }
+    }
+
+    /// Разбудить фоновый коллектор (если он есть).
+    fn wake_collector(&self) {
+        if let Some(thread) = lock(&self.collector).as_ref() {
+            thread.handle.thread().unpark();
+        }
+    }
+
+    /// После записи в кольцо (любого вида): слово состояния целиком против
+    /// `gate::ON` — одна `Relaxed`-загрузка с той же строки кэша, что и
+    /// часы, и ветка. Не равно — холодный путь (запись выключена или
+    /// потребитель спит). Лёгкий барьер — пара тяжёлому барьеру
+    /// потребителя (см. [`crate::gate`]).
+    #[inline(always)]
+    fn after_write(&self) {
+        prof_fast::barrier::light();
+        if self.hot.gate.load() != gate::ON {
+            self.after_write_cold();
+        }
+    }
+
+    /// Холодный путь [`Shared::after_write`]: потребитель спит — снять
+    /// «спит» (один победитель на период сна) и разбудить. Запись выключена
+    /// и потребитель не спит — ничего: он сольёт сам.
+    #[cold]
+    #[inline(never)]
+    fn after_write_cold(&self) {
+        if self.hot.gate.load() & gate::SLEEPING == 0 || self.ignores_current_thread() {
+            return;
+        }
+        if self.hot.gate.claim(&self.gate_lock, |w| self.mirror(w)) {
+            self.notify_data();
+        }
+    }
+
+    /// Кольцо потока закрыто (выход потока, отвязка): для потребителя это
+    /// данные (`ThreadExit`, освобождение бюджета) — будить, как запись.
+    fn after_close(&self) {
+        prof_fast::barrier::light();
+        if self.hot.gate.load() & gate::SLEEPING != 0
+            && self.hot.gate.claim(&self.gate_lock, |w| self.mirror(w))
+        {
+            self.notify_data();
+        }
+    }
+
+    /// Записи текущего потока не будят никого: фонового коллектора нет, а
+    /// все обработчики синхронных потребителей этот поток игнорируют (поток
+    /// UI, профилирующий свой кадр). Бит «спит» тогда остаётся — первая
+    /// запись **другого** потока разбудит.
+    fn ignores_current_thread(&self) -> bool {
+        let ignore = self.waker_ignore.load(Ordering::Relaxed);
+        ignore != 0 && ignore == current_thread_id() && lock(&self.collector).is_none()
+    }
+
+    /// Пересчитать поток, который игнорируют все обработчики.
+    fn update_waker_ignore(&self, wakers: &[DataWaker]) {
+        let ignore = match wakers.first() {
+            Some(first) if wakers.iter().all(|w| w.ignore == first.ignore) => first.ignore,
+            _ => 0,
+        };
+        self.waker_ignore.store(ignore, Ordering::Relaxed);
+    }
+
+    /// Данные появились после сна потребителя: разбудить фоновый коллектор,
+    /// а без него — обработчики синхронных потребителей (кроме
+    /// игнорирующих текущий поток). Обработчики зовутся вне блокировок.
+    fn notify_data(&self) {
+        if let Some(thread) = lock(&self.collector).as_ref() {
+            thread.handle.thread().unpark();
+            return;
+        }
+        let me = current_thread_id();
+        let hooks: Vec<DataHook> = lock(&self.wakers)
+            .iter()
+            .filter(|w| w.ignore == 0 || w.ignore != me)
+            .map(|w| Arc::clone(&w.hook))
+            .collect();
+        for hook in hooks {
+            hook();
+        }
+    }
+
+    /// Потребитель засыпает (см. [`crate::gate`]): «спит» → тяжёлый
+    /// барьер → проверка колец. При переходе в сон синки получают
+    /// `Sink::on_sleep`.
+    fn try_sleep(&self) -> Sleep {
+        let r =
+            self.hot
+                .gate
+                .try_sleep(&self.gate_lock, || self.rings_pending(), |w| self.mirror(w));
+        if r == Sleep::Slept {
+            let mut sinks = lock(&self.sinks);
+            for slot in &mut sinks.list {
+                slot.sink.on_sleep();
+            }
+        }
+        r
+    }
+
+    /// Есть ли что сливать: новые кольца, опубликованные и не прочитанные
+    /// слова, закрытые и не дочитанные кольца. Головы читаются `Acquire`
+    /// после тяжёлого барьера.
+    fn rings_pending(&self) -> bool {
+        if !lock(&self.new_rings).is_empty() {
+            return true;
+        }
+        let c = lock(&self.consumer);
+        c.rings
+            .iter()
+            .any(|r| !r.reader.is_drained() || r.reader.ring().is_closed())
     }
 
     /// Пересчитать включение после изменения числа синков.
@@ -1989,7 +2371,7 @@ impl Shared {
         );
 
         // Системный блок: новые определения, настройки записи, состояния
-        // колсайтов и калибровка часов.
+        // колсайтов (калибровка часов — после колец).
         let mut sys = SysBlock::default();
         for (index, loc) in locations.iter().enumerate().skip(c.callsites_sent) {
             sys.writer(c, out).def_callsite(location_id(index), loc);
@@ -2046,14 +2428,6 @@ impl Shared {
                 }
             }
         }
-        if self.hot.clock.kind() == ClockKind::Tsc
-            && c.last_calib.is_none_or(|t| t.elapsed() >= CALIB_PERIOD)
-        {
-            c.last_calib = Some(Instant::now());
-            let tick = self.hot.clock.now();
-            let os = crate::clock::os_ns();
-            sys.writer(c, out).clock_calib(tick, os);
-        }
         sys.finish(c, out);
 
         // Кольца потоков.
@@ -2092,8 +2466,26 @@ impl Shared {
                 .collect();
             out.threads = Arc::clone(&c.threads);
         }
+        // Калибровка часов (TSC ↔ ОС) — только вместе с данными: она
+        // нужна, чтобы переводить тики событий, а в простое событий нет.
+        // Пустой слив остаётся пустым — синки и их потребители (поток
+        // приёма, UI) не просыпаются раз в `CALIB_PERIOD`.
+        let payload = !out.is_empty() || out.dropped_events > 0;
+        if payload
+            && self.hot.clock.kind() == ClockKind::Tsc
+            && c.last_calib.is_none_or(|t| t.elapsed() >= CALIB_PERIOD)
+        {
+            c.last_calib = Some(Instant::now());
+            let tick = self.hot.clock.now();
+            let os = crate::clock::os_ns();
+            let mut sys = SysBlock::default();
+            sys.writer(c, out).clock_calib(tick, os);
+            sys.finish(c, out);
+        }
 
-        // Синки: новым — преамбула со всеми определениями.
+        // Синки: новым — преамбула со всеми определениями. Пустой слив
+        // (ни блоков, ни потерь) синкам не отдаётся — только
+        // `Sink::on_idle` (сброс по времени у файла).
         let mut sinks = lock(&self.sinks);
         for slot in &mut sinks.list {
             if slot.fresh {
@@ -2106,7 +2498,11 @@ impl Shared {
                     None => slot.sink.on_snapshot(&self.prelude(c)),
                 }
             }
-            slot.sink.on_snapshot(out);
+            if payload {
+                slot.sink.on_snapshot(out);
+            } else {
+                slot.sink.on_idle();
+            }
         }
     }
 
@@ -2414,6 +2810,9 @@ impl Drop for Guard<'_> {
         #[cfg(all(feature = "fast", not(loom)))]
         if self.fast {
             fast::zone_end(self.depth);
+            // Коллектор спит — разбудить (первая запись после сна); запись
+            // выключена — ничего (см. `crate::gate`).
+            fast_after_write();
             return;
         }
         if let Some(profiler) = self.profiler {
@@ -2499,7 +2898,7 @@ pub fn installed() -> Option<&'static Profiler> {
 #[inline(always)]
 #[must_use]
 pub fn is_armed() -> bool {
-    ARMED.0.load(Ordering::Relaxed)
+    ARMED.0.load(Ordering::Relaxed) & gate::ENABLED != 0
 }
 
 /// Имя текущего потока в профайлере. Перекрывает имя ОС; применяется и к
@@ -2573,7 +2972,7 @@ impl Local {
             return self.bindings.first_mut();
         }
         // Мёртвые профайлеры больше не нужны: их кольца закроются.
-        self.bindings.retain(|b| b.shared.strong_count() > 0);
+        self.bindings.retain(|b| b.exit.shared.strong_count() > 0);
         let shared = &profiler.shared;
         let entry = shared.register_ring();
         let writer = RingWriter::new(Arc::clone(&entry.ring));
@@ -2581,9 +2980,12 @@ impl Local {
             0,
             Binding {
                 id,
-                shared: Arc::downgrade(shared),
                 entry,
                 writer,
+                exit: ExitWake {
+                    shared: Arc::downgrade(shared),
+                    armed: true,
+                },
                 depth: 0,
                 pending_drop: 0,
                 drop_from: 0,
@@ -2796,11 +3198,13 @@ fn fill_ext<S: WordSink>(
 
 struct Binding {
     id: u64,
-    shared: Weak<Shared>,
     entry: Arc<RingEntry>,
     /// `Drop` закрывает кольцо: коллектор дочитает хвост и напишет
     /// `ThreadExit`.
     writer: RingWriter,
+    /// Уничтожается **после** `writer` (порядок объявления): будит
+    /// коллектор, когда кольцо уже закрыто.
+    exit: ExitWake,
     /// Открытых записанных зон (глубина следующей).
     depth: u16,
     /// Потеряно подряд, ещё не отмечено записью `Gap`.
@@ -2809,6 +3213,40 @@ struct Binding {
     drop_from: u64,
     /// xorshift32 выборки (§4.6), не ноль.
     rng: u32,
+}
+
+/// Пробуждение коллектора при уничтожении привязки: выход потока
+/// (деструктор TLS), [`unbind`], уборка привязок мёртвых профайлеров.
+///
+/// В простое коллектор спит без таймера ([`crate::gate`]) и сам не узнал
+/// бы о закрытом кольце: кольцо и его доля бюджета висели бы до следующих
+/// данных. Закрытие — такое же событие, как запись: после него та же
+/// проверка слова (`Shared::after_close`) — спит потребитель, будим; он
+/// дочитывает хвост, пишет `ThreadExit` и освобождает кольцо (бюджет
+/// возвращается).
+///
+/// Деструктор не паникует (если не паникует обработчик «данные появились»
+/// синхронного потребителя): `Weak::upgrade` без паник, мьютексы — с
+/// восстановлением после отравления (`lock`), `LOCAL` не трогается (это
+/// его деструктор). Если профайлер уничтожается в тот же миг в другом
+/// потоке, последний `Arc` может уйти здесь — `Shared::drop` тогда
+/// дописывает хвост в этом потоке, как при обычном уничтожении.
+struct ExitWake {
+    shared: Weak<Shared>,
+    /// Снимается, когда кольцо не закрыто, а передано дальше (полосе
+    /// `prof-fast`, [`Profiler::bind_fast`]).
+    armed: bool,
+}
+
+impl Drop for ExitWake {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(shared) = self.shared.upgrade() {
+            shared.after_close();
+        }
+    }
 }
 
 impl Binding {

@@ -94,6 +94,7 @@ fn installed_profiler_records_through_one_lane_per_thread() {
     panics_unwind_cleanly(&env);
     callsite_states_apply(&env);
     thread_churn(&env);
+    thread_exit_while_off(&env);
 
     let integrity = env.capture().integrity();
     assert_eq!(integrity.dropped_events, 0);
@@ -255,4 +256,57 @@ fn thread_churn(env: &Env) {
         "кольца завершённых потоков освобождены"
     );
     assert_eq!(env.p.recorder_stats().dropped_events, 0);
+}
+
+/// Поток на полосе (быстрый путь) завершается при выключенной записи:
+/// коллектор запаркован, но закрытие кольца деструктором полосы будит его —
+/// кольцо освобождается без включения записи и без опроса.
+fn thread_exit_while_off(env: &Env) {
+    use std::sync::mpsc;
+    use std::time::Instant;
+    let p = &env.p;
+    assert!(p.start_collector(Duration::from_millis(1)));
+    let base = p.recorder_stats();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        {
+            let _z = profile_scope!("fast.exit_while_off");
+        }
+        ready_tx.send(()).unwrap();
+        let _ = go_rx.recv();
+    });
+    ready_rx.recv().unwrap();
+    let with_ring = p.recorder_stats();
+    assert_eq!(with_ring.threads, base.threads + 1);
+    p.set_enabled(false);
+    // Коллектор паркуется (счётчик пробуждений замер).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last = p.recorder_stats().collector_wakeups;
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = p.recorder_stats().collector_wakeups;
+        if now == last {
+            break;
+        }
+        assert!(Instant::now() < deadline, "коллектор не паркуется");
+        last = now;
+    }
+    go_tx.send(()).unwrap();
+    worker.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let s = p.recorder_stats();
+        if s.threads == base.threads {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "кольцо потока полосы не освобождено при выключенной записи: {s:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!p.is_enabled(), "запись не включалась");
+    p.set_enabled(true);
+    p.stop_collector();
 }

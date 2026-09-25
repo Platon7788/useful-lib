@@ -1,18 +1,41 @@
-//! Протокол поверх сообщений xshm (SPEC §7.3).
+//! Протокол поверх сообщений xshm (SPEC §7.3) — фактический, как его
+//! реализуют [`ShmProducer`](crate::ShmProducer) и
+//! [`ShmServer`](crate::ShmServer).
 //!
-//! Сообщение = заголовок 8 байт + payload:
+//! Сообщение = заголовок 8 байт + payload (всё сообщение ≤
+//! `xshm::MAX_MESSAGE_SIZE` = 65 535 байт):
 //!
 //! ```text
 //! magic u16 LE = 0x5046 ('PF') · ty u8 · flags u8 · seq u32 LE
 //! ```
 //!
-//! `seq` — номер сообщения в подключении (с 0); разрыв виден сразу.
+//! `seq` — номер сообщения в подключении, у каждой стороны свой, **первое
+//! сообщение — 0**; разрыв (в том числе потеря первого сообщения) виден
+//! сразу.
 //!
-//! Продюсер → вьюер: [`HELLO`] (заголовок потока §3.2), [`DEFS`] (блок
-//! системного потока с определениями), [`DATA`] (несколько wire-блоков:
-//! `len u32 LE` + байты блока, [`FLAG_BACKLOG`] — история до подключения),
-//! [`BACKLOG_END`], [`BYE`]. Вьюер → продюсер: [`CONTROL`] (управление
-//! записью, [`Control`]), [`BYE`].
+//! Продюсер → вьюер, строго в этом порядке:
+//! 1. [`HELLO`] — заголовок потока (`StreamInfo::encode`, §3.2); до него
+//!    вьюер ничего не принимает, битый `HELLO` — отказ ([`Bye`] с
+//!    [`ByeReason::Protocol`]);
+//! 2. [`DEFS`] × N — определения (колсайты, потоки, графики) из таблиц
+//!    последнего слива: по одному блоку системного потока на сообщение,
+//!    блок ≤ 60 КиБ (сколько угодно колсайтов — сколько угодно сообщений);
+//! 3. [`DATA`] с [`FLAG_BACKLOG`] — история до подключения;
+//! 4. [`BACKLOG_END`];
+//! 5. [`DATA`] — живые блоки; при потере системного блока в очереди
+//!    продюсера перед следующими данными снова идут [`DEFS`];
+//! 6. [`BYE`] (payload — [`Bye`], причина [`ByeReason::Normal`]) — штатная
+//!    остановка приложения.
+//!
+//! [`DATA`] = несколько wire-блоков подряд: `len u32 LE` + байты блока,
+//! сколько влезет в одно сообщение.
+//!
+//! Вьюер → продюсер: [`CONTROL`] (управление записью, [`Control`]; id
+//! колсайта вне таблицы продюсера отвергается), [`BYE`] с причиной: штатный
+//! выход вьюера ([`ByeReason::Normal`]) или отказ — несовместимая ревизия
+//! протокола, сессию закрыли во вьюере, ошибка вьюера, нарушение протокола.
+//! После отказа продюсер не переподключается к тому же вьюеру: ждёт конца
+//! его поколения ([`generation_name`]) или смерти его процесса.
 //!
 //! Пульса нет: смерть пира xshm замечает сам (удерживаемый handle
 //! процесса, 1–4 мс) — никаких периодических сообщений в простое.
@@ -20,11 +43,13 @@
 use prof_core::{CallsiteState, LocationId};
 
 /// Версия протокола (регистрация в лобби, `ClientRegistration::revision`).
-pub const PROTO_REV: u16 = 1;
+pub const PROTO_REV: u16 = 2;
 /// Magic заголовка.
 pub const MAGIC: u16 = 0x5046;
 /// Размер заголовка.
 pub const HEADER: usize = 8;
+/// Наибольший payload одного сообщения.
+pub const MAX_PAYLOAD: usize = xshm::MAX_MESSAGE_SIZE - HEADER;
 
 /// Заголовок потока продюсера (payload — `StreamInfo::encode`).
 pub const HELLO: u8 = 1;
@@ -34,7 +59,7 @@ pub const DEFS: u8 = 2;
 pub const DATA: u8 = 3;
 /// История отправлена, дальше — живые данные.
 pub const BACKLOG_END: u8 = 4;
-/// Штатное отключение.
+/// Отключение с причиной (payload — [`Bye`]; пустой — `Normal`).
 pub const BYE: u8 = 7;
 /// Вьюер → продюсер: управление записью.
 pub const CONTROL: u8 = 66;
@@ -103,6 +128,100 @@ pub fn blocks(mut payload: &[u8]) -> impl Iterator<Item = &[u8]> {
         payload = rest;
         Some(block)
     })
+}
+
+/// Причина [`BYE`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ByeReason {
+    /// Штатно: приложение останавливает продюсер / вьюер закрывается.
+    Normal,
+    /// Вьюер: несовместимая ревизия протокола продюсера.
+    Revision,
+    /// Вьюер: сессию закрыли (вкладка приложения закрыта пользователем).
+    Closed,
+    /// Вьюер: внутренняя ошибка (не создался приём сессии).
+    Error,
+    /// Нарушение протокола (битый или отсутствующий `HELLO`).
+    Protocol,
+    /// Код, неизвестный этой версии.
+    Other(u8),
+}
+
+impl ByeReason {
+    /// Код на проводе.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::Revision => 1,
+            Self::Closed => 2,
+            Self::Error => 3,
+            Self::Protocol => 4,
+            Self::Other(c) => c,
+        }
+    }
+
+    /// Из кода на проводе.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Self {
+        match code {
+            0 => Self::Normal,
+            1 => Self::Revision,
+            2 => Self::Closed,
+            3 => Self::Error,
+            4 => Self::Protocol,
+            c => Self::Other(c),
+        }
+    }
+
+    /// Отказ: продюсер не переподключается к этому поколению вьюера.
+    #[must_use]
+    pub const fn is_rejection(self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+}
+
+/// Payload [`BYE`]: `reason u8` · `[generation u64 LE]` (поколение вьюера —
+/// только от вьюера).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Bye {
+    /// Причина.
+    pub reason: ByeReason,
+    /// Поколение вьюера (см. [`generation_name`]).
+    pub generation: Option<u64>,
+}
+
+impl Bye {
+    /// Payload.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(self.reason.code());
+        if let Some(g) = self.generation {
+            out.extend_from_slice(&g.to_le_bytes());
+        }
+    }
+
+    /// Разобрать payload (пустой — `Normal` без поколения, как у продюсера
+    /// первой версии).
+    #[must_use]
+    pub fn decode(p: &[u8]) -> Self {
+        let reason = p
+            .first()
+            .map_or(ByeReason::Normal, |&c| ByeReason::from_code(c));
+        let generation = p
+            .get(1..9)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes);
+        Self { reason, generation }
+    }
+}
+
+/// Имя маяка «поколение вьюера закончилось» (`xshm::Beacon`): вьюер
+/// создаёт его при старте и взводит при остановке. Продюсер, получивший
+/// отказ, ждёт его (и смерть процесса вьюера) — без опроса и без повторных
+/// подключений к тому же вьюеру.
+#[must_use]
+pub fn generation_name(lobby: &str, generation: u64) -> String {
+    format!("{lobby}.gen.{generation:016x}")
 }
 
 /// Команда вьюера продюсеру.
@@ -211,5 +330,50 @@ mod tests {
         }
         assert_eq!(Control::decode(&[9]), None);
         assert_eq!(Control::decode(&[1, 0]), None);
+    }
+
+    #[test]
+    fn bye_roundtrip_and_legacy_empty_payload() {
+        for bye in [
+            Bye {
+                reason: ByeReason::Normal,
+                generation: None,
+            },
+            Bye {
+                reason: ByeReason::Closed,
+                generation: Some(0x0123_4567_89AB_CDEF),
+            },
+            Bye {
+                reason: ByeReason::Other(200),
+                generation: Some(1),
+            },
+        ] {
+            let mut p = Vec::new();
+            bye.encode(&mut p);
+            assert_eq!(Bye::decode(&p), bye);
+        }
+        assert_eq!(
+            Bye::decode(&[]),
+            Bye {
+                reason: ByeReason::Normal,
+                generation: None
+            },
+            "пустой BYE — штатный"
+        );
+        assert!(!ByeReason::Normal.is_rejection());
+        for r in [
+            ByeReason::Revision,
+            ByeReason::Closed,
+            ByeReason::Error,
+            ByeReason::Protocol,
+            ByeReason::Other(9),
+        ] {
+            assert!(r.is_rejection());
+            assert_eq!(ByeReason::from_code(r.code()), r);
+        }
+        assert_eq!(
+            generation_name("Global\\prof.lobby", 0xAB),
+            "Global\\prof.lobby.gen.00000000000000ab"
+        );
     }
 }

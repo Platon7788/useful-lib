@@ -17,13 +17,21 @@ description            = "Opt-in fast recording front-end for prof-core: thread-
 # * `ring::Producer` — запись в кольцо без проверки границ (индексы
 #   проверены один раз в `Producer::new`);
 # * `lane` — полоса потока в `thread_local!` на `UnsafeCell` без `RefCell`
-#   и без списка привязок.
+#   и без списка привязок;
+# * `barrier` — асимметричный барьер памяти (`FlushProcessWriteBuffers` /
+#   `membarrier`): событийный коллектор prof-core засыпает без таймера, а
+#   горячий путь записи не платит за `mfence`. Этот модуль prof-core
+#   подключает всегда, не только с фичей `fast`.
 #
 # Каждый блок `unsafe` несёт `// SAFETY:` (clippy `undocumented_unsafe_blocks`
 # = deny), тесты — miri (`cargo +nightly miri test -p prof-fast`) и loom
 # (`RUSTFLAGS="--cfg loom" cargo test -p prof-fast --test loom --release`).
 
 [dependencies]
+
+# `membarrier(2)` — тяжёлая половина асимметричного барьера (`barrier`).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 divan = "0.1.21"

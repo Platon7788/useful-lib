@@ -12,8 +12,11 @@ boundary is the whole point of the workspace.
 | [`proc_enum`](proc_enum/) | Windows process enumeration with delta updates. Wraps `NtQuerySystemInformation(SystemProcessInformation)` behind an `Arc<str>`-caching, single-allocation-per-tick API. |
 | [`drv_enum`](drv_enum/) | Windows kernel-driver enumeration. Same pattern as `proc_enum`, backed by `NtQuerySystemInformation(SystemModuleInformation)` + Win32 SCM enrichment. |
 | [`disasm-knowledge`](disasm-knowledge/) | Static reference data for x86/x64 disassembly (mnemonics, operand shapes, ABI info, anti-disasm patterns). No runtime disassembly — just canonicalised metadata. |
-| [`prof-core`](prof-core/) | Headless instrumentation profiler: zones, frames, plots, counters, messages; bounded per-thread rings, background collector, `.prof` files (lz4), Chrome trace export, `tracing` layer; indexed capture with stats. No UI (panel: `egui-custom-mods/egui-prof`). Spec: `prof-core/docs/SPEC.md`. |
+| [`prof-core`](prof-core/) | Headless instrumentation profiler: zones, frames, plots, counters, messages, lock wrappers (`sync::{Mutex, RwLock, Condvar}`); bounded per-thread rings, background collector, event-driven live history (`LiveCollector`), `.prof` files (lz4), Chrome trace export, `tracing` layer; indexed capture with LOD, analysis and insights. No UI (panel: `egui-custom-mods/egui-prof`). Spec: `prof-core/docs/SPEC.md`. |
 | [`prof-core-macros`](prof-core-macros/) | `#[profile]` attribute for `prof-core` (sync and `async fn`). |
+| [`prof-fast`](prof-fast/) | Faster recording front-end (`unsafe` TLS binding), `prof-core` feature `fast`. |
+| [`prof-cli`](prof-cli/) | `prof` binary: check / info / stats / export / diff / insights over `.prof` files. |
+| [`prof-shm`](prof-shm/) | Live transport of a recording to an external viewer over shared memory (`xshm`, Windows); wire protocol: `prof-shm/PROTOCOL.md`. |
 
 ## Quick start
 
@@ -38,6 +41,8 @@ loop {
   stdlib SipHash on integer keys.
 * **`serde`** (derive) — optional serialisation of enumeration payloads.
 * **`windows-sys`** — SCM bindings for `drv_enum`'s service enrichment.
+* **[`xshm`](https://github.com/Platon7788/xshm)** (path dep `../../xshm`)
+  — shared-memory IPC for `prof-shm` (0.9: `Beacon`, event-driven).
 
 ## Build
 

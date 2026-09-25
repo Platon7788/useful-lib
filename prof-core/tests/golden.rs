@@ -39,6 +39,9 @@ fn info() -> StreamInfo {
         os: "windows-x86_64".into(),
         cpu_brand: "Test CPU".into(),
         logical_cores: 8,
+        // Образцы v1.0 — заголовок minor 0 (байт в байт); новые виды —
+        // отдельными образцами своей minor-версии.
+        minor: 0,
         ..StreamInfo::default()
     }
 }
@@ -262,6 +265,171 @@ fn golden_lz4_file() {
     assert_eq!(footer.flags, format::FOOTER_COMPRESSED);
 }
 
+/// Образец minor 1: записи блокировок `0x18–0x1B` и будущий вид ядра со
+/// временем (правило SPEC §3.1: неизвестный вид ядра начинается с `dt`).
+fn build_v1_1() -> Vec<u8> {
+    use prof_core::format::LockOp;
+    let info = StreamInfo { minor: 1, ..info() };
+    let mut rec = StreamRecorder::with_writer(
+        Vec::new(),
+        &info,
+        RecorderOptions {
+            compression: Compression::None,
+            flush_interval: std::time::Duration::MAX,
+        },
+    )
+    .unwrap();
+    let mut w = BlockWriter::new();
+    let mut blocks = Vec::new();
+    w.begin(Vec::new(), 0, 0, 0);
+    w.def_callsite(
+        id(1),
+        &Location::new("assets", "src/assets.rs", 5, "assets").with_role(Role::Lock),
+    );
+    w.def_callsite(
+        id(2),
+        &Location::new("lock", "src/load.rs", 9, "lock").with_role(Role::Lock),
+    );
+    w.def_callsite(
+        id(3),
+        &Location::new("work", "src/work.rs", 20, "app::work"),
+    );
+    w.def_thread(1, 777, "holder");
+    w.def_thread(2, 778, "waiter");
+    blocks.push((0, w.finish()));
+
+    w.begin(Vec::new(), 1, 0, 0);
+    w.lock(LockOp::Obtain { shared: false }, 2000, id(1), 1);
+    w.lock(LockOp::Release, 2400, id(1), 1);
+    w.lock(LockOp::Obtain { shared: true }, 2500, id(1), 2);
+    w.raw_timed(0x3E, 2550, &[7, 7, 7]); // будущий вид ядра
+    w.zone_begin(2560, id(3));
+    w.zone_end(2600, false);
+    w.lock(LockOp::Release, 2610, id(1), 2);
+    blocks.push((1, w.finish()));
+
+    w.begin(Vec::new(), 2, 0, 0);
+    w.lock(LockOp::Wait, 2100, id(1), 1);
+    w.lock(LockOp::Mark { site: id(2) }, 2100, id(1), 1);
+    w.lock(LockOp::Obtain { shared: false }, 2400, id(1), 1);
+    w.lock(LockOp::Release, 2450, id(1), 1);
+    blocks.push((2, w.finish()));
+
+    for (stream, bytes) in blocks {
+        rec.write_block(stream, &bytes, format::BlockMeta::scan(&bytes));
+    }
+    rec.finish().unwrap()
+}
+
+#[test]
+fn golden_v1_1_locks() {
+    let fresh = build_v1_1();
+    check("v1_1_locks", &fresh, true);
+    let c = load_capture(&fresh).unwrap();
+    assert_eq!(c.info().unwrap().minor, 1);
+    let t = &c.locks()[0];
+    assert_eq!(t.holds().len(), 2);
+    let w = t.waits()[0];
+    // 0,5 нс на тик: ожидание 2100..2400 тиков = 150 нс, держал поток 1.
+    assert_eq!(
+        (w.duration(), w.holder, w.site),
+        (150, Some(1), Some(id(2)))
+    );
+    let shared = &c.locks()[1];
+    assert!(shared.holds()[0].shared);
+    // Зона после неизвестного вида ядра — на своём месте.
+    let z = c.lane(1).unwrap().zones(0)[0];
+    assert_eq!((z.start_ns, z.end_ns), (780, 800));
+}
+
+/// Образец 1.1 с флагом `LockRelease` «конец потерян» (бит 0): удержание,
+/// закрытое потерей событий или выходом потока, переживает сохранение.
+fn build_v1_1_lock_lost() -> Vec<u8> {
+    use prof_core::format::LockOp;
+    let info = StreamInfo { minor: 1, ..info() };
+    let mut rec = StreamRecorder::with_writer(
+        Vec::new(),
+        &info,
+        RecorderOptions {
+            compression: Compression::None,
+            flush_interval: std::time::Duration::MAX,
+        },
+    )
+    .unwrap();
+    let mut w = BlockWriter::new();
+    let mut blocks = Vec::new();
+    w.begin(Vec::new(), 0, 0, 0);
+    w.def_callsite(
+        id(1),
+        &Location::new("assets", "src/assets.rs", 5, "assets").with_role(Role::Lock),
+    );
+    w.def_thread(1, 777, "worker");
+    blocks.push((0, w.finish()));
+
+    w.begin(Vec::new(), 1, 0, 0);
+    w.lock(LockOp::Obtain { shared: false }, 2000, id(1), 1);
+    w.lock(LockOp::Obtain { shared: true }, 2200, id(1), 2);
+    w.lock(LockOp::Release, 2300, id(1), 2);
+    w.lock_release_lost(2500, id(1), 1);
+    w.thread_exit(1);
+    blocks.push((1, w.finish()));
+
+    for (stream, bytes) in blocks {
+        rec.write_block(stream, &bytes, format::BlockMeta::scan(&bytes));
+    }
+    rec.finish().unwrap()
+}
+
+#[test]
+fn golden_v1_1_lock_lost_end() {
+    let fresh = build_v1_1_lock_lost();
+    check("v1_1_lock_lost", &fresh, true);
+    let c = load_capture(&fresh).unwrap();
+    let holds = |c: &prof_core::Capture| -> Vec<(u32, u64, u64, bool)> {
+        c.locks()
+            .iter()
+            .flat_map(|t| {
+                let instance = t.key().instance;
+                t.holds()
+                    .iter()
+                    .map(move |h| (instance, h.start_ns, h.end_ns, h.lost_end))
+            })
+            .collect()
+    };
+    // 0,5 нс на тик от эпохи 1000: 2000 → 500 нс, 2500 → 750 нс.
+    let expected = vec![(1, 500, 750, true), (2, 600, 650, false)];
+    assert_eq!(holds(&c), expected);
+    assert!(c.lane(1).unwrap().is_exited());
+
+    // Сохранение и повторная загрузка сохраняют пометку.
+    let mut saved = Vec::new();
+    prof_core::export::save_capture(&c, &mut saved).unwrap();
+    assert!(format::dump(&saved).contains("lock_release lock=1 #1 lost_end"));
+    assert_eq!(holds(&load_capture(&saved).unwrap()), expected);
+
+    // Пометка, поставленная самим анализом (поток вышел, не отпустив), —
+    // тоже переживает сохранение.
+    let mut w = BlockWriter::new();
+    w.begin(Vec::new(), 1, 0, 0);
+    w.lock(
+        prof_core::format::LockOp::Obtain { shared: false },
+        2000,
+        id(1),
+        1,
+    );
+    w.zone_begin(2100, id(1));
+    w.zone_end(2400, false);
+    w.thread_exit(1);
+    let mut lost = prof_core::Capture::new();
+    lost.ingest_block(&w.finish());
+    let before = holds(&lost);
+    assert_eq!(before.len(), 1);
+    assert!(before[0].3, "выход потока закрывает удержание lost_end");
+    let mut saved = Vec::new();
+    prof_core::export::save_capture(&lost, &mut saved).unwrap();
+    assert_eq!(holds(&load_capture(&saved).unwrap()), before);
+}
+
 #[test]
 fn golden_file_without_footer() {
     let fresh = build_no_footer();
@@ -275,7 +443,13 @@ fn golden_file_without_footer() {
 
 #[test]
 fn golden_samples_survive_bit_flips_without_panic() {
-    for name in ["v1_basic", "v1_lz4", "v1_no_footer"] {
+    for name in [
+        "v1_basic",
+        "v1_lz4",
+        "v1_no_footer",
+        "v1_1_locks",
+        "v1_1_lock_lost",
+    ] {
         let Ok(bytes) = std::fs::read(dir().join(format!("{name}.prof"))) else {
             continue;
         };

@@ -6,10 +6,12 @@
 коллектор, формат потока и анализ — те же, что в prof-core; меняется только
 то, как поток кладёт слова в своё кольцо.
 
-Крейт — **opt-in** и **лист**: он не зависит от prof-core. prof-core
-подключает его фичей `fast` и отдаёт сюда память своего кольца
-(`Arc<[AtomicU64]>` + [`Layout`]), оставаясь `forbid(unsafe_code)`. Весь
-`unsafe` горячего пути — здесь: четыре блока в трёх модулях, каждый с `// SAFETY:`
+Крейт — **лист**: он не зависит от prof-core. Полосу записи prof-core
+подключает фичей `fast` (**opt-in**) и отдаёт сюда память своего кольца
+(`Arc<[AtomicU64]>` + [`Layout`]), оставаясь `forbid(unsafe_code)`;
+асимметричный барьер [`barrier`] событийного коллектора prof-core
+использует всегда. Весь `unsafe` — здесь: шесть блоков в четырёх модулях
+(на одной цели компилируется не больше пяти), каждый с `// SAFETY:`
 (clippy `undocumented_unsafe_blocks` = deny, `unsafe_op_in_unsafe_fn` =
 deny).
 
@@ -63,6 +65,7 @@ Windows, release; «безопасный» — prof-core без фичи `fast` 
 | [`tsc`] | `rdtsc` (`_rdtsc` — `unsafe`-интринсик) | 1 блок |
 | [`ring`] | [`Producer`]: запись в `Arc<[AtomicU64]>` по проверенной раскладке | 2 блока (`get_unchecked`) |
 | [`lane`] | полоса потока: `thread_local!` на `UnsafeCell`, быстрые `zone_begin` / `zone_end`, [`LaneRef`] для записей с пользовательским кодом | 1 блок (`&mut` из `UnsafeCell`) |
+| [`barrier`] | асимметричный барьер: `light` — барьер компилятора на горячем пути писателя, `heavy` — `FlushProcessWriteBuffers` (Windows) / `membarrier` (Linux) у потребителя перед сном | по 1 блоку FFI на цель |
 | [`raw`] | константы сырых записей (зеркало `prof_core::raw`, сверяется при компиляции prof-core) | — |
 
 Инварианты:

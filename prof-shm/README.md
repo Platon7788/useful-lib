@@ -20,61 +20,130 @@ that attaches later), `backlog_bytes` (send queue for the connected viewer),
 `Profiler::set_on_demand(true)` the app pays only the disabled path without
 a viewer; no history then). `ShmProducer::stats()`: connected, connects,
 sent messages / bytes, dropped blocks, history bytes, back-pressure waits,
-applied controls.
+applied / rejected controls, failures, viewer rejections, `halted`;
+`ShmProducer::last_error()`.
+
+**Memory bound of the producer**: `history_bytes` + `backlog_bytes` + ≤ 1 MiB
+chunk in flight + the xshm send queue (≤ 64 messages × 64 KiB = 4 MiB) + the
+channel rings (2 × 2 MiB of shared memory). A block that is both in the
+history and in the send queue is stored once.
 
 ## In the viewer
 
 ```rust
-let server = prof_shm::ShmServer::start("prof.lobby")?;
+let server = prof_shm::ShmServer::start("prof.lobby")?; // Err if the lobby is taken
 server.set_on_change(Some(Arc::new(move || ctx.request_repaint())));
 for session in server.sessions() {
     let capture = session.live().read(); // Arc<Capture> snapshot, never waits
     // session.name(), pid(), status(): Streaming / Exited / Crashed, stats()
 }
 session.send_control(prof_shm::Control::CallsiteState(id, CallsiteState::Off))?;
+server.disconnect_session(session.id()); // tab closed: BYE "closed", disconnect, drop from the list
+server.remove_session(session.id());     // forget a finished session
 ```
 
 Each session owns a `prof_core::LiveCapture` (ingest thread, published
 snapshots, retention, pause, `set_on_change`). A session whose process
 exited (`Exited`) or died (`Crashed`, noticed by xshm in 1–4 ms) keeps its
-history for analysis and saving until `remove_session`.
+history for analysis and saving until `remove_session`. The session inbox
+is bounded (`INBOX_LIMIT`, 64 MiB between ingest wake-ups): thread blocks
+beyond it are dropped and counted (`SessionStats::dropped_blocks`), the
+capture sees the `seq` gap; definitions are never dropped.
 
 ## Protocol
 
-Message = 8-byte header (`magic 'PF'`, type, flags, per-connection seq) +
-payload. Producer → viewer: `HELLO` (stream header), `DEFS` (one system
-block with every definition, from the latest drain tables), `DATA` (wire
-blocks, `len u32` + block, packed up to the xshm message size; `BACKLOG`
-flag for history), `BACKLOG_END`, `BYE`. Viewer → producer: `CONTROL`
-(call-site state, `min_zone_ns`, enable/disable), `BYE`. See `proto`.
+Message = 8-byte header (`magic 'PF'`, type, flags, per-connection `seq`
+starting at 0 — a lost first message is visible too) + payload, the whole
+message ≤ 65 535 bytes (`xshm::MAX_MESSAGE_SIZE`).
+
+Producer → viewer, in this order: `HELLO` (stream header; nothing is
+accepted before it, a broken `HELLO` is refused), `DEFS` × N (one
+system-stream block ≤ 60 KiB per message with call sites, threads and plots
+from the latest drain tables — any number of call sites fits), `DATA` with
+the `BACKLOG` flag (history), `BACKLOG_END`, then live `DATA` (wire blocks,
+`len u32` + block, packed up to the message size; if a system block had to
+be dropped from the send queue, `DEFS` are sent again first), `BYE` (reason
+`Normal`) on a clean stop.
+
+Viewer → producer: `CONTROL` (call-site state, `min_zone_ns`,
+enable/disable; a call-site id outside the producer's table is rejected),
+`BYE` with a reason and the viewer's generation: `Normal` (viewer exits),
+`Revision` (protocol revision mismatch), `Closed` (session closed in the
+viewer), `Error` (viewer could not create the ingest), `Protocol` (missing
+or broken `HELLO`). See `proto`.
+
+The normative byte-level specification (header, every message type, `BYE`
+codes, limits, producer/viewer behaviour, changes since the first phase-4
+version) for independent implementations is [PROTOCOL.md](PROTOCOL.md) (in
+Russian); the xshm transport contract it builds on is `xshm/INTEROP.md`.
 
 ## Event-driven
 
 - No viewer: the producer thread sleeps on the lobby beacon
-  (`xshm::Beacon`, a named manual-reset event) and its own stop event —
-  no polling, no connect attempts. The viewer raises the beacon on start,
-  lowers it on a clean stop.
+  (`xshm::Beacon`, a named manual-reset event) and its own **unnamed** stop
+  event — no polling, no connect attempts. The viewer raises the beacon
+  only after its lobby exists and lowers it before stopping.
+- Viewer crashed with the beacon raised: the producer's connect finds no
+  lobby, so it lowers the beacon on the dead viewer's behalf, re-checks the
+  lobby (a viewer that came up meanwhile is found, or its new raise wakes
+  the producer) and sleeps without a timeout.
 - Connected: the producer sleeps on a condition variable woken by the
-  profiler drain; the viewer's session ingest thread is woken by channel
-  messages; the UI is woken by snapshot publication.
+  profiler drain; a full xshm send queue (slow viewer) is waited out on the
+  "space freed" event (`DispatchClientHandler::on_space_available`), not by
+  sleeping. The viewer's session ingest thread is woken by channel
+  messages; the UI by snapshot publication. All xshm threads (lobby,
+  channels) sleep until an event since xshm 0.9.
+- Refused by the viewer (`BYE` with a rejection reason): the producer does
+  not reconnect to that viewer — it sleeps until the viewer's generation
+  ends (a generation beacon raised when the viewer stops) or the viewer
+  process exits (`xshm::ProcessExit`). If the viewer process cannot be
+  watched (no PID, no access, another session) the wait is capped at the
+  maximum backoff (30 s), then the producer goes back to the lobby beacon.
+  A refusal sent right after the channel handshake (from
+  `on_client_connect`) always arrives (xshm 0.9 revision 2).
+- Any other failure (lobby busy, channel did not come up, send error,
+  channel dropped without `BYE` while the lobby is alive): exponential
+  back-off 100 ms … 30 s with jitter, interrupted by stop; never an instant
+  reconnect loop.
 - No heartbeat: xshm notices a dead peer by a held process handle.
-- The one bounded exception: when the xshm send queue is full (slow
-  viewer) the producer backs off 1 ms — the queue has no "space freed"
-  event.
-- A viewer that crashed with the beacon raised: a failed connect backs off
-  1 s instead of spinning.
+- `stop`/`Drop` of the producer returns promptly in every state (the stop
+  flag is written under the queue mutex; history sending checks it between
+  1 MiB chunks).
 
 ## Loss
 
 Lossless within a connection: only `try_send` (xshm never overwrites
 unread messages). The producer's own queue is bounded (`backlog_bytes`);
-overflow drops the oldest blocks — the viewer's `Capture` sees the block
-`seq` gap and closes the cut zones as unterminated. A reconnect starts
-again with the header, all definitions and the history.
+overflow drops the oldest **thread** blocks first — the viewer's `Capture`
+sees the block `seq` gap and closes the cut zones as unterminated; system
+blocks (definitions) are kept, and if they alone exceed the bound, all
+definitions are re-sent. A reconnect starts again with the header, all
+definitions and the history.
+
+## Security model
+
+The lobby, the per-client channels and the beacons are named kernel objects
+created with a **NULL DACL** (xshm): any local process can open them — with
+a `Global\` lobby, from any session. There is **no authentication**: a local
+process can take the lobby name first (the second viewer then fails to
+start), register as a producer, or open a channel if it guesses its random
+name. Do not stream secrets through `prof-shm`, and do not open a `Global\`
+lobby on a machine with untrusted users. The producer's stop signal is an
+unnamed event and cannot be opened from outside.
 
 ## Tests
 
-`cargo test -p prof-shm`: protocol round trips; producer and server in one
-process — producer waits for the viewer, history and live data arrive,
-viewer control is applied, clean stop → `Exited`, reconnect to a new viewer
-with history. Crash detection is covered by xshm's own tests.
+`cargo test -p prof-shm`: protocol round trips (header, blocks, control,
+`BYE`); send-queue trimming keeps definitions; definitions split into
+message-sized blocks. Producer and server in one process: producer waits for
+the viewer, history and live data arrive, viewer control is applied and an
+unknown call-site id is rejected, clean stop → `Exited`, reconnect to a new
+viewer with history, 2 000 call sites in one connection, a second viewer on a
+taken lobby fails and leaves the first intact, prompt stop in every state, a
+stale beacon is lowered and the producer sleeps until a viewer appears, a
+closed session is not reopened until a new viewer generation, `on_demand`
+delivers the late-sink prelude, a foreign protocol revision gets `BYE` with
+reason and generation, a revision refusal sent from `on_client_connect` ends
+as a rejection (no re-registration until the generation ends), data before
+`HELLO` is refused and a lost first message is counted, a heavy stream is
+lossless under back-pressure. Crash detection is covered by xshm's own tests.

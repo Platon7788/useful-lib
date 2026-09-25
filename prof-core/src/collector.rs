@@ -12,12 +12,19 @@
 //!
 //! Приём идёт в потоке, который зовёт `update` (обычно UI). Для плотных
 //! сессий (миллионы зон в секунду) — [`crate::LiveCollector`]: приём в
-//! своём потоке, история под `RwLock`.
+//! своём потоке, UI читает опубликованные снимки.
+//!
+//! Событие «есть новые данные» — [`Collector::set_on_data`]: UI заказывает
+//! кадр по нему, без опроса по таймеру. Без фонового коллектора `update`,
+//! слив всё, засыпает по протоколу ворот ([`crate::gate`]) — будит первая
+//! запись после сна; с фоновым — событие даёт синк, когда в бэклог пришли
+//! данные после того, как `update` его опустошил.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::capture::{Capture, Retention};
-use crate::profiler::Profiler;
+use crate::gate::Sleep;
+use crate::profiler::{DataHook, Profiler};
 use crate::ring::Budget;
 use crate::sink::{Sink, SinkId};
 use crate::snapshot::Snapshot;
@@ -43,12 +50,70 @@ pub struct CollectorStats {
     pub ingest_ns: u64,
 }
 
+impl CollectorStats {
+    /// Добавить счётчики `other` (накопленные отдельно, вне мьютекса);
+    /// цена последнего снимка — заменить, если она есть в `other`.
+    pub(crate) fn accumulate(&mut self, other: &Self) {
+        self.syncs += other.syncs;
+        self.bytes += other.bytes;
+        self.discarded_bytes += other.discarded_bytes;
+        self.dropped_events += other.dropped_events;
+        self.backlog_dropped_blocks += other.backlog_dropped_blocks;
+        self.publishes += other.publishes;
+        self.ingest_ns += other.ingest_ns;
+        if other.last_publish_ns != 0 {
+            self.last_publish_ns = other.last_publish_ns;
+        }
+    }
+}
+
 /// Бэклог между коллектором профайлера и приёмом в историю.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Backlog {
     pending: Snapshot,
     reserved: usize,
     dropped_blocks: u64,
+    /// Обработчик «есть новые данные» ([`Collector::set_on_data`]).
+    on_data: Option<DataHook>,
+    /// Потребитель забрал всё (`update`) и ждёт события: следующий
+    /// значимый слив зовёт `on_data` (один раз, потом — до следующего
+    /// `update`).
+    armed: bool,
+    /// Поток, данные которого сами по себе событие не дают (0 — нет).
+    ignore: u32,
+}
+
+impl std::fmt::Debug for Backlog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Backlog")
+            .field("reserved", &self.reserved)
+            .field("dropped_blocks", &self.dropped_blocks)
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Backlog {
+    /// Слив пришёл в бэклог: если потребитель ждёт события и слив значим —
+    /// снять ожидание и вернуть обработчик (звать вне блокировки).
+    fn fire(&mut self, snapshot: &Snapshot) -> Option<DataHook> {
+        if !self.armed || !significant(snapshot, self.ignore) {
+            return None;
+        }
+        self.armed = false;
+        self.on_data.clone()
+    }
+}
+
+/// Значимы ли данные слива для события: потери или блоки потоков, кроме
+/// игнорируемого (системные блоки — определения и калибровка часов — сами
+/// по себе события не дают).
+pub(crate) fn significant(snapshot: &Snapshot, ignore: u32) -> bool {
+    snapshot.dropped_events > 0
+        || snapshot
+            .blocks
+            .iter()
+            .any(|b| b.stream_id != 0 && (ignore == 0 || b.stream_id != ignore))
 }
 
 /// Сигнал «в бэклоге есть данные» для потока приёма.
@@ -125,6 +190,8 @@ pub(crate) fn take_backlog(
         profiler.budget().release(b.reserved);
         b.reserved = 0;
         stats.backlog_dropped_blocks += std::mem::take(&mut b.dropped_blocks);
+        // Всё забрано: следующий значимый слив — событие.
+        b.armed = true;
     }
     stats.syncs += 1;
     stats.dropped_events += into.dropped_events;
@@ -142,6 +209,11 @@ pub(crate) fn detach_backlog(profiler: &Profiler, sink: SinkId, backlog: &Mutex<
 
 impl Sink for BacklogSink {
     fn on_snapshot(&mut self, snapshot: &Snapshot) {
+        // Пустой слив (пустая преамбула) — ни копии, ни пробуждения
+        // потока приёма.
+        if snapshot.is_empty() && snapshot.dropped_events == 0 {
+            return;
+        }
         let bytes = snapshot.byte_len();
         let mut b = lock(&self.backlog);
         if !self.budget.try_reserve(bytes) {
@@ -160,14 +232,27 @@ impl Sink for BacklogSink {
                 tables.threads = Arc::clone(&snapshot.threads);
                 tables.dropped_events = snapshot.dropped_events;
                 b.pending.append_copy(&tables);
+                let hook = b.fire(snapshot);
+                drop(b);
+                // Потери — тоже событие: приём должен их увидеть.
+                if let Some(wake) = &self.wake {
+                    wake.notify();
+                }
+                if let Some(hook) = hook {
+                    hook();
+                }
                 return;
             }
         }
         b.reserved += bytes;
         b.pending.append_copy(snapshot);
+        let hook = b.fire(snapshot);
         drop(b);
         if let Some(wake) = &self.wake {
             wake.notify();
+        }
+        if let Some(hook) = hook {
+            hook();
         }
     }
 }
@@ -198,6 +283,9 @@ pub struct Collector {
     retention: Retention,
     paused: bool,
     stats: CollectorStats,
+    /// Обработчик «данные появились» в профайлере (без фонового
+    /// коллектора) — номер для снятия.
+    waker: Option<u64>,
 }
 
 impl Collector {
@@ -214,7 +302,53 @@ impl Collector {
             retention: Retention::default(),
             paused: false,
             stats: CollectorStats::default(),
+            waker: None,
         }
+    }
+
+    /// Событие «есть новые данные для [`Collector::update`]» — UI вешает
+    /// сюда запрос перерисовки вместо опроса по таймеру (`None` — снять).
+    ///
+    /// Зовётся не чаще раза на период простоя, из чужого потока:
+    ///
+    /// * без фонового коллектора — из холодного пути записи: первая запись
+    ///   после того, как `update` слил всё и уснул (протокол ворот,
+    ///   [`crate::gate`]); сам `update`, нашедший данные после барьера, —
+    ///   тоже (ещё один кадр);
+    /// * с фоновым — из потока коллектора: первый значимый слив в бэклог
+    ///   после того, как `update` его опустошил.
+    ///
+    /// Хвост после выключения записи (концы зон, открытых до него) и
+    /// включение записи из кода приходят тем же событием. Обработчик
+    /// может звать что угодно, кроме методов этого `Collector` (он занят
+    /// в UI) — обычно `egui::Context::request_repaint`.
+    pub fn set_on_data(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Some(id) = self.waker.take() {
+            self.profiler.remove_data_waker(id);
+        }
+        let ignore = {
+            let mut b = lock(&self.backlog);
+            b.on_data.clone_from(&hook);
+            b.ignore
+        };
+        if let Some(hook) = hook {
+            self.waker = Some(self.profiler.add_data_waker(hook, ignore));
+        }
+    }
+
+    /// Поток (`stream_id` = [`crate::current_thread_id`] на нём), записи
+    /// которого сами по себе событие [`Collector::set_on_data`] не дают —
+    /// поток UI, профилирующий собственный кадр (иначе кадр → зоны →
+    /// событие → кадр крутились бы вечно). Его данные не теряются: их
+    /// примет следующий `update`. `None` — снять.
+    pub fn set_ignore_thread(&mut self, stream_id: Option<u32>) {
+        let hook = {
+            let mut b = lock(&self.backlog);
+            b.ignore = stream_id.unwrap_or(0);
+            b.on_data.clone()
+        };
+        // Перерегистрировать обработчик профайлера с новым фильтром.
+        self.set_on_data(hook);
     }
 
     /// Профайлер.
@@ -294,6 +428,20 @@ impl Collector {
             &mut self.snapshot,
             &mut self.stats,
         );
+        // Без фонового коллектора потребитель — сам `update`: слив всё,
+        // засыпаем по протоколу ворот; первая запись после этого зовёт
+        // `on_data`. Без обработчика спать незачем (некого будить).
+        if self.waker.is_some()
+            && !self.profiler.collector_running()
+            && !matches!(self.profiler.try_sleep(), Sleep::Slept | Sleep::StillAsleep)
+        {
+            // Данные пришли между сливом и сном (или спать без таймера
+            // нельзя): ещё один `update` — событием.
+            let hook = lock(&self.backlog).on_data.clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         tee(&self.snapshot);
         let bytes = self.snapshot.byte_len() as u64;
         if self.paused {
@@ -317,6 +465,9 @@ impl Collector {
 
 impl Drop for Collector {
     fn drop(&mut self) {
+        if let Some(id) = self.waker.take() {
+            self.profiler.remove_data_waker(id);
+        }
         detach_backlog(&self.profiler, self.sink, &self.backlog);
     }
 }

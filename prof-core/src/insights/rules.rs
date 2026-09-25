@@ -147,7 +147,8 @@ impl Rule for FrameHitchRule {
             let threshold = budget.and_then(|b| b.max_hitches).map(|m| m as f64);
             let mut insight = Insight::new(InsightKind::FrameHitch, severity, title)
                 .detail(detail.trim_end())
-                .metric(n as f64, threshold);
+                .metric(n as f64, threshold)
+                .subject(format!("set:{}", fa.set.raw()));
             for h in worst.iter().take(10) {
                 insight = insight.with(frame_evidence(fa.set, h.frame, h.number, h.range));
             }
@@ -189,7 +190,8 @@ impl Rule for FrameBudgetRule {
                     )
                     .detail(
                         "no frame set with this name in the capture; the budget was not checked",
-                    ),
+                    )
+                    .subject(format!("unknown:{key}")),
                 );
             }
         }
@@ -234,7 +236,8 @@ impl Rule for FrameBudgetRule {
                     fa.budget_ns
                         .map_or_else(|| "budget".to_owned(), |b| fmt_ns(b as f64)),
                 ))
-                .metric(value, Some(limit_ns));
+                .metric(value, Some(limit_ns))
+                .subject(format!("set:{}/{label}", fa.set.raw()));
                 if let Some(i) = worst
                     && let Some(set) = capture.frames(fa.set)
                     && let Some(r) = set.frame(i)
@@ -291,9 +294,24 @@ impl Rule for ZoneBudgetRule {
                         Severity::Warn,
                         format!("budget for unknown zone '{key}'"),
                     )
-                    .detail("no callsite with this name or function path has closed zones; the budget was not checked"),
+                    .detail("no callsite with this name or function path has closed zones; the budget was not checked")
+                    .subject(format!("unknown:{key}")),
                 );
                 continue;
+            }
+            let per_frame = budget.per_frame_ms.is_some() || budget.calls_per_frame.is_some();
+            let table = ctx.main_table(capture);
+            if per_frame && table.is_none() {
+                // Один вывод на бюджет, а не на каждый его колсайт.
+                out.push(
+                    Insight::new(
+                        InsightKind::ZoneBudget,
+                        Severity::Warn,
+                        format!("{key}: per-frame budget without frames"),
+                    )
+                    .detail("the capture has no frame set; per_frame_ms / calls_per_frame were not checked")
+                    .subject(format!("no-frames:{key}")),
+                );
             }
             for id in ids {
                 let Some(acc) = capture.history_acc(id) else {
@@ -307,34 +325,23 @@ impl Rule for ZoneBudgetRule {
                     ("p99", budget.p99_us, q[1] as f64, 1e3),
                     ("max", budget.max_us, q[2] as f64, 1e3),
                 ];
-                if budget.per_frame_ms.is_some() || budget.calls_per_frame.is_some() {
-                    if let Some(table) = ctx.main_table(capture) {
-                        let frames = table.frames().max(1) as f64;
-                        let cells = table.cells(id);
-                        let total: u128 = cells.iter().map(|c| u128::from(c.total_ns)).sum();
-                        let calls: u64 = cells.iter().map(|c| u64::from(c.count)).sum();
-                        checks.push((
-                            "time/frame",
-                            budget.per_frame_ms,
-                            total as f64 / frames,
-                            1e6,
-                        ));
-                        checks.push((
-                            "calls/frame",
-                            budget.calls_per_frame,
-                            calls as f64 / frames,
-                            0.0,
-                        ));
-                    } else {
-                        out.push(
-                            Insight::new(
-                                InsightKind::ZoneBudget,
-                                Severity::Warn,
-                                format!("{key}: per-frame budget without frames"),
-                            )
-                            .detail("the capture has no frame set; per_frame_ms / calls_per_frame were not checked"),
-                        );
-                    }
+                if per_frame && let Some(table) = table {
+                    let frames = table.frames().max(1) as f64;
+                    let cells = table.cells(id);
+                    let total: u128 = cells.iter().map(|c| u128::from(c.total_ns)).sum();
+                    let calls: u64 = cells.iter().map(|c| u64::from(c.count)).sum();
+                    checks.push((
+                        "time/frame",
+                        budget.per_frame_ms,
+                        total as f64 / frames,
+                        1e6,
+                    ));
+                    checks.push((
+                        "calls/frame",
+                        budget.calls_per_frame,
+                        calls as f64 / frames,
+                        0.0,
+                    ));
                 }
                 let name = name_of(capture, id);
                 for (label, limit, value, scale) in checks {
@@ -362,6 +369,10 @@ impl Rule for ZoneBudgetRule {
                         fmt_ns(q[2] as f64),
                     ))
                     .metric(value, Some(limit_v))
+                    // Бюджет + колсайт + метрика: у колсайта может быть
+                    // несколько нарушенных порогов (и бюджетов — по имени
+                    // и по пути функции).
+                    .subject(format!("{key}/callsite:{}/{label}", id.raw()))
                     .with(Evidence::callsite(capture, id));
                     // Самый долгий экземпляр — куда смотреть на таймлайне.
                     let found = find_zones(capture, &FindQuery::new(ZoneMatcher::Callsite(id)));
@@ -409,6 +420,11 @@ impl Rule for RegressionRule {
                 r.z,
             )
         };
+        // Предмет — ключ колсайта сравнения (имя, путь функции, файл): он
+        // один и тот же в базе и в новой записи.
+        let subject = |r: &crate::analysis::DiffRow| {
+            format!("{}|{}|{}", r.key.name, r.key.function, r.key.file)
+        };
         let evidence = |r: &crate::analysis::DiffRow| {
             r.new
                 .as_ref()
@@ -445,7 +461,8 @@ impl Rule for RegressionRule {
                     f64::MAX
                 },
                 Some(rel_limit),
-            );
+            )
+            .subject(subject(r));
             if let Some(e) = evidence(r) {
                 insight = insight.with(e);
             }
@@ -463,7 +480,8 @@ impl Rule for RegressionRule {
                 ),
             )
             .detail(describe(r))
-            .metric(r.rel * 100.0, Some(-rel_limit));
+            .metric(r.rel * 100.0, Some(-rel_limit))
+            .subject(subject(r));
             if let Some(e) = evidence(r) {
                 insight = insight.with(e);
             }
@@ -510,7 +528,8 @@ impl Rule for InstrumentationRule {
                     fmt_ns(report.estimated_ns),
                     fmt_ns(report.busy_ns as f64)
                 ))
-                .metric(report.share_of_busy * 100.0, Some(max)),
+                .metric(report.share_of_busy * 100.0, Some(max))
+                .subject("total"),
             );
         }
         // Уже выключенные и прореженные колсайты совет «в выборку» не
@@ -548,6 +567,7 @@ impl Rule for InstrumentationRule {
                     c.share_of_parent * 100.0,
                     Some(ctx.budgets.overhead.parent_share_pct),
                 )
+                .subject(format!("callsite:{}", c.location.raw()))
                 .with(Evidence::callsite(capture, c.location)),
             );
         }
@@ -582,7 +602,8 @@ impl Rule for ProfilerRule {
                 ),
             )
             .detail("blocks lost by the transport or the sink backlog (seq gaps) or corrupted data; open zones at those points were closed as unterminated")
-            .metric((loss.lost_blocks + loss.malformed_records) as f64, Some(0.0)),
+            .metric((loss.lost_blocks + loss.malformed_records) as f64, Some(0.0))
+            .subject("transport"),
         ]
     }
 }
@@ -634,7 +655,8 @@ impl Rule for DataLossRule {
             ),
         )
         .detail(detail)
-        .metric(loss.drop_ratio * 100.0, limit);
+        .metric(loss.drop_ratio * 100.0, limit)
+        .subject("events");
         for t in loss.threads.iter().take(5) {
             insight = insight.with(Evidence::Thread {
                 id: t.thread_id,
@@ -712,7 +734,8 @@ impl Rule for RestrictedRule {
                 format!("{off} callsite(s) off, {sampled} sampled: their statistics are partial"),
             )
             .detail(detail)
-            .metric(restricted.len() as f64, None);
+            .metric(restricted.len() as f64, None)
+            .subject("callsites");
             for (id, _) in restricted.iter().take(10) {
                 insight = insight.with(Evidence::callsite(capture, *id));
             }
@@ -749,7 +772,8 @@ impl Rule for RestrictedRule {
                 ),
             )
             .detail(detail)
-            .metric(total.count as f64, None);
+            .metric(total.count as f64, None)
+            .subject("filtered");
             for (id, _) in per.iter().take(10) {
                 insight = insight.with(Evidence::callsite(capture, *id));
             }
@@ -834,6 +858,7 @@ impl Rule for IdleMainRule {
                 idle * 100.0,
                 Some(t.max_idle_main_pct.unwrap_or(t.info_idle_main_pct)),
             )
+            .subject(format!("thread:{}", lane.thread_id()))
             .with(Evidence::Thread {
                 id: lane.thread_id(),
                 name: lane.name().to_owned(),
@@ -893,6 +918,7 @@ impl Rule for NoisyRule {
                     fmt_ns(s.stddev_ns as f64)
                 ))
                 .metric(ratio, Some(h.noisy_ratio))
+                .subject(format!("callsite:{}", s.location.raw()))
                 .with(Evidence::callsite(capture, s.location))
             })
             .collect()
@@ -901,18 +927,33 @@ impl Rule for NoisyRule {
 
 // ── lock.* ──────────────────────────────────────────────────────────────
 
-/// Порог `lock.hotspot` без бюджета: ожидание блокировки, % времени
-/// ждавшего потока.
+/// Порог `lock.hotspot` без бюджета: поток ждёт блокировку не меньше
+/// 5 % своего времени жизни.
 const LOCK_WAIT_PCT: f64 = 5.0;
-/// Порог `lock.long_hold` без бюджета: удержание дольше кадра, из-за
-/// которого кто-то ждал.
+/// Порог `lock.long_hold` без бюджета: удержание, из-за которого кто-то
+/// ждал, дольше кадра (16 мс).
 const LOCK_LONG_HOLD_NS: u64 = 16_000_000;
 
-/// `lock.hotspot` и `lock.long_hold` (`prof_core::sync`): конкуренция за
-/// блокировку (ожидание ждавшего потока ≥ `wait_total_pct` бюджета, без
-/// бюджета — 5 %, `Warn`) и долгие удержания (≥ `max_hold_us` бюджета,
-/// без бюджета — удержание дольше кадра, из-за которого ждали, `Warn`).
-/// Бюджеты — `[lock."имя"]`; нарушение бюджета — `Error`.
+/// Порог бюджета годен: конечное число ≥ 0.
+fn valid_limit(v: f64) -> bool {
+    v.is_finite() && v >= 0.0
+}
+
+/// `lock.hotspot` и `lock.long_hold` (`prof_core::sync`), по имени
+/// блокировки за всю историю.
+///
+/// - `lock.hotspot` — доля ожидания самого ждущего потока от **его
+///   времени жизни** в истории ([`crate::analysis::thread_lifetimes`]):
+///   ≥ `wait_total_pct` бюджета — `Error`, без бюджета ≥ 5 % — `Warn`;
+/// - `lock.long_hold` — с бюджетом: самое долгое удержание ≥
+///   `max_hold_us` — `Error`; без бюджета: самое долгое удержание, **из-за
+///   которого ждали** ([`crate::analysis::LockSummary::longest_blocking_hold`]),
+///   дольше кадра (16 мс) — `Warn`. Долгое удержание без конкуренции само
+///   по себе не вывод.
+///
+/// Бюджеты — `[lock."имя"]`; неверный порог (отрицательный, не число)
+/// не применяется — `Warn` об этом ([`super::Budgets::validate`] отвергает
+/// его при загрузке).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct LockRule;
 
@@ -921,28 +962,74 @@ impl Rule for LockRule {
         "lock"
     }
 
+    #[allow(clippy::too_many_lines)]
     fn evaluate(&self, capture: &Capture, ctx: &InsightCtx<'_>) -> Vec<Insight> {
         let span = capture.time_range();
-        let len = span.len().max(1) as f64;
+        let report = crate::analysis::lock_report(capture, span, true);
         let mut out = Vec::new();
-        for s in crate::analysis::lock_report(capture, span, true) {
+        // Неверные пороги — сказать и не применять.
+        for (name, b) in &ctx.budgets.lock {
+            for (field, v) in [
+                ("wait_total_pct", b.wait_total_pct),
+                ("max_hold_us", b.max_hold_us),
+            ] {
+                if let Some(v) = v
+                    && !valid_limit(v)
+                {
+                    out.push(
+                        Insight::new(
+                            InsightKind::LockHotspot,
+                            Severity::Warn,
+                            format!(
+                                "[lock.\"{name}\"] {field} = {v}: not a finite number ≥ 0, ignored"
+                            ),
+                        )
+                        .detail("fix the budget file; Budgets::validate rejects it on load")
+                        .subject(format!("budget:{name}/{field}")),
+                    );
+                }
+            }
+        }
+        let lifetimes = if report.iter().any(|s| !s.waiters.is_empty()) {
+            crate::analysis::thread_lifetimes(capture)
+        } else {
+            std::collections::HashMap::new()
+        };
+        let now = capture.end_ns();
+        for s in report {
             let name = name_of(capture, s.key.lock);
             let budget = ctx.budgets.lock.get(&name);
-            // lock.hotspot: доля времени худшего из ждавших потоков.
-            let worst_thread = s.waiters.first().copied();
-            if let Some((thread, waited)) = worst_thread {
-                let share = waited as f64 / len * 100.0;
-                let (limit, severity) = match budget.and_then(|b| b.wait_total_pct) {
+            // lock.hotspot: поток с наибольшей долей ожидания от своего
+            // времени жизни.
+            let worst = s
+                .waiters
+                .iter()
+                .map(|&(thread, waited)| {
+                    let life = lifetimes.get(&thread).map_or(span, |r| {
+                        TimeRange::new(r.start_ns.max(span.start_ns), r.end_ns.min(span.end_ns))
+                    });
+                    let share = waited as f64 / life.len().max(1) as f64 * 100.0;
+                    (thread, waited, share.min(100.0))
+                })
+                .max_by(|a, b| a.2.total_cmp(&b.2).then(b.0.cmp(&a.0)));
+            if let Some((thread, waited, share)) = worst {
+                let (limit, severity) = match budget
+                    .and_then(|b| b.wait_total_pct)
+                    .filter(|&v| valid_limit(v))
+                {
                     Some(l) => (l, Severity::Error),
                     None => (LOCK_WAIT_PCT, Severity::Warn),
                 };
                 if share >= limit {
                     let mut detail = format!(
-                        "{} of {} acquisitions waited, total wait {}, longest {}",
+                        "{} of {} acquisitions waited, total wait {}, longest {}; \
+                         {} waited {} in total",
                         s.contended,
                         s.acquisitions,
                         fmt_ns(s.wait_total_ns as f64),
-                        fmt_ns(s.wait_max_ns as f64)
+                        fmt_ns(s.wait_max_ns as f64),
+                        thread_name(capture, thread),
+                        fmt_ns(waited as f64)
                     );
                     for (site, n, ns) in s.sites.iter().take(5) {
                         let _ = write!(
@@ -964,13 +1051,14 @@ impl Rule for LockRule {
                         InsightKind::LockHotspot,
                         severity,
                         format!(
-                            "lock {name}: {} waits {} of its time",
+                            "lock {name}: {} waits {} of its lifetime",
                             thread_name(capture, thread),
                             pct(share / 100.0)
                         ),
                     )
                     .detail(detail)
                     .metric(share, Some(limit))
+                    .subject(format!("lock:{}", s.key.lock.raw()))
                     .with(Evidence::callsite(capture, s.key.lock));
                     if let Some(w) = s.worst_wait {
                         insight =
@@ -984,43 +1072,52 @@ impl Rule for LockRule {
                 }
             }
             // lock.long_hold.
-            let (limit_ns, severity) = match budget.and_then(|b| b.max_hold_us) {
-                Some(us) => ((us * 1_000.0) as u64, Severity::Error),
-                None if s.contended > 0 => (LOCK_LONG_HOLD_NS, Severity::Warn),
-                None => (u64::MAX, Severity::Warn),
+            let hold_budget = budget
+                .and_then(|b| b.max_hold_us)
+                .filter(|&v| valid_limit(v));
+            let (hold, limit_ns, severity) = match hold_budget {
+                // `as` насыщается: огромный порог — u64::MAX.
+                Some(us) => (s.longest_hold, (us * 1_000.0) as u64, Severity::Error),
+                None => (s.longest_blocking_hold, LOCK_LONG_HOLD_NS, Severity::Warn),
             };
-            if let Some(h) = s.longest_hold
-                && s.hold_max_ns >= limit_ns
-            {
-                let end = h.start_ns + s.hold_max_ns;
-                out.push(
-                    Insight::new(
-                        InsightKind::LockLongHold,
-                        severity,
-                        format!(
-                            "lock {name}: held {} by {}",
-                            fmt_ns(s.hold_max_ns as f64),
-                            thread_name(capture, h.thread_id)
-                        ),
-                    )
-                    .detail(format!(
-                        "{} acquisitions, total hold {}; {} of them waited",
-                        s.acquisitions,
-                        fmt_ns(s.hold_total_ns as f64),
-                        s.contended
-                    ))
-                    .metric(
-                        s.hold_max_ns as f64 / 1_000.0,
-                        Some(limit_ns as f64 / 1_000.0),
-                    )
-                    .with(Evidence::callsite(capture, s.key.lock))
-                    .with(Evidence::range(TimeRange::new(h.start_ns, end)))
-                    .with(Evidence::Thread {
-                        id: h.thread_id,
-                        name: thread_name(capture, h.thread_id),
-                    }),
-                );
+            let Some(h) = hold else { continue };
+            let held = h.duration_or(now);
+            if held < limit_ns {
+                continue;
             }
+            let why = if hold_budget.is_some() {
+                ""
+            } else {
+                "; others waited for this hold"
+            };
+            out.push(
+                Insight::new(
+                    InsightKind::LockLongHold,
+                    severity,
+                    format!(
+                        "lock {name}: held {} by {}",
+                        fmt_ns(held as f64),
+                        thread_name(capture, h.thread_id)
+                    ),
+                )
+                .detail(format!(
+                    "{} acquisitions, held {} in total; {} of them waited{why}",
+                    s.acquisitions,
+                    fmt_ns(s.hold_total_ns as f64),
+                    s.contended
+                ))
+                .metric(held as f64 / 1_000.0, Some(limit_ns as f64 / 1_000.0))
+                .subject(format!("lock:{}", s.key.lock.raw()))
+                .with(Evidence::callsite(capture, s.key.lock))
+                .with(Evidence::range(TimeRange::new(
+                    h.start_ns,
+                    h.start_ns.saturating_add(held),
+                )))
+                .with(Evidence::Thread {
+                    id: h.thread_id,
+                    name: thread_name(capture, h.thread_id),
+                }),
+            );
         }
         // Бюджет на блокировку, которой нет в записи, — сказать, а не
         // молча считать выполненным.
@@ -1037,7 +1134,8 @@ impl Rule for LockRule {
                         Severity::Warn,
                         format!("[lock.\"{name}\"] budget: no such lock in the capture"),
                     )
-                    .detail("use prof_core::sync::{Mutex, RwLock}::named with this name"),
+                    .detail("use prof_core::sync::{Mutex, RwLock}::named with this name")
+                    .subject(format!("unknown:{name}")),
                 );
             }
         }
@@ -1061,9 +1159,9 @@ fn thread_name(capture: &Capture, thread: u32) -> String {
 
 // ── резерв ──────────────────────────────────────────────────────────────
 
-/// Зарезервированные виды (`alloc.*`, `lock.*`, `thread.starved`): данных
-/// для них нет, но если бюджет задан — `Info`, что он не проверен (CI не
-/// должен молча считать его выполненным).
+/// Зарезервированные виды (`alloc.*`): данных для них нет, но если
+/// бюджет задан — `Info`, что он не проверен (CI не должен молча считать
+/// его выполненным).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct ReservedRule;
 
@@ -1081,7 +1179,8 @@ impl Rule for ReservedRule {
                     Severity::Info,
                     "[alloc] budget not evaluated: allocation tracking (prof-alloc) is not implemented yet",
                 )
-                .detail("reserved rule kinds alloc.churn / alloc.leak (SPEC §6, phase 6)"),
+                .detail("reserved rule kinds alloc.churn / alloc.leak (SPEC §6, phase 6)")
+                .subject("alloc"),
             );
         }
         out

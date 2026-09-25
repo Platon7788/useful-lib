@@ -9,6 +9,7 @@
 
 mod chunked;
 mod control;
+mod cow;
 mod lane;
 mod locks;
 mod lod;
@@ -32,13 +33,16 @@ use crate::snapshot::Snapshot;
 pub use chunked::{ChunkIter, ChunkSlice, Zones};
 pub use control::{CallsiteControl, FilteredZones, RecordingSettings, StateChange};
 pub use lane::{Lane, LodRun, MessageEvent, OPEN, Zone};
-pub use locks::{LockHold, LockKey, LockTrack, LockWaitSpan};
+pub use locks::{
+    LockHold, LockKey, LockTrack, LockWaitSpan, ThreadWait, ThreadWaits, WaitRun, WaitRuns,
+};
 pub use series::{FrameSet, Series, SeriesKind};
 pub use stats::{Histogram, ScopeStats, StatsOrder, StatsScratch};
 
 pub(crate) use stats::{Acc, stddev_from_sums};
 pub use tree::{CallNode, CallTree, NO_NODE, TreeQuery};
 
+use cow::CowCell;
 use tree::HistoryTree;
 
 type FastMap<K, V> = HashMap<K, V, FixedState>;
@@ -144,7 +148,8 @@ impl StatsQuery {
     }
 }
 
-/// Запас удержания: превышен предел — срез до `1 − 1/20` (95 %).
+/// Делитель запаса удержания: превышен предел — срез до `1 − 1/20` от
+/// него (95 %), т. е. запас 5 %.
 const RETENTION_HEADROOM: u64 = 20;
 
 /// Политика удержания истории ([`Capture::enforce`]). Предел держится с
@@ -154,7 +159,9 @@ const RETENTION_HEADROOM: u64 = 20;
 pub struct Retention {
     /// Хранить не дольше, нс от последнего события. `None` — без предела.
     pub max_age_ns: Option<u64>,
-    /// Хранить не больше зон. `None` — без предела.
+    /// Хранить не больше зон (удержания и ожидания блокировок
+    /// `prof_core::sync` считаются сюда же, по одной на запись). `None` —
+    /// без предела.
     pub max_zones: Option<usize>,
 }
 
@@ -205,7 +212,7 @@ pub struct MemoryUsage {
     pub lod: usize,
     /// Текст: приписки зон, строки, сообщения.
     pub text: usize,
-    /// Кадры, графики, прочее.
+    /// Кадры, графики, блокировки, прочее.
     pub other: usize,
 }
 
@@ -262,25 +269,41 @@ pub struct Annotation {
 }
 
 /// История: дорожки потоков, кадры, ряды, статистика.
+///
+/// # Снимки
+///
+/// Клон дешёв и не копирует историю: зоны, узлы, суммы, пирамида,
+/// сообщения, точки рядов, отметки кадров, удержания и ожидания
+/// блокировок лежат в кусочных хранилищах с общими `Arc`-кусками
+/// (очередь кусков — персистентная, клон хранилища — `O(1)` при любой
+/// длине), дерево вызовов истории — тоже, а дорожки, ряды, наборы кадров,
+/// экземпляры блокировок, накопители колсайтов и мелкие списки — сами под
+/// `Arc`. [`Capture::snapshot`] (публикация [`crate::LiveCapture`]) сверх
+/// того делает общими дорожки, ряды, наборы кадров и накопители без копии:
+/// следующий снимок не копирует части, в которые с прошлого ничего не
+/// пришло, а у остальных первое изменение копирует только открытые части
+/// хранилищ (≤ 64 элементов) — одна проверка на публикацию, а не на
+/// событие. Цена — `O(дорожки × глубины + ряды + экземпляры + колсайты)`
+/// указателей и небольших хвостов, без `O(n)`.
 #[derive(Clone, Debug)]
 pub struct Capture {
     info: Option<Arc<StreamInfo>>,
     has_time: bool,
-    locations: Vec<Location>,
-    lanes: Vec<Lane>,
+    locations: Arc<Vec<Location>>,
+    lanes: Vec<CowCell<Lane>>,
     lane_of: FastMap<u32, usize>,
     frames: Vec<FrameSet>,
     frame_of: FastMap<u32, usize>,
     series: Vec<Series>,
     series_of: FastMap<u32, usize>,
     plot_defs: FastMap<u32, PlotDef>,
-    annotations: Vec<Annotation>,
-    app_info: Vec<String>,
-    clock_calib: Vec<(u64, u64)>,
-    gaps: Vec<GapEvent>,
+    annotations: Arc<Vec<Annotation>>,
+    app_info: Arc<Vec<String>>,
+    clock_calib: Arc<Vec<(u64, u64)>>,
+    gaps: Arc<Vec<GapEvent>>,
     control: control::ControlState,
     locks: locks::Locks,
-    totals: Vec<Acc>,
+    totals: Vec<CowCell<Acc>>,
     tree: HistoryTree,
     integrity: Integrity,
     start_ns: u64,
@@ -288,6 +311,10 @@ pub struct Capture {
     zone_count: usize,
     generation: u64,
     max_depth: usize,
+    /// Следующий `seq` дорожек, чьи блоки выброшены на паузе
+    /// ([`Capture::ingest_paused`]): вне дорожки, чтобы пауза не снимала
+    /// её общность со снимками на каждом блоке.
+    skipped_seq: FastMap<u32, u64>,
 }
 
 impl Default for Capture {
@@ -303,7 +330,7 @@ impl Capture {
         Self {
             info: None,
             has_time: false,
-            locations: Vec::new(),
+            locations: Arc::default(),
             lanes: Vec::new(),
             lane_of: FastMap::default(),
             frames: Vec::new(),
@@ -311,10 +338,10 @@ impl Capture {
             series: Vec::new(),
             series_of: FastMap::default(),
             plot_defs: FastMap::default(),
-            annotations: Vec::new(),
-            app_info: Vec::new(),
-            clock_calib: Vec::new(),
-            gaps: Vec::new(),
+            annotations: Arc::default(),
+            app_info: Arc::default(),
+            clock_calib: Arc::default(),
+            gaps: Arc::default(),
             control: control::ControlState::default(),
             locks: locks::Locks::default(),
             totals: Vec::new(),
@@ -325,7 +352,37 @@ impl Capture {
             zone_count: 0,
             generation: 0,
             max_depth: 0,
+            skipped_seq: FastMap::default(),
         }
+    }
+
+    /// Снимок истории для публикации и фоновой работы: клон (см. «Снимки»
+    /// у [`Capture`]), после которого история и снимок делят всё
+    /// неизменное. В отличие от `clone`, сначала делает общими дорожки и
+    /// накопители колсайтов этой истории (без копии): дорожка, в которую
+    /// до следующего снимка ничего не придёт, не копируется вовсе, а
+    /// первое изменение остальных копирует только открытые части их
+    /// хранилищ. `O(дорожки + колсайты)`.
+    pub fn snapshot(&mut self) -> Self {
+        for lane in &mut self.lanes {
+            lane.share();
+        }
+        for acc in &mut self.totals {
+            acc.share();
+        }
+        for frames in &mut self.frames {
+            frames.share();
+        }
+        for series in &mut self.series {
+            series.share();
+        }
+        self.locks.share();
+        self.clone()
+    }
+
+    #[inline]
+    fn lane_mut(&mut self, lane: usize) -> &mut Lane {
+        self.lanes[lane].get_mut()
     }
 
     // ── Чтение ──────────────────────────────────────────────────────────
@@ -363,21 +420,21 @@ impl Capture {
     #[inline]
     #[must_use]
     pub fn lanes(&self) -> impl ExactSizeIterator<Item = &Lane> {
-        self.lanes.iter()
+        self.lanes.iter().map(|l| &**l)
     }
 
     /// Дорожка по номеру в [`Capture::lanes`].
     #[inline]
     #[must_use]
     pub fn lane_at(&self, index: usize) -> Option<&Lane> {
-        self.lanes.get(index)
+        self.lanes.get(index).map(|l| &**l)
     }
 
     /// Дорожка потока.
     #[inline]
     #[must_use]
     pub fn lane(&self, thread_id: u32) -> Option<&Lane> {
-        self.lane_of.get(&thread_id).map(|&i| &self.lanes[i])
+        self.lane_of.get(&thread_id).map(|&i| &*self.lanes[i])
     }
 
     /// Потоки `(id, имя)` в порядке появления.
@@ -432,7 +489,7 @@ impl Capture {
         let at = self
             .annotations
             .partition_point(|a| a.start_ns <= annotation.start_ns);
-        self.annotations.insert(at, annotation);
+        Arc::make_mut(&mut self.annotations).insert(at, annotation);
         self.generation += 1;
     }
 
@@ -440,7 +497,7 @@ impl Capture {
     pub fn remove_annotation(&mut self, index: usize) -> Option<Annotation> {
         (index < self.annotations.len()).then(|| {
             self.generation += 1;
-            self.annotations.remove(index)
+            Arc::make_mut(&mut self.annotations).remove(index)
         })
     }
 
@@ -544,7 +601,8 @@ impl Capture {
             m.lod += lod;
             m.text += text;
         }
-        m.indexes += self.tree.heap_bytes() + self.totals.capacity() * std::mem::size_of::<Acc>();
+        m.indexes +=
+            self.tree.heap_bytes() + self.totals.capacity() * std::mem::size_of::<CowCell<Acc>>();
         m.other += self.frames.iter().map(FrameSet::heap_bytes).sum::<usize>()
             + self.series.iter().map(Series::heap_bytes).sum::<usize>()
             + self.gaps.capacity() * std::mem::size_of::<GapEvent>()
@@ -554,10 +612,33 @@ impl Capture {
     }
 
     /// Блокировки (`prof_core::sync`): удержания и ожидания по
-    /// экземплярам, в порядке появления.
+    /// экземплярам (экземпляры — в порядке появления, внутри — по
+    /// времени начала). Опустевшие удержанием истории экземпляры
+    /// удаляются.
     #[must_use]
     pub fn locks(&self) -> &[LockTrack] {
         self.locks.tracks()
+    }
+
+    /// Экземпляр блокировки по ключу (`O(1)`).
+    #[must_use]
+    pub fn lock_track(&self, key: LockKey) -> Option<&LockTrack> {
+        self.locks.track_of(key)
+    }
+
+    /// Ожидания потока `thread_id` по всем блокировкам, по началу —
+    /// индекс, который ведётся при приёме (обычно добавлением в конец) и
+    /// срезается удержанием истории вместе с треками; снимок делит его без
+    /// копии. Для полосы ожиданий за `O(пикселей)`:
+    /// [`ThreadWaits::runs`]. Пусто — поток не ждал.
+    ///
+    /// Удержание срезает из индекса ровно ожидания, кончившиеся до среза;
+    /// экземпляр ([`Capture::locks`]) может держать такие чуть дольше (до
+    /// своего префиксного максимума концов). Всё, что кончилось не раньше
+    /// среза, есть и там, и там.
+    #[must_use]
+    pub fn thread_waits(&self, thread_id: u32) -> ThreadWaits<'_> {
+        self.locks.thread_waits(thread_id)
     }
 
     /// Самый ранний хранимый момент.
@@ -616,8 +697,7 @@ impl Capture {
 
     /// Открытые зоны всех потоков: `(поток, глубина, зона)`.
     pub fn open_zones(&self) -> impl Iterator<Item = (&Lane, usize, &Zone)> {
-        self.lanes
-            .iter()
+        self.lanes()
             .flat_map(|lane| lane.open_zones().map(move |(d, z)| (lane, d, z)))
     }
 
@@ -638,6 +718,7 @@ impl Capture {
         let end = blocks.end.min(snapshot.blocks.len());
         let start = blocks.start.min(end);
         if start == 0 {
+            self.locks.begin_batch(self.end_ns);
             self.ingest_tables(snapshot);
         }
         for block in &snapshot.blocks[start..end] {
@@ -649,13 +730,126 @@ impl Capture {
         self.generation += 1;
     }
 
+    /// Принять слив на паузе живой истории ([`crate::LiveCapture`]):
+    /// таблицы и системный поток — определения колсайтов, потоков и
+    /// графиков, сведения о приложении, настройки записи и состояния
+    /// колсайтов, калибровку часов; события потоков выбрасываются, и
+    /// диапазон истории не растёт. Зоны, открытые к паузе, закрываются
+    /// незавершёнными в последний известный момент дорожки (их концы
+    /// выброшены); `seq` дорожки продолжается — пауза не считается
+    /// потерей блоков. `true` — история изменилась.
+    pub fn ingest_paused(&mut self, snapshot: &Snapshot) -> bool {
+        let known = (self.locations.len(), self.plot_defs.len());
+        self.ingest_tables(snapshot);
+        let mut changed = known != (self.locations.len(), self.plot_defs.len());
+        for block in &snapshot.blocks {
+            changed |= if block.stream_id == 0 {
+                self.ingest_definitions(&block.bytes)
+            } else {
+                self.skip_block(&block.bytes)
+            };
+        }
+        self.ingest_thread_names(snapshot);
+        if changed {
+            self.generation += 1;
+        }
+        changed
+    }
+
+    /// Системный блок на паузе: всё, кроме событий во времени (они
+    /// растянули бы замершую историю). `true` — что-то принято.
+    fn ingest_definitions(&mut self, block: &[u8]) -> bool {
+        let Ok(reader) = BlockReader::new(block) else {
+            self.integrity.malformed_records += 1;
+            return false;
+        };
+        let info = self.info.as_deref().cloned().unwrap_or_default();
+        let mut changed = false;
+        for record in reader {
+            let Ok(record) = record else {
+                self.integrity.malformed_records += 1;
+                break;
+            };
+            match record {
+                Record::DefCallsite { .. }
+                | Record::DefThread { .. }
+                | Record::ThreadRename { .. }
+                | Record::DefPlot { .. }
+                | Record::AppInfo { .. }
+                | Record::ClockCalib { .. } => {
+                    self.apply(None, &info, record);
+                    changed = true;
+                }
+                Record::Unknown { kind, payload } => {
+                    // Состояния колсайтов и настройки записи — без отметки
+                    // во времени.
+                    if let Some(record) = crate::control::ControlRecord::decode(kind, payload) {
+                        self.control.apply(record, &info);
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    /// Блок потока на паузе: события выбрасываются, дорожка помнит `seq`
+    /// и закрывает открытые зоны; `ThreadExit` помечает дорожку
+    /// завершённой (без отметки во времени: удержания блокировок и зоны
+    /// закрываются последним известным моментом). `true` — зоны закрыты
+    /// или поток завершён.
+    fn skip_block(&mut self, block: &[u8]) -> bool {
+        let Ok(reader) = BlockReader::new(block) else {
+            return false;
+        };
+        let header = reader.header();
+        let mut changed = false;
+        if let Some(&lane) = self.lane_of.get(&header.stream_id) {
+            // `seq` — вне дорожки: дорожка без открытых зон остаётся
+            // общей со снимком.
+            self.skipped_seq
+                .insert(header.stream_id, header.seq.saturating_add(1));
+            let (thread, t) = (self.lanes[lane].thread_id, self.lanes[lane].last_ns);
+            if self.lanes[lane].open > 0 {
+                self.close_from(lane, 0, t);
+                changed = true;
+            }
+            // События потока выброшены: открытые удержания — «конец
+            // потерян» в последний известный момент, начатые ожидания
+            // забыты (их «захвачена» выброшена — иначе ожидание до паузы
+            // склеилось бы с захватом после неё).
+            changed |= self.locks.on_loss(thread, t);
+        }
+        // `ThreadExit` — последняя запись блока выхода; на испорченной
+        // записи разбор блока прекращается.
+        for record in reader {
+            let stream_id = match record {
+                Ok(Record::ThreadExit { stream_id }) => stream_id,
+                Ok(_) => continue,
+                Err(_) => break,
+            };
+            let Some(&lane) = self.lane_of.get(&stream_id) else {
+                continue;
+            };
+            if self.lanes[lane].exited {
+                continue;
+            }
+            let (thread, t) = (self.lanes[lane].thread_id, self.lanes[lane].last_ns);
+            self.locks.on_exit(thread, t);
+            self.close_lane(lane);
+            changed = true;
+        }
+        changed
+    }
+
     fn ingest_tables(&mut self, snapshot: &Snapshot) {
         self.set_info(&snapshot.info);
         // Колсайты процесса берём таблицей (строки `'static`, без копий);
         // записи `DefCallsite` в системном блоке тогда уже известны.
-        if snapshot.locations.len() > self.locations.len() {
-            self.locations
-                .extend_from_slice(&snapshot.locations[self.locations.len()..]);
+        let known = self.locations.len();
+        if snapshot.locations.len() > known {
+            Arc::make_mut(&mut self.locations).extend_from_slice(&snapshot.locations[known..]);
         }
         for (id, def) in snapshot.plots.iter() {
             self.plot_defs.insert(id.raw(), *def);
@@ -667,9 +861,15 @@ impl Capture {
         // а таблица чинит имена, если системные блоки потерялись.
         for t in snapshot.threads.iter() {
             if let Some(&lane) = self.lane_of.get(&t.stream_id) {
-                let l = &mut self.lanes[lane];
+                // Без изменений дорожку не трогать: она общая со снимками.
+                let l = &self.lanes[lane];
+                let rename = !t.name.is_empty() && l.name != t.name;
+                if l.os_tid == t.os_tid && !rename {
+                    continue;
+                }
+                let l = self.lane_mut(lane);
                 l.os_tid = t.os_tid;
-                if !t.name.is_empty() && l.name != t.name {
+                if rename {
                     l.name = Arc::clone(&t.name);
                 }
             }
@@ -699,11 +899,15 @@ impl Capture {
             end = f.index_offset;
         }
         let mut scratch = Vec::new();
+        // Файл идёт поток за потоком: рубежа уточнения держателей нет —
+        // один проход по полной истории в конце.
+        self.locks.begin_bulk();
         let result = scan_stream(&bytes[base..end], &mut scratch, |item| match item {
             StreamItem::Block { bytes, .. } => self.ingest_block(bytes),
             StreamItem::Index { .. } => {}
             StreamItem::Corrupt { .. } => self.integrity.malformed_records += 1,
         });
+        self.locks.end_bulk();
         if let Some(f) = footer {
             let at = f.index_offset + crate::format::FRAME_HEADER_BYTES;
             if let Some(index) = bytes
@@ -711,8 +915,9 @@ impl Capture {
                 .and_then(|b| FileIndex::decode(b).ok())
             {
                 let info = self.info.as_deref().cloned().unwrap_or_default();
+                let annotations = Arc::make_mut(&mut self.annotations);
                 for a in index.annotations {
-                    self.annotations.push(Annotation {
+                    annotations.push(Annotation {
                         start_ns: info.ticks_to_ns(a.start_tick),
                         end_ns: info.ticks_to_ns(a.end_tick),
                         color: a.color,
@@ -721,7 +926,7 @@ impl Capture {
                         user: true,
                     });
                 }
-                self.annotations.sort_by_key(|a| a.start_ns);
+                annotations.sort_by_key(|a| a.start_ns);
             }
         }
         self.generation += 1;
@@ -742,17 +947,21 @@ impl Capture {
             let lane = self.lane_index(header.stream_id, "");
             // Разрыв `seq` — блоки потеряны в транспорте: состояние стека
             // неизвестно, открытые зоны закрываем незавершёнными.
-            let l = &mut self.lanes[lane];
-            if let Some(expected) = l.next_seq
+            let skipped = self.skipped_seq.remove(&header.stream_id);
+            let l = self.lanes[lane].get_mut();
+            if let Some(expected) = skipped.or(l.next_seq)
                 && header.seq > expected
             {
                 self.integrity.lost_blocks += header.seq - expected;
                 let t = l.last_ns;
                 self.close_from(lane, 0, t);
+                self.locks.on_loss(header.stream_id, t);
             }
-            self.lanes[lane].next_seq = Some(header.seq.saturating_add(1));
+            self.lane_mut(lane).next_seq = Some(header.seq.saturating_add(1));
             if header.dropped_before > 0 {
-                let l = &mut self.lanes[lane];
+                let t = self.lanes[lane].last_ns;
+                self.locks.on_loss(header.stream_id, t);
+                let l = self.lanes[lane].get_mut();
                 l.dropped = l.dropped.saturating_add(header.dropped_before);
                 self.integrity.dropped_events = self
                     .integrity
@@ -771,6 +980,21 @@ impl Capture {
             };
             self.apply(lane, &info, record);
         }
+        // Держатели ожиданий, чьи удержания пришли этим блоком; рубеж —
+        // наименьший последний момент живых потоков (удержание, начатое
+        // раньше, уже принято).
+        let frontier = if self.locks.has_pending() {
+            self.lanes
+                .iter()
+                .filter(|l| !l.exited)
+                .map(|l| l.last_ns)
+                .min()
+                .unwrap_or(u64::MAX)
+                .max(self.locks.frontier_floor())
+        } else {
+            0
+        };
+        self.locks.settle(frontier);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -803,13 +1027,13 @@ impl Capture {
                 if let Some(lane) = lane
                     && let Some(depth) = self.lanes[lane].open.checked_sub(1)
                 {
-                    self.lanes[lane].append_text(depth, text);
+                    self.lane_mut(lane).append_text(depth, text);
                 }
             }
             Record::ZoneValue { value } => {
                 if let Some(lane) = lane
                     && let Some(depth) = self.lanes[lane].open.checked_sub(1)
-                    && let Some(extra) = self.lanes[lane].extra_mut(depth)
+                    && let Some(extra) = self.lanes[lane].get_mut().extra_mut(depth)
                 {
                     extra.value = Some(value);
                 }
@@ -817,7 +1041,7 @@ impl Capture {
             Record::ZoneColor { color } => {
                 if let Some(lane) = lane
                     && let Some(depth) = self.lanes[lane].open.checked_sub(1)
-                    && let Some(extra) = self.lanes[lane].extra_mut(depth)
+                    && let Some(extra) = self.lanes[lane].get_mut().extra_mut(depth)
                 {
                     extra.color = Some(color);
                 }
@@ -864,7 +1088,7 @@ impl Capture {
             } => {
                 if let Some(lane) = lane {
                     let t = self.stamp(lane, info.ticks_to_ns(tick));
-                    let l = &mut self.lanes[lane];
+                    let l = self.lanes[lane].get_mut();
                     let span = l.push_text(text);
                     l.messages.push(MessageEvent {
                         time_ns: t,
@@ -903,11 +1127,11 @@ impl Capture {
                         self.integrity.malformed_records += 1;
                         return;
                     }
-                    self.locations
-                        .resize(index + 1, Location::new("?", "", 0, ""));
-                    self.locations[index] = location;
+                    let locations = Arc::make_mut(&mut self.locations);
+                    locations.resize(index + 1, Location::new("?", "", 0, ""));
+                    locations[index] = location;
                 } else if self.locations[index].name == "?" {
-                    self.locations[index] = location;
+                    Arc::make_mut(&mut self.locations)[index] = location;
                 }
             }
             Record::DefThread {
@@ -917,16 +1141,20 @@ impl Capture {
                 ..
             } => {
                 let lane = self.lane_index(stream_id, name);
-                let l = &mut self.lanes[lane];
-                l.os_tid = os_tid;
-                if !name.is_empty() && l.name.as_ref() != name {
-                    l.name = Arc::from(name);
+                let l = &self.lanes[lane];
+                let rename = !name.is_empty() && l.name.as_ref() != name;
+                if l.os_tid != os_tid || rename {
+                    let l = self.lane_mut(lane);
+                    l.os_tid = os_tid;
+                    if rename {
+                        l.name = Arc::from(name);
+                    }
                 }
             }
             Record::ThreadRename { stream_id, name } => {
                 let lane = self.lane_index(stream_id, name);
                 if !name.is_empty() && self.lanes[lane].name.as_ref() != name {
-                    self.lanes[lane].name = Arc::from(name);
+                    self.lane_mut(lane).name = Arc::from(name);
                 }
             }
             Record::DefPlot { id, def } => {
@@ -934,12 +1162,12 @@ impl Capture {
             }
             Record::AppInfo { text } => {
                 if !self.app_info.iter().any(|t| t == text) {
-                    self.app_info.push(text.to_owned());
+                    Arc::make_mut(&mut self.app_info).push(text.to_owned());
                 }
             }
             Record::ClockCalib { tick, os_ns } => {
                 if self.clock_calib.last().is_none_or(|&(t, _)| t < tick) {
-                    self.clock_calib.push((tick, os_ns));
+                    Arc::make_mut(&mut self.clock_calib).push((tick, os_ns));
                 }
             }
             Record::Gap {
@@ -959,11 +1187,14 @@ impl Capture {
                     events,
                 };
                 let at = self.gaps.partition_point(|g| g.to_ns <= t);
-                self.gaps.insert(at, gap);
+                Arc::make_mut(&mut self.gaps).insert(at, gap);
+                // «Отпущена» могла потеряться: открытые удержания потока —
+                // до начала потери (пришедшее потом «отпущена» продлит).
+                self.locks.on_loss(gap.thread_id, gap.from_ns);
                 // Открытые у нас зоны глубже, чем у производителя, свой
                 // конец потеряли.
                 self.close_from(lane, usize::from(open_depth.unwrap_or(0)), t);
-                let l = &mut self.lanes[lane];
+                let l = self.lanes[lane].get_mut();
                 for d in 0..l.open {
                     if let Some(z) = l.depths.get_mut(d).and_then(|v| v.last_mut()) {
                         z.mark_gap();
@@ -1012,13 +1243,17 @@ impl Capture {
                 tick,
                 lock,
                 instance,
+                lost_end,
             } => {
                 let t = self.stamp_opt(lane, info.ticks_to_ns(tick));
-                self.locks.release(thread, LockKey { lock, instance }, t);
+                self.locks
+                    .release_as(thread, LockKey { lock, instance }, t, lost_end);
             }
             Record::DropReport { .. } => {}
             Record::ThreadExit { stream_id } => {
                 let lane = lane.unwrap_or_else(|| self.lane_index(stream_id, ""));
+                let (thread, t) = (self.lanes[lane].thread_id, self.lanes[lane].last_ns);
+                self.locks.on_exit(thread, t);
                 self.close_lane(lane);
             }
         }
@@ -1039,7 +1274,7 @@ impl Capture {
         } else {
             Arc::from(name)
         };
-        self.lanes.push(Lane::new(thread_id, name));
+        self.lanes.push(CowCell::Own(Lane::new(thread_id, name)));
         let index = self.lanes.len() - 1;
         self.lane_of.insert(thread_id, index);
         index
@@ -1050,13 +1285,13 @@ impl Capture {
     /// `None`.
     fn frame_set_index(&mut self, frame_set: LocationId, discontinuous: bool) -> Option<usize> {
         if let Some(&index) = self.frame_of.get(&frame_set.raw()) {
-            return (self.frames[index].discontinuous == discontinuous).then_some(index);
+            return (self.frames[index].is_discontinuous() == discontinuous).then_some(index);
         }
         let name = self.location(frame_set).map(|l| l.name.clone());
         let same = self.frames.iter().position(|f| {
-            f.discontinuous == discontinuous
+            f.is_discontinuous() == discontinuous
                 && name.is_some()
-                && self.location(f.location).map(|l| &l.name) == name.as_ref()
+                && self.location(f.location()).map(|l| &l.name) == name.as_ref()
         });
         let index = same.unwrap_or_else(|| {
             self.frames.push(FrameSet::new(frame_set, discontinuous));
@@ -1070,7 +1305,7 @@ impl Capture {
     /// ядер и испорченных файлов).
     #[inline]
     fn stamp(&mut self, lane: usize, t: u64) -> u64 {
-        let l = &mut self.lanes[lane];
+        let l = self.lanes[lane].get_mut();
         let t = t.max(l.last_ns);
         l.last_ns = t;
         self.note_time(t)
@@ -1103,7 +1338,7 @@ impl Capture {
         value: Option<ZoneValue>,
         color: Option<u32>,
     ) {
-        let l = &mut self.lanes[lane];
+        let l = self.lanes[lane].get_mut();
         let depth = l.open;
         l.ensure_depth(depth);
         let mut zone = Zone::new(t, location);
@@ -1145,11 +1380,11 @@ impl Capture {
     fn close_lane(&mut self, lane: usize) {
         let t = self.lanes[lane].last_ns;
         self.close_from(lane, 0, t);
-        self.lanes[lane].exited = true;
+        self.lane_mut(lane).exited = true;
     }
 
     fn close_top(&mut self, lane: usize, t: u64, orphan: bool) {
-        let l = &mut self.lanes[lane];
+        let l = self.lanes[lane].get_mut();
         if l.open == 0 {
             return;
         }
@@ -1170,7 +1405,7 @@ impl Capture {
             *active = active.saturating_sub(1);
         }
         if let Some(sums) = l.sums.get_mut(depth) {
-            sums.on_close(zone.start_ns, zone.end_ns);
+            sums.on_close(zone.start_ns, zone.end_ns, l.depths[depth].view());
         }
         if let Some(&node) = l.nodes.get(depth).and_then(|v| v.last()) {
             self.tree.add(node, duration, self_ns);
@@ -1192,9 +1427,9 @@ impl Capture {
             if index >= MAX_CALLSITE_INDEX || index >= self.locations.len() + CALLSITE_SLACK {
                 return None;
             }
-            self.totals.resize_with(index + 1, Acc::default);
+            self.totals.resize_with(index + 1, CowCell::default);
         }
-        self.totals.get_mut(index)
+        self.totals.get_mut(index).map(CowCell::get_mut)
     }
 
     fn push_series(&mut self, location: LocationId, kind: SeriesKind, t: u64, v: f64, thread: u32) {
@@ -1204,9 +1439,9 @@ impl Capture {
                 // Ряд — по имени и виду: один ряд из разных мест раскрытия.
                 let name = self.location(location).map(|l| l.name.clone());
                 let same = self.series.iter().position(|s| {
-                    s.kind == kind
+                    s.kind() == kind
                         && name.is_some()
-                        && self.location(s.location).map(|l| &l.name) == name.as_ref()
+                        && self.location(s.location()).map(|l| &l.name) == name.as_ref()
                 });
                 let index = same.unwrap_or_else(|| {
                     self.series.push(Series::new(location, kind));
@@ -1235,7 +1470,18 @@ impl Capture {
         }
         let mut removed_total = 0usize;
         for lane_index in 0..self.lanes.len() {
-            let lane = &mut self.lanes[lane_index];
+            // Дорожку, которой нечего удалять, не трогать: она общая со
+            // снимками.
+            let cell = &self.lanes[lane_index];
+            let stale = cell
+                .depths
+                .iter()
+                .any(|z| z.first().is_some_and(|z| z.end_ns < cut_ns))
+                || cell.messages.first().is_some_and(|m| m.time_ns < cut_ns);
+            if !stale {
+                continue;
+            }
+            let lane = self.lanes[lane_index].get_mut();
             let mut removed_lane = 0usize;
             for depth in 0..lane.depths.len() {
                 let zones = lane.depths[depth].view();
@@ -1250,17 +1496,16 @@ impl Capture {
                     if let Some(index) = zone.location.index()
                         && let Some(acc) = self.totals.get_mut(index)
                     {
-                        acc.remove(duration, total, self_ns);
+                        acc.get_mut().remove(duration, total, self_ns);
                     }
                     if let Some(&node) = lane.nodes.get(depth).and_then(|n| n.get(i)) {
                         self.tree.remove(node, duration, self_ns);
                     }
-                    if let Some(text) = zone
-                        .extra_index()
-                        .and_then(|e| lane.extras.get(e))
-                        .and_then(|e| e.text)
-                    {
-                        lane.dead_text += text.len as usize;
+                    if let Some(extra) = zone.extra_index().and_then(|e| lane.extras.get(e)) {
+                        lane.dead_extras += 1;
+                        if let Some(text) = extra.text {
+                            lane.dead_text += text.len as usize;
+                        }
                     }
                 }
                 lane.depths[depth].drain_front(k);
@@ -1273,13 +1518,15 @@ impl Capture {
                 }
                 removed_lane += k;
             }
-            let k = lane.messages.partition_point(|m| m.time_ns < cut_ns);
+            let messages = lane.messages.view();
+            let k = messages.partition_point(|m| m.time_ns < cut_ns);
             if k > 0 {
-                lane.dead_text += lane.messages[..k]
+                lane.dead_text += messages
+                    .slice(0..k)
                     .iter()
                     .map(|m| m.text.len as usize)
                     .sum::<usize>();
-                lane.messages.drain(..k);
+                lane.messages.drain_front(k);
             }
             lane.zone_count -= removed_lane;
             removed_total += removed_lane;
@@ -1302,11 +1549,26 @@ impl Capture {
         for series in &mut self.series {
             series.retain_since(cut_ns);
         }
-        self.annotations.retain(|a| a.user || a.end_ns >= cut_ns);
+        let keep = |a: &Annotation| a.user || a.end_ns >= cut_ns;
+        if !self.annotations.iter().all(keep) {
+            Arc::make_mut(&mut self.annotations).retain(keep);
+        }
         let k = self.gaps.partition_point(|g| g.to_ns < cut_ns);
-        self.gaps.drain(..k);
+        if k > 0 {
+            Arc::make_mut(&mut self.gaps).drain(..k);
+        }
         self.control.retain_since(cut_ns);
         self.locks.retain_since(cut_ns);
+        // Калибровка часов: последняя точка до среза остаётся — опора
+        // перевода тиков для начала оставшейся истории.
+        if let Some(info) = self.info.as_deref() {
+            let k = self
+                .clock_calib
+                .partition_point(|&(tick, _)| info.ticks_to_ns(tick) < cut_ns);
+            if k > 1 {
+                Arc::make_mut(&mut self.clock_calib).drain(..k - 1);
+            }
+        }
         self.start_ns = cut_ns.min(self.end_ns);
         self.generation += 1;
     }
@@ -1335,12 +1597,14 @@ impl Capture {
             let keep = age - age / RETENTION_HEADROOM;
             cut = cut.max(self.end_ns.saturating_sub(keep));
         }
+        // Удержания и ожидания блокировок — в том же пределе, что и зоны.
+        let held = self.zone_count + self.locks.len();
         if let Some(max) = retention.max_zones
-            && self.zone_count > max
+            && held > max
         {
             let headroom = RETENTION_HEADROOM as usize;
             let target = max - max / headroom;
-            cut = cut.max(self.cut_for(self.zone_count - target, max / (2 * headroom)));
+            cut = cut.max(self.cut_for(held - target, max / (2 * headroom)));
         }
         (cut > self.start_ns).then_some(cut)
     }
@@ -1351,7 +1615,7 @@ impl Capture {
     /// (каждый — двоичные поиски по дорожкам и глубинам) вместо десятков.
     fn cut_for(&self, excess: usize, slack: usize) -> u64 {
         let (mut lo, mut hi) = (self.start_ns, self.end_ns.saturating_add(1));
-        let (mut n_lo, mut n_hi) = (0usize, self.zones_ending_before(hi));
+        let (mut n_lo, mut n_hi) = (0usize, self.held_ending_before(hi));
         for i in 0..64 {
             if hi - lo <= 1 {
                 break;
@@ -1362,7 +1626,7 @@ impl Capture {
             } else {
                 lo + (hi - lo) / 2
             };
-            let n = self.zones_ending_before(t);
+            let n = self.held_ending_before(t);
             if n >= excess {
                 hi = t;
                 n_hi = n;
@@ -1423,6 +1687,12 @@ impl Capture {
         let t = t.min(cut);
         self.retain_since(t);
         t >= cut
+    }
+
+    /// Сколько зон, удержаний и ожиданий блокировок удалит срез `t`
+    /// (предел удержания [`Retention::max_zones`] считает их вместе).
+    fn held_ending_before(&self, t: u64) -> usize {
+        self.zones_ending_before(t) + self.locks.ending_before(t)
     }
 
     /// Сколько зон кончилось раньше `t`.
@@ -1486,7 +1756,7 @@ impl Capture {
     /// Накопитель колсайта за всю историю (для анализа внутри крейта).
     pub(crate) fn history_acc(&self, location: LocationId) -> Option<&Acc> {
         let acc = self.totals.get(location.index()?)?;
-        (acc.count > 0).then_some(acc)
+        (acc.count > 0).then_some(&**acc)
     }
 
     /// Гистограмма длительностей колсайта за всю хранимую историю
@@ -1641,7 +1911,7 @@ impl Capture {
                     1 => FrameEvent::Start,
                     _ => FrameEvent::End,
                 };
-                (set.location, t, th, event)
+                (set.location(), t, th, event)
             })
         })
     }
@@ -1652,6 +1922,264 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retention_bounds_zone_extras() {
+        let p = crate::Profiler::manual();
+        p.set_enabled(true);
+        let mut col = crate::Collector::new(p.clone());
+        col.set_retention(Retention {
+            max_age_ns: None,
+            max_zones: Some(10_000),
+        });
+        let slot = crate::LocationSlot::new();
+        for _ in 0..100 {
+            for i in 0..2_000u64 {
+                let z = p.zone(&slot, Location::new("cap.extras", file!(), line!(), "cap"));
+                // Только число, без текста: мёртвые приписки раньше не
+                // считались и копились вечно.
+                z.value(i);
+                p.advance(10);
+                drop(z);
+            }
+            col.update();
+        }
+        let lane = col.capture().lanes().next().unwrap();
+        assert!(lane.zone_count() <= 10_000);
+        assert!(
+            lane.extras.len() <= 2 * lane.zone_count() + 4_096,
+            "приписки ограничены: {} на {} зон",
+            lane.extras.len(),
+            lane.zone_count()
+        );
+        let zones = lane.zones(0);
+        let last = zones.last().unwrap();
+        assert_eq!(lane.zone_value(last), Some(ZoneValue::from(1_999u64)));
+    }
+
+    #[test]
+    fn retention_trims_clock_calibration() {
+        let mut c = Capture::new();
+        c.set_info(&Arc::new(StreamInfo::default()));
+        c.clock_calib = Arc::new((0..100u64).map(|i| (i * 1_000, i)).collect());
+        c.end_ns = 100_000;
+        c.retain_since(50_500);
+        // Опора для начала оставшейся истории — последняя точка до среза.
+        assert_eq!(c.clock_calibration().first(), Some(&(50_000, 50)));
+        assert_eq!(c.clock_calibration().len(), 50);
+    }
+
+    /// Блок потока `stream`: `n` пар вложенных зон (сообщение раз в 100),
+    /// точка своего графика, отметка своего набора кадров, захват и
+    /// отпускание своего экземпляра блокировки.
+    fn thread_block(stream: u32, seq: u64, t0: u64, n: u64) -> Vec<u8> {
+        use crate::format::{BlockWriter, Level, LockOp};
+        let id = LocationId::from_raw;
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), stream, seq, 0);
+        let mut t = t0;
+        for i in 0..n {
+            w.zone_begin(t, id(1));
+            w.zone_begin(t + 1, id(2));
+            w.zone_end(t + 5, false);
+            w.zone_end(t + 8, false);
+            t += 10;
+            if i % 100 == 0 {
+                w.message(t, Level::Info, None, id(3), "сообщение");
+            }
+        }
+        w.plot(t, id(4 + stream), 1.0, false);
+        w.frame_mark(t, id(10 + stream));
+        w.lock(LockOp::Obtain { shared: false }, t, id(20), stream);
+        w.lock(LockOp::Release, t + 1, id(20), stream);
+        w.finish()
+    }
+
+    #[test]
+    fn snapshot_does_not_copy_parts_without_new_data() {
+        let mut c = Capture::new();
+        for s in 1..=3u32 {
+            c.ingest_block(&thread_block(s, 0, 0, 3_000));
+        }
+        let a = c.snapshot();
+        // Новые данные — только у потока 1.
+        c.ingest_block(&thread_block(1, 1, 30_000, 50));
+        let b = c.snapshot();
+        assert_eq!(a.zone_count(), 18_000, "прежний снимок не изменился");
+        assert_eq!(b.zone_count(), 18_100);
+        // Дорожки без новых данных — те же (`Arc::ptr_eq`), с новыми — нет.
+        assert!(!a.lanes[0].same_as(&b.lanes[0]));
+        for i in 1..3 {
+            assert!(a.lanes[i].same_as(&b.lanes[i]), "дорожка {i} скопирована");
+        }
+        // У изменённой дорожки куски зон и участки пирамиды — общие:
+        // скопированы только открытые части.
+        let (la, lb) = (&*a.lanes[0], &*b.lanes[0]);
+        for d in 0..2 {
+            assert_eq!(
+                lb.depths[d].shared_chunks(&la.depths[d]),
+                la.depths[d].full_chunks(),
+                "глубина {d}: все куски снимка общие"
+            );
+            assert!(lb.sums[d].lod.shares_with(&la.sums[d].lod), "глубина {d}");
+        }
+        assert_eq!(
+            lb.messages.shared_chunks(&la.messages),
+            la.messages.full_chunks()
+        );
+        // Ряды, наборы кадров, экземпляры блокировок — то же.
+        assert!(!a.series[0].same_as(&b.series[0]));
+        assert!(!a.frames[0].same_as(&b.frames[0]));
+        assert!(!a.locks.tracks()[0].same_as(&b.locks.tracks()[0]));
+        for i in 1..3 {
+            assert!(a.series[i].same_as(&b.series[i]), "ряд {i}");
+            assert!(a.frames[i].same_as(&b.frames[i]), "набор кадров {i}");
+            assert!(
+                a.locks.tracks()[i].same_as(&b.locks.tracks()[i]),
+                "блокировка {i}"
+            );
+        }
+        // Накопители колсайтов и мелкие списки — общие, пока не менялись.
+        assert!(Arc::ptr_eq(&a.locations, &b.locations));
+        assert!(Arc::ptr_eq(&a.gaps, &b.gaps));
+        // Клон снимка не копирует ничего.
+        let c2 = b.clone();
+        for i in 0..3 {
+            assert!(c2.lanes[i].same_as(&b.lanes[i]));
+        }
+        assert!(c2.totals.iter().zip(&b.totals).all(|(x, y)| x.same_as(y)));
+        // Данные снимков верны.
+        let lane = b.lane(1).unwrap();
+        assert_eq!(lane.zones(0).len(), 3_050);
+        assert_eq!(lane.messages().len(), 31);
+        assert_eq!(lane.message_text(&lane.messages()[30]), "сообщение");
+        assert_eq!(a.lane(1).unwrap().zones(0).len(), 3_000);
+    }
+
+    #[test]
+    fn late_holder_is_found_without_a_time_window() {
+        use crate::format::{BlockWriter, LockOp};
+        let id = LocationId::from_raw;
+        let lock = |w: &mut BlockWriter, op, t| w.lock(op, t, id(20), 1);
+        let mut c = Capture::new();
+        let mut sys = BlockWriter::new();
+        sys.begin(Vec::new(), 0, 0, 0);
+        for s in 1..=3u32 {
+            sys.def_thread(s, u64::from(s), &format!("t{s}"));
+        }
+        c.ingest_block(&sys.finish());
+        let mut w = BlockWriter::new();
+        // Держатель (поток 2) уже известен, его последнее событие — 100 нс.
+        w.begin(Vec::new(), 2, 0, 0);
+        w.zone_begin(50, id(1));
+        w.zone_end(100, false);
+        c.ingest_block(&w.finish());
+        // Ждавший (поток 1): ожидание 1–2 мс, держатель не виден.
+        w.begin(Vec::new(), 1, 0, 0);
+        lock(&mut w, LockOp::Wait, 1_000_000);
+        lock(&mut w, LockOp::Obtain { shared: false }, 2_000_000);
+        lock(&mut w, LockOp::Release, 2_100_000);
+        c.ingest_block(&w.finish());
+        // Другой поток ушёл на секунду вперёд: окно «100 мс от последнего
+        // момента» давно бы закрылось.
+        w.begin(Vec::new(), 3, 0, 0);
+        w.zone_begin(10, id(1));
+        w.lock(LockOp::Obtain { shared: false }, 900_000_000, id(20), 2);
+        w.lock(LockOp::Release, 900_000_100, id(20), 2);
+        w.zone_end(1_000_000_000, false);
+        c.ingest_block(&w.finish());
+        assert_eq!(
+            c.locks.pending_len(),
+            1,
+            "поток 2 ещё не прошёл начало ожидания"
+        );
+        // Блок держателя — через 1 с после ожидания.
+        w.begin(Vec::new(), 2, 1, 0);
+        lock(&mut w, LockOp::Obtain { shared: false }, 500_000);
+        lock(&mut w, LockOp::Release, 2_000_000);
+        w.zone_begin(2_000_000, id(1));
+        w.zone_end(1_200_000_000, false);
+        c.ingest_block(&w.finish());
+        let t = &c.locks()[0];
+        let wait = t.waits()[0];
+        assert_eq!((wait.holder, wait.holders), (Some(2), 1), "{wait:?}");
+        assert_eq!(t.blocking_hold(&wait).map(|h| h.start_ns), Some(500_000));
+        assert_eq!(c.locks.pending_len(), 0, "держатель подтверждён");
+    }
+
+    #[test]
+    fn pending_wait_settles_when_every_thread_passed_its_start() {
+        use crate::format::{BlockWriter, LockOp};
+        let id = LocationId::from_raw;
+        let mut c = Capture::new();
+        let mut w = BlockWriter::new();
+        for s in [2u32, 3] {
+            w.begin(Vec::new(), s, 0, 0);
+            w.zone_begin(50, id(1));
+            w.zone_end(100, false);
+            c.ingest_block(&w.finish());
+        }
+        w.begin(Vec::new(), 1, 0, 0);
+        w.lock(LockOp::Wait, 1_000, id(20), 1);
+        w.lock(LockOp::Obtain { shared: false }, 2_000, id(20), 1);
+        c.ingest_block(&w.finish());
+        assert_eq!(c.locks.pending_len(), 1);
+        // Поток 2 прошёл начало ожидания, поток 3 — ещё нет.
+        w.begin(Vec::new(), 2, 1, 0);
+        w.zone_begin(5_000, id(1));
+        w.zone_end(6_000, false);
+        c.ingest_block(&w.finish());
+        assert_eq!(c.locks.pending_len(), 1);
+        // Поток 3 вышел: живых, отстающих от начала ожидания, нет.
+        w.begin(Vec::new(), 3, 1, 0);
+        w.thread_exit(3);
+        c.ingest_block(&w.finish());
+        assert_eq!(c.locks.pending_len(), 0, "держатель окончателен");
+        assert_eq!(c.locks()[0].waits()[0].holder, None);
+    }
+
+    #[test]
+    fn silent_thread_does_not_hold_the_frontier_across_batches() {
+        use crate::format::{BlockWriter, LockOp};
+        use crate::snapshot::WireBlock;
+        let id = LocationId::from_raw;
+        let batch = |blocks: Vec<(u32, Vec<u8>)>| {
+            let mut s = Snapshot::new();
+            s.blocks = blocks
+                .into_iter()
+                .map(|(stream_id, bytes)| WireBlock {
+                    stream_id,
+                    bytes,
+                    ..WireBlock::default()
+                })
+                .collect();
+            s
+        };
+        let mut c = Capture::new();
+        let mut w = BlockWriter::new();
+        // Поток 3 записал одну зону в самом начале и замолчал навсегда.
+        w.begin(Vec::new(), 3, 0, 0);
+        w.zone_begin(1, id(1));
+        w.zone_end(2, false);
+        c.ingest(&batch(vec![(3, w.finish())]));
+        // Поток 1 ждёт без видимого держателя; сливы идут дальше.
+        for k in 0..8u64 {
+            let t = 1_000_000 * (k + 1);
+            w.begin(Vec::new(), 1, k, 0);
+            w.lock(LockOp::Wait, t, id(20), 1);
+            w.lock(LockOp::Obtain { shared: false }, t + 500, id(20), 1);
+            w.lock(LockOp::Release, t + 600, id(20), 1);
+            c.ingest(&batch(vec![(1, w.finish())]));
+        }
+        // Раньше рубеж — последний момент молчащего потока (2 нс): список
+        // уточнения только рос. Теперь — не ниже конца истории на начало
+        // позапрошлой партии: старые ожидания окончательны.
+        assert!(
+            c.locks.pending_len() <= 3,
+            "уточнения ждут только свежие: {}",
+            c.locks.pending_len()
+        );
+    }
+
+    #[test]
     fn clip_points_and_edges() {
         let r = TimeRange::new(50, 60);
         assert_eq!(clip(50, 50, r), Some(0));
@@ -1659,5 +2187,56 @@ mod tests {
         assert_eq!(clip(0, 100, r), Some(10));
         assert_eq!(clip(40, 50, r), None);
         assert_eq!(clip(0, 10, TimeRange::new(5, 5)), None);
+    }
+
+    #[test]
+    fn thread_waits_index_follows_ingest_snapshot_and_retention() {
+        use crate::format::{BlockWriter, LockOp};
+        let id = LocationId::from_raw;
+        let mut c = Capture::new();
+        let mut w = BlockWriter::new();
+        // Потоки 1 и 2 по очереди ждут экземпляры 1 и 2 одной блокировки.
+        let block = |w: &mut BlockWriter, stream: u32, seq: u64, t0: u64| {
+            w.begin(Vec::new(), stream, seq, 0);
+            for k in 0..100u64 {
+                let t = t0 + k * 1_000 + u64::from(stream) * 10;
+                let inst = 1 + u32::try_from(k % 2).unwrap();
+                w.lock(LockOp::Wait, t, id(20), inst);
+                w.lock(LockOp::Obtain { shared: false }, t + 300, id(20), inst);
+                w.lock(LockOp::Release, t + 400, id(20), inst);
+            }
+            w.finish()
+        };
+        for (seq, t0) in [(0u64, 0u64), (1, 100_000)] {
+            for s in [1u32, 2] {
+                c.ingest_block(&block(&mut w, s, seq, t0));
+            }
+        }
+        let snap = c.snapshot();
+        for s in [1u32, 2] {
+            let tw = c.thread_waits(s);
+            assert_eq!(tw.len(), 200, "поток {s}");
+            let want: usize = c
+                .locks()
+                .iter()
+                .map(|t| t.waits().iter().filter(|w| w.thread_id == s).count())
+                .sum();
+            assert_eq!(want, 200);
+            for tw in tw.waits().iter() {
+                let t = c.lock_track(tw.key).unwrap();
+                let i = t.find_wait(s, tw.start_ns).unwrap();
+                assert_eq!(t.waits()[i].end_ns, tw.end_ns);
+            }
+        }
+        assert!(c.memory().other > 0);
+        // Удержание: индекс срезан с треками, снимок цел.
+        c.retain_since(150_000);
+        for s in [1u32, 2] {
+            let tw = c.thread_waits(s);
+            assert!(tw.waits().iter().all(|w| w.end_ns >= 150_000));
+            assert_eq!(tw.len(), 50, "поток {s}");
+            assert_eq!(snap.thread_waits(s).len(), 200);
+        }
+        assert!(c.thread_waits(3).is_empty());
     }
 }

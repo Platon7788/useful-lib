@@ -10,6 +10,7 @@ use foldhash::fast::FixedState;
 
 use crate::location::LocationId;
 
+use super::chunked::ChunkedVec;
 use super::{Capture, TimeRange, clip};
 
 type FastMap<K, V> = HashMap<K, V, FixedState>;
@@ -340,21 +341,55 @@ impl CallTree {
 /// закрытие зоны добавляет её в узел её стека, удаление старой истории —
 /// вычитает. Материализация в [`CallTree`] — `O(узлов)`, без прохода по
 /// зонам ([`Capture::history_tree_into`]).
-#[derive(Clone, Debug, Default)]
+///
+/// Клон (снимок истории) — `O(1)`: узлы — в кусочном хранилище с общими
+/// кусками (изменение счётчиков после снимка копирует только кусок
+/// затронутых узлов), а поисковую таблицу `(родитель, колсайт) → узел`
+/// клон не получает вовсе — снимки её не читают. Если в клон всё же
+/// принимают данные, таблица один раз пересобирается по узлам.
+#[derive(Debug, Default)]
 pub(crate) struct HistoryTree {
-    nodes: Vec<CallNode>,
+    nodes: ChunkedVec<CallNode>,
     lookup: FastMap<(u32, u32), u32>,
+    /// `lookup` не собран (клон): собрать при первом новом узле.
+    lookup_stale: bool,
+}
+
+impl Clone for HistoryTree {
+    fn clone(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            lookup: FastMap::default(),
+            lookup_stale: !self.nodes.is_empty(),
+        }
+    }
 }
 
 impl HistoryTree {
     /// Оценка занятой кучи, байт.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.nodes.capacity() * std::mem::size_of::<CallNode>()
+        self.nodes.heap_bytes()
             + self.lookup.capacity() * (std::mem::size_of::<((u32, u32), u32)>() + 1)
+    }
+
+    /// Пересобрать поисковую таблицу по узлам (клон, в который принимают).
+    #[cold]
+    #[inline(never)]
+    fn rebuild_lookup(&mut self) {
+        self.lookup.clear();
+        for (i, n) in self.nodes.view().iter().enumerate() {
+            if let Ok(i) = u32::try_from(i) {
+                self.lookup.insert((n.parent, n.location.raw()), i);
+            }
+        }
+        self.lookup_stale = false;
     }
 
     /// Узел колсайта `location` под `parent` (создаётся по требованию).
     pub(crate) fn child(&mut self, parent: u32, location: LocationId, depth: usize) -> u32 {
+        if self.lookup_stale {
+            self.rebuild_lookup();
+        }
         let key = (parent, location.raw());
         if let Some(&node) = self.lookup.get(&key) {
             return node;
@@ -402,23 +437,24 @@ impl HistoryTree {
         let n = self.nodes.len();
         // Дети создаются после родителей: обратный проход поднимает
         // «живость» к корням.
+        let nodes = self.nodes.view();
         let mut keep = vec![false; n];
-        for i in (0..n).rev() {
-            if self.nodes[i].count > 0 {
+        for (i, node) in nodes.iter().enumerate().rev() {
+            if node.count > 0 {
                 keep[i] = true;
             }
             if keep[i]
-                && let Some(p) = keep.get_mut(self.nodes[i].parent as usize)
+                && let Some(p) = keep.get_mut(node.parent as usize)
             {
                 *p = true;
             }
         }
         let mut remap = vec![NO_NODE; n];
-        for i in 0..n {
+        for (i, &node) in nodes.iter().enumerate() {
             if !keep[i] {
                 continue;
             }
-            let mut node = self.nodes[i];
+            let mut node = node;
             node.parent = remap.get(node.parent as usize).copied().unwrap_or(NO_NODE);
             node.children = (0, 0);
             remap[i] = u32::try_from(tree.nodes.len()).unwrap_or(NO_NODE);

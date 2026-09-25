@@ -167,3 +167,57 @@ fn budget_hands_out_the_minimum_even_when_exhausted() {
         assert_eq!(budget.used(), 0);
     });
 }
+
+/// Ворота сна коллектора (`prof_core::gate`): потребитель, слив всё,
+/// ставит «спит», проходит тяжёлый барьер, проверяет кольцо и
+/// паркуется; производитель после каждой записи — лёгкий барьер, чтение
+/// слова, «спит» — снять и разбудить. Под loom обе половины барьера —
+/// `fence(SeqCst)` (контракт асимметричного барьера, `prof_fast::barrier`).
+///
+/// Потерянное пробуждение — потребитель запаркован навсегда, а запись
+/// лежит в кольце: loom видит это как взаимоблокировку (все потоки
+/// ждут) и валит модель.
+#[test]
+fn collector_wakeup_is_never_lost() {
+    use prof_core::gate::{Gate, GateLock, ON, Sleep};
+
+    const RECORDS: usize = 2;
+    loom::model(|| {
+        let ring = Arc::new(ThreadRing::new(MIN_RING_WORDS));
+        let gate = Arc::new(Gate::new(true));
+        let lock = Arc::new(GateLock::new());
+        let consumer = {
+            let (ring, gate, lock) = (Arc::clone(&ring), Arc::clone(&gate), Arc::clone(&lock));
+            thread::spawn(move || {
+                let mut reader = RingReader::new(ring);
+                let mut got = 0;
+                loop {
+                    let n = reader.view().len();
+                    reader.consume(n);
+                    got += n / 2;
+                    if got == RECORDS {
+                        return;
+                    }
+                    let sleep = gate.try_sleep(&lock, || !reader.is_drained(), |_| {});
+                    match sleep {
+                        Sleep::Slept | Sleep::StillAsleep => thread::park(),
+                        Sleep::Data | Sleep::Unsupported => {}
+                    }
+                }
+            })
+        };
+        let mut w = RingWriter::new(Arc::clone(&ring));
+        for n in 1..=RECORDS as u64 {
+            let (a, b) = record(n);
+            // Кольцо на 4 слова вмещает обе записи без оборота.
+            assert!(w.try_push2(a, b));
+            prof_fast::barrier::light();
+            if gate.load() != ON && gate.claim(&lock, |_| {}) {
+                consumer.thread().unpark();
+            }
+        }
+        consumer.join().unwrap();
+        // Кольцо не закрыто (`w` жив): потребителя будили именно записи.
+        drop(w);
+    });
+}

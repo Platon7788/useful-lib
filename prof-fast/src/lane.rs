@@ -26,7 +26,10 @@
 //!    `Clock::Func` — в `zone_begin_slow` / `zone_end_slow`, замыкание
 //!    пользователя — в [`with`], а каждый метод [`LaneRef`] — отдельное
 //!    короткое обращение. Повторный вход из чужого кода создаёт новую
-//!    ссылку, когда старой уже нет. В отладочной сборке нарушение правила
+//!    ссылку, когда старой уже нет. Производитель (его `drop` зовёт
+//!    обработчик закрытия — чужой код) уничтожается только снаружи
+//!    `access`: замыкания отдают его наружу (`bind`, `unbind`, `Owner`).
+//!    В отладочной сборке нарушение правила
 //!    ловит проверка (`ENTERED`) — паникой, а не UB; miri проверяет правило
 //!    по модели Stacked Borrows.
 //! 3. У `Lane` нет деструктора (производитель — в `ManuallyDrop`), поэтому
@@ -89,7 +92,7 @@ pub enum State {
 }
 
 /// Ошибка [`bind`]. Производитель при ошибке уничтожается — его кольцо
-/// закрыто.
+/// закрыто (вне доступа к полосе: обработчик закрытия может писать в неё).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BindError {
     /// Полоса уже привязана (сначала [`unbind`]).
@@ -538,14 +541,20 @@ pub fn bind(producer: Producer, clock: Clock) -> Result<(), BindError> {
         // Деструкторы TLS потока уже идут: привязка не будет освобождена.
         return Err(BindError::Destroyed);
     }
-    access(move |lane| {
+    // Производитель лежит вне замыкания: отвергнутый уничтожается только
+    // после выхода из `access` — его `drop` зовёт обработчик закрытия
+    // (чужой код), а он может обратиться к полосе (правило 2 инварианта).
+    let mut slot = Some(producer);
+    let result = access(|lane| {
         if lane.busy {
             return Err(BindError::Busy);
         }
         if lane.producer.is_some() {
             return Err(BindError::AlreadyBound);
         }
-        *lane.producer = Some(producer);
+        // Старого производителя нет (проверено выше): присваивание ничего
+        // не уничтожает внутри доступа.
+        *lane.producer = slot.take();
         lane.clock = clock;
         lane.depth = 0;
         lane.pending_drop = 0;
@@ -554,7 +563,10 @@ pub fn bind(producer: Producer, clock: Clock) -> Result<(), BindError> {
         lane.update_ready();
         Ok(())
     })
-    .unwrap_or(Err(BindError::Destroyed))
+    .unwrap_or(Err(BindError::Destroyed));
+    // При ошибке производитель ещё здесь: закрываем кольцо вне доступа.
+    drop(slot);
+    result
 }
 
 /// Отвязать полосу и вернуть производителя (его `drop` закроет кольцо).
@@ -993,6 +1005,70 @@ mod tests {
             "отвергнутый производитель закрыл своё кольцо"
         );
         drop(unbind());
+    }
+
+    /// Производитель, чей обработчик закрытия обращается к полосе потока
+    /// (как prof-core, будящий коллектор, мог бы записать событие).
+    fn touchy_producer(calls: &Arc<AtomicU64>) -> (Producer, Arc<[AtomicU64]>) {
+        let mem = memory(8);
+        let mut p = Producer::new(Arc::clone(&mem), LAYOUT).unwrap();
+        let calls = Arc::clone(calls);
+        p.set_on_close(move || {
+            // Вложенный доступ под живой `&mut Lane` в отладке — паника
+            // `Entered`, в релизе — UB; здесь его быть не должно.
+            let _ = state();
+            let _ = depth();
+            let _ = write(&[raw::header(raw::BEGIN, 1, 0, 1), 1], 1);
+            if let Begin::Open(d) = zone_begin(9, 0) {
+                zone_end(d);
+            }
+            calls.fetch_add(1, Ordering::Relaxed);
+        });
+        (p, mem)
+    }
+
+    #[test]
+    fn rejected_producer_is_dropped_outside_lane_access() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let _mem = bound(64, Clock::Tsc);
+        // Уже привязана.
+        let (p, other) = touchy_producer(&calls);
+        assert_eq!(bind(p, Clock::Tsc), Err(BindError::AlreadyBound));
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "обработчик вызван");
+        assert_eq!(other[LAYOUT.closed].load(Ordering::Acquire), 1);
+        // Занята (внутри `with`).
+        let (p, other) = touchy_producer(&calls);
+        let r = with(|_| bind(p, Clock::Tsc));
+        assert_eq!(r, Ok(Err(BindError::Busy)));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(other[LAYOUT.closed].load(Ordering::Acquire), 1);
+        assert_eq!(state(), State::Bound, "полоса цела");
+        // Отвязка и выход: обработчик тоже вне доступа.
+        drop(unbind());
+        let (p, _) = touchy_producer(&calls);
+        bind(p, Clock::Tsc).unwrap();
+        drop(unbind());
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(state(), State::Unbound);
+    }
+
+    #[test]
+    fn thread_exit_runs_on_close_outside_lane_access() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let c = Arc::clone(&calls);
+        std::thread::spawn(move || {
+            let (p, _) = touchy_producer(&c);
+            bind(p, Clock::Tsc).unwrap();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn producer_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Producer>();
     }
 
     #[test]

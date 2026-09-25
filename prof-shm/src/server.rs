@@ -1,14 +1,25 @@
 //! Сервер во вьюере: лобби, сессии, живые истории (SPEC §7.2, §7.6).
 //!
-//! [`ShmServer::start`] поднимает лобби xshm (`DispatchServer`) и взводит
-//! маяк: продюсеры, спящие на нём, просыпаются и подключаются. Каждое
-//! приложение — [`Session`] со своей живой историей
-//! ([`prof_core::LiveCapture`]): сообщения из канала складываются во
-//! входящий слив и будят поток приёма сессии (всё по событиям; UI читает
-//! опубликованные снимки и получает событие публикации). Процесс вышел
-//! штатно — [`SessionStatus::Exited`], умер — [`SessionStatus::Crashed`]
-//! (xshm замечает за 1–4 мс): история остаётся для анализа и сохранения.
+//! [`ShmServer::start`] поднимает лобби xshm (`DispatchServer`, синхронно:
+//! занятое имя — ошибка) и **после этого** взводит маяк: продюсеры, спящие
+//! на нём, просыпаются и подключаются. Каждое приложение — [`Session`] со
+//! своей живой историей ([`prof_core::LiveCapture`]): сообщения из канала
+//! складываются во входящий слив и будят поток приёма сессии (всё по
+//! событиям; UI читает опубликованные снимки и получает событие
+//! публикации). Процесс вышел штатно — [`SessionStatus::Exited`], умер —
+//! [`SessionStatus::Crashed`] (xshm замечает за 1–4 мс): история остаётся
+//! для анализа и сохранения.
+//!
+//! Отказы продюсеру — `BYE` с причиной и поколением этого вьюера (продюсер
+//! не переподключается к нему, пока поколение не кончится): чужая ревизия
+//! протокола, не создался приём, битый или отсутствующий заголовок потока,
+//! сессию закрыли ([`ShmServer::disconnect_session`]).
+//!
+//! Входящий слив сессии ограничен ([`INBOX_LIMIT`]): если приём не успевает,
+//! лишние блоки потоков выбрасываются (счётчик в [`SessionStats`]; история
+//! видит разрыв `seq` и закрывает оборванные зоны), определения — никогда.
 
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Instant;
@@ -20,7 +31,11 @@ use xshm::{
     ShmError,
 };
 
-use crate::proto::{self, Control, Header};
+use crate::proto::{self, Bye, ByeReason, Control, Header};
+
+/// Потолок входящего слива сессии, байт wire-блоков (между пробуждениями
+/// потока приёма).
+pub const INBOX_LIMIT: usize = 64 << 20;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -31,7 +46,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub enum SessionStatus {
     /// Канал поднят, идёт передача.
     Streaming,
-    /// Приложение отключилось штатно.
+    /// Приложение отключилось штатно (или сессию закрыли во вьюере).
     Exited,
     /// Процесс приложения умер без отключения.
     Crashed,
@@ -44,12 +59,18 @@ pub struct SessionStats {
     pub messages: u64,
     /// Принято байт.
     pub bytes: u64,
-    /// Пропущено сообщений (разрыв номера — потеря в транспорте).
+    /// Пропущено сообщений (разрыв номера, включая потерю первого —
+    /// нумерация с 0).
     pub lost_messages: u64,
     /// История продюсера передана, дальше — живые данные.
     pub backlog_done: bool,
     /// Отправлено команд.
     pub controls: u64,
+    /// Блоков выброшено при приёме: входящий слив переполнен
+    /// ([`INBOX_LIMIT`]) или блок не разобрался.
+    pub dropped_blocks: u64,
+    /// Байт в выброшенных блоках.
+    pub dropped_bytes: u64,
 }
 
 /// Входящий слив сессии.
@@ -57,6 +78,8 @@ pub struct SessionStats {
 struct Inbox {
     snapshot: Snapshot,
     info: Option<Arc<StreamInfo>>,
+    /// Байт блоков в `snapshot`.
+    bytes: usize,
 }
 
 /// Источник живой истории сессии — входящий слив.
@@ -71,6 +94,7 @@ impl LiveSource for InboxSource {
             return;
         };
         std::mem::swap(&mut inbox.snapshot, into);
+        inbox.bytes = 0;
         into.info = info;
     }
 }
@@ -88,6 +112,7 @@ pub struct Session {
     stats: Mutex<SessionStats>,
     expected_seq: Mutex<Option<u32>>,
     server: Weak<DispatchServer>,
+    generation: u64,
     out_seq: AtomicU32,
 }
 
@@ -156,21 +181,40 @@ impl Session {
     ///
     /// Сессия уже не подключена, очередь канала полна.
     pub fn send_control(&self, control: Control) -> Result<(), ShmError> {
-        let server = self.server.upgrade().ok_or(ShmError::NotConnected)?;
         if self.status() != SessionStatus::Streaming {
             return Err(ShmError::NotConnected);
         }
-        let mut msg = Vec::with_capacity(proto::HEADER + 16);
+        let mut payload = Vec::with_capacity(16);
+        control.encode(&mut payload);
+        self.send(proto::CONTROL, &payload)?;
+        lock(&self.stats).controls += 1;
+        Ok(())
+    }
+
+    /// Сообщение приложению (номер — свой счётчик вьюера, с 0).
+    fn send(&self, ty: u8, payload: &[u8]) -> Result<(), ShmError> {
+        let server = self.server.upgrade().ok_or(ShmError::NotConnected)?;
+        let mut msg = Vec::with_capacity(proto::HEADER + payload.len());
         Header {
-            ty: proto::CONTROL,
+            ty,
             flags: 0,
             seq: self.out_seq.fetch_add(1, Ordering::Relaxed),
         }
         .write(&mut msg);
-        control.encode(&mut msg);
-        server.try_send_to(self.id, &msg)?;
-        lock(&self.stats).controls += 1;
-        Ok(())
+        msg.extend_from_slice(payload);
+        server.try_send_to(self.id, &msg)
+    }
+
+    /// `BYE` с причиной и поколением вьюера (одна попытка: канал сейчас
+    /// будет закрыт; xshm дописывает принятое до закрытия).
+    fn send_bye(&self, reason: ByeReason) {
+        let mut payload = Vec::with_capacity(9);
+        Bye {
+            reason,
+            generation: Some(self.generation),
+        }
+        .encode(&mut payload);
+        let _ = self.send(proto::BYE, &payload);
     }
 
     fn set_status(&self, status: SessionStatus) {
@@ -182,19 +226,27 @@ impl Session {
         self.status.store(v, Ordering::Release);
     }
 
-    /// Сообщение канала → входящий слив.
-    fn receive(&self, data: &[u8]) {
+    /// Отпустить входящий слив (сессия закрыта).
+    fn release_inbox(&self) {
+        let mut inbox = lock(&self.inbox);
+        inbox.snapshot = Snapshot::new();
+        inbox.bytes = 0;
+    }
+
+    /// Сообщение канала → входящий слив. `Err` — нарушение протокола:
+    /// сессию отключить с этой причиной.
+    fn receive(&self, data: &[u8]) -> Result<(), ByeReason> {
         let Some((h, payload)) = Header::parse(data) else {
-            return;
+            return Ok(()); // не наше сообщение — не повод рвать канал
         };
         {
             let mut st = lock(&self.stats);
             st.messages += 1;
             st.bytes += data.len() as u64;
             let mut expected = lock(&self.expected_seq);
-            if let Some(e) = *expected
-                && h.seq > e
-            {
+            // Нумерация с 0: потеря даже первого сообщения видна.
+            let e = expected.unwrap_or(0);
+            if h.seq > e {
                 st.lost_messages += u64::from(h.seq - e);
             }
             *expected = Some(h.seq.wrapping_add(1));
@@ -202,19 +254,42 @@ impl Session {
         let mut wake = false;
         match h.ty {
             proto::HELLO => {
-                if let Ok((info, _)) = StreamInfo::decode(payload) {
-                    lock(&self.inbox).info = Some(Arc::new(info));
-                    wake = true;
-                }
-            }
-            proto::DEFS => {
-                push(&mut lock(&self.inbox).snapshot, payload);
+                let Ok((info, _)) = StreamInfo::decode(payload) else {
+                    return Err(ByeReason::Protocol);
+                };
+                lock(&self.inbox).info = Some(Arc::new(info));
                 wake = true;
             }
-            proto::DATA => {
+            proto::DEFS | proto::DATA => {
                 let mut inbox = lock(&self.inbox);
-                for block in proto::blocks(payload) {
-                    push(&mut inbox.snapshot, block);
+                if inbox.info.is_none() {
+                    // Данные до заголовка потока: не копить (их не разобрать),
+                    // сессия без заголовка бесполезна.
+                    drop(inbox);
+                    let mut st = lock(&self.stats);
+                    st.dropped_blocks += 1;
+                    st.dropped_bytes += payload.len() as u64;
+                    return Err(ByeReason::Protocol);
+                }
+                let (mut dropped, mut dropped_bytes) = (0u64, 0u64);
+                let mut accept = |block: &[u8], always: bool| {
+                    if !push(&mut inbox, block, always) {
+                        dropped += 1;
+                        dropped_bytes += block.len() as u64;
+                    }
+                };
+                if h.ty == proto::DEFS {
+                    accept(payload, true);
+                } else {
+                    for block in proto::blocks(payload) {
+                        accept(block, false);
+                    }
+                }
+                drop(inbox);
+                if dropped > 0 {
+                    let mut st = lock(&self.stats);
+                    st.dropped_blocks += dropped;
+                    st.dropped_bytes += dropped_bytes;
                 }
                 wake = true;
             }
@@ -225,19 +300,28 @@ impl Session {
         if wake {
             self.waker.wake();
         }
+        Ok(())
     }
 }
 
-/// Блок во входящий слив.
-fn push(snapshot: &mut Snapshot, block: &[u8]) {
+/// Блок во входящий слив. Блок потока сверх [`INBOX_LIMIT`] (приём не
+/// успевает) и неразборчивый блок — `false`; системные блоки (определения)
+/// принимаются всегда (`always` — определения из `DEFS`).
+fn push(inbox: &mut Inbox, block: &[u8], always: bool) -> bool {
     let Ok(reader) = BlockReader::new(block) else {
-        return;
+        return false;
     };
-    snapshot.blocks.push(WireBlock {
-        stream_id: reader.header().stream_id,
+    let stream_id = reader.header().stream_id;
+    if !always && stream_id != 0 && inbox.bytes + block.len() > INBOX_LIMIT {
+        return false;
+    }
+    inbox.bytes += block.len();
+    inbox.snapshot.blocks.push(WireBlock {
+        stream_id,
         bytes: block.to_vec(),
         meta: BlockMeta::default(),
     });
+    true
 }
 
 /// Общее состояние сервера и обработчика лобби.
@@ -245,6 +329,8 @@ struct Shared {
     sessions: Mutex<Vec<Arc<Session>>>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     server: OnceLock<Weak<DispatchServer>>,
+    /// Поколение этого вьюера (случайное; в `BYE` отказа).
+    generation: u64,
 }
 
 impl Shared {
@@ -262,6 +348,34 @@ impl Shared {
             .find(|s| s.id == id)
             .cloned()
     }
+
+    /// Сервер лобби. Колбэки приходят только после `DispatchServer::start`,
+    /// а `ShmServer::start` кладёт его сюда сразу после — ожидание
+    /// мгновенное.
+    fn server(&self) -> Option<Arc<DispatchServer>> {
+        self.server.wait().upgrade()
+    }
+
+    /// Отказать клиенту без сессии: `BYE` с причиной и отключение.
+    fn refuse(&self, client_id: u32, reason: ByeReason) {
+        let Some(server) = self.server() else {
+            return;
+        };
+        let mut msg = Vec::with_capacity(proto::HEADER + 9);
+        Header {
+            ty: proto::BYE,
+            flags: 0,
+            seq: 0,
+        }
+        .write(&mut msg);
+        Bye {
+            reason,
+            generation: Some(self.generation),
+        }
+        .encode(&mut msg);
+        let _ = server.try_send_to(client_id, &msg);
+        let _ = server.disconnect_client(client_id);
+    }
 }
 
 struct Handler(Arc<Shared>);
@@ -269,15 +383,16 @@ struct Handler(Arc<Shared>);
 impl DispatchHandler for Handler {
     fn on_client_connect(&self, client_id: u32, info: &ClientRegistration) {
         if info.revision != proto::PROTO_REV {
-            // Чужая версия протокола: не принимать.
-            if let Some(server) = self.0.server.get().and_then(Weak::upgrade) {
-                let _ = server.disconnect_client(client_id);
-            }
+            // Чужая версия протокола: отказ с причиной — продюсер не будет
+            // переподключаться к этому вьюеру.
+            self.0.refuse(client_id, ByeReason::Revision);
             return;
         }
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let waker = LiveCapture::waker();
         let Ok(live) = LiveCapture::new(Box::new(InboxSource(Arc::clone(&inbox))), &waker) else {
+            // Приём не создался (поток ОС) — не оставлять клиента висеть.
+            self.0.refuse(client_id, ByeReason::Error);
             return;
         };
         let session = Arc::new(Session {
@@ -291,7 +406,8 @@ impl DispatchHandler for Handler {
             waker,
             stats: Mutex::new(SessionStats::default()),
             expected_seq: Mutex::new(None),
-            server: self.0.server.get().cloned().unwrap_or_default(),
+            server: self.0.server.wait().clone(),
+            generation: self.0.generation,
             out_seq: AtomicU32::new(0),
         });
         lock(&self.0.sessions).push(session);
@@ -318,8 +434,19 @@ impl DispatchHandler for Handler {
     }
 
     fn on_message(&self, client_id: u32, data: &[u8]) {
-        if let Some(s) = self.0.session(client_id) {
-            s.receive(data);
+        // xshm гарантирует: сообщения клиента — только после его
+        // `on_client_connect`, так что сессия уже есть.
+        let Some(s) = self.0.session(client_id) else {
+            return;
+        };
+        if s.status() != SessionStatus::Streaming {
+            return;
+        }
+        if let Err(reason) = s.receive(data) {
+            s.send_bye(reason);
+            if let Some(server) = self.0.server() {
+                let _ = server.disconnect_client(client_id);
+            }
         }
     }
 }
@@ -328,6 +455,8 @@ impl DispatchHandler for Handler {
 pub struct ShmServer {
     dispatch: Arc<DispatchServer>,
     beacon: Beacon,
+    /// Взводится при остановке: продюсеры, получившие отказ, просыпаются.
+    generation_end: Beacon,
     shared: Arc<Shared>,
     lobby: String,
 }
@@ -341,29 +470,51 @@ impl std::fmt::Debug for ShmServer {
     }
 }
 
+/// Случайное поколение (ОС-энтропия `RandomState`).
+fn random_generation() -> u64 {
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.finish()
+}
+
 impl ShmServer {
     /// Поднять лобби `lobby` и взвести маяк (ждущие продюсеры проснутся).
     ///
     /// # Errors
     ///
-    /// Лобби с этим именем уже занято другим вьюером, ошибка ОС.
+    /// Лобби с этим именем уже занято другим вьюером (маяк при этом не
+    /// трогается), ошибка ОС.
     pub fn start(lobby: &str) -> Result<Self, ShmError> {
+        let generation = random_generation();
+        let generation_end = Beacon::open(&proto::generation_name(lobby, generation))?;
+        generation_end.lower()?;
         let shared = Arc::new(Shared {
             sessions: Mutex::new(Vec::new()),
             on_change: Mutex::new(None),
             server: OnceLock::new(),
+            generation,
         });
+        // Лобби создаётся синхронно: занято — ошибка здесь, до маяка.
         let dispatch = DispatchServer::start(
             lobby,
             Arc::new(Handler(Arc::clone(&shared))),
             DispatchOptions::default(),
         )?;
+        // Сразу, до всего, что может не удаться: колбэки ждут этого значения.
         let _ = shared.server.set(Arc::downgrade(&dispatch));
-        let beacon = Beacon::open(lobby)?;
-        beacon.raise()?;
+        // Маяк — строго после создания лобби: проснувшийся продюсер его
+        // застанет.
+        let beacon = match Beacon::open(lobby).and_then(|b| b.raise().map(|()| b)) {
+            Ok(b) => b,
+            Err(err) => {
+                dispatch.stop();
+                return Err(err);
+            }
+        };
         Ok(Self {
             dispatch,
             beacon,
+            generation_end,
             shared,
             lobby: lobby.to_owned(),
         })
@@ -388,11 +539,37 @@ impl ShmServer {
     }
 
     /// Убрать завершившуюся сессию из списка (история уйдёт, когда её
-    /// отпустят все держатели `Arc`).
+    /// отпустят все держатели `Arc`). Подключённую не трогает — для неё
+    /// [`ShmServer::disconnect_session`].
     pub fn remove_session(&self, id: u32) {
         lock(&self.shared.sessions)
             .retain(|s| s.id != id || s.status() == SessionStatus::Streaming);
         self.shared.changed();
+    }
+
+    /// Закрыть сессию во вьюере (вкладку приложения закрыли): приложению —
+    /// `BYE` «закрыто вьюером» (оно не переподключится к этому вьюеру, пока
+    /// тот не перезапустится), канал отключается, входящий слив
+    /// освобождается, сессия убирается из списка (статус —
+    /// [`SessionStatus::Exited`]). Поток приёма `LiveCapture` спит без
+    /// данных и завершается, когда отпущен последний `Arc<Session>`.
+    /// `false` — такой сессии нет.
+    #[allow(clippy::must_use_candidate)]
+    pub fn disconnect_session(&self, id: u32) -> bool {
+        let Some(s) = self.shared.session(id) else {
+            return false;
+        };
+        if s.status() == SessionStatus::Streaming {
+            s.send_bye(ByeReason::Closed);
+            let _ = self.dispatch.disconnect_client(id);
+            if s.status() == SessionStatus::Streaming {
+                s.set_status(SessionStatus::Exited);
+            }
+        }
+        s.release_inbox();
+        lock(&self.shared.sessions).retain(|x| x.id != id);
+        self.shared.changed();
+        true
     }
 
     /// Событие «список сессий или их состояние изменились» (из потоков
@@ -404,7 +581,17 @@ impl ShmServer {
 
 impl Drop for ShmServer {
     fn drop(&mut self) {
+        // Сначала маяк: новые продюсеры не просыпаются к уходящему вьюеру.
         let _ = self.beacon.lower();
+        // Штатное прощание: xshm дописывает его в канал перед закрытием.
+        for s in self.sessions() {
+            if s.status() == SessionStatus::Streaming {
+                s.send_bye(ByeReason::Normal);
+            }
+        }
         self.dispatch.stop();
+        // Поколение кончилось: продюсеры, которым этот вьюер отказал, снова
+        // ждут маяк.
+        let _ = self.generation_end.raise();
     }
 }

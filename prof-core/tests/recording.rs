@@ -686,12 +686,12 @@ fn background_collector_sleeps_while_recording_is_off_and_wakes_on_enable() {
     let p = Profiler::builder().clock(ClockSource::Manual).build();
     assert!(!p.is_enabled());
     assert!(p.start_collector(Duration::from_millis(1)));
-    // Дать коллектору дойти до парковки.
-    std::thread::sleep(Duration::from_millis(30));
-    let parked = p.recorder_stats().collector_wakeups;
+    // Дождаться парковки (счётчик пробуждений замер), без угадывания
+    // времени: перед сном коллектор делает пустые сливы и барьер процесса.
+    let parked = wait_parked(&p);
     std::thread::sleep(Duration::from_millis(200));
     assert!(
-        p.recorder_stats().collector_wakeups <= parked + 1,
+        p.recorder_stats().collector_wakeups == parked,
         "без записи коллектор не просыпается (было {parked}, стало {})",
         p.recorder_stats().collector_wakeups
     );
@@ -718,4 +718,136 @@ fn background_collector_sleeps_while_recording_is_off_and_wakes_on_enable() {
         }
     }
     p.stop_collector();
+}
+
+/// Ждать, пока коллектор запаркуется: счётчик пробуждений не меняется
+/// 100 мс подряд. Возвращает его значение.
+fn wait_parked(p: &Profiler) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last = p.recorder_stats().collector_wakeups;
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        let now = p.recorder_stats().collector_wakeups;
+        if now == last {
+            return now;
+        }
+        assert!(Instant::now() < deadline, "коллектор не паркуется");
+        last = now;
+    }
+}
+
+/// Поток завершается при выключенной записи: коллектор запаркован без
+/// таймаута, но деструктор привязки будит его — кольцо сливается
+/// (`ThreadExit`) и освобождается вместе с бюджетом, запись не
+/// включается, после этого — снова ни одного пробуждения.
+#[test]
+fn thread_exit_while_recording_off_frees_ring() {
+    static SLOT: LocationSlot = LocationSlot::new();
+    let p = manual();
+    assert!(p.start_collector(Duration::from_millis(1)));
+    let base = p.recorder_stats();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let worker = {
+        let p = p.clone();
+        thread::spawn(move || {
+            {
+                let _z = p.zone(&SLOT, callsite("exit_while_off"));
+                p.advance(10);
+            }
+            ready_tx.send(()).unwrap();
+            let _ = go_rx.recv();
+        })
+    };
+    ready_rx.recv().unwrap();
+    let with_ring = p.recorder_stats();
+    assert_eq!(with_ring.threads, base.threads + 1);
+    assert!(with_ring.memory_used > base.memory_used);
+
+    p.set_enabled(false);
+    let parked = wait_parked(&p);
+    let still = p.recorder_stats();
+    assert_eq!(
+        still.threads, with_ring.threads,
+        "кольцо живого потока на месте"
+    );
+
+    go_tx.send(()).unwrap();
+    worker.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let s = p.recorder_stats();
+        if s.threads == base.threads && s.memory_used < still.memory_used {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "кольцо завершённого потока не освобождено: {s:?}"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!p.is_enabled(), "запись не включалась");
+    let settled = wait_parked(&p);
+    assert!(
+        settled - parked <= 3,
+        "выход потока — не больше трёх пробуждений (было {parked}, стало {settled})"
+    );
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        p.recorder_stats().collector_wakeups,
+        settled,
+        "в простое после выхода потока коллектор не просыпается"
+    );
+    p.stop_collector();
+}
+
+/// `ThreadExit` в блоке, выброшенном на паузе живой истории
+/// (`Capture::ingest_paused`): дорожка помечается завершённой, открытые
+/// зоны и удержания блокировок закрываются последним известным моментом
+/// (удержание — с пометкой `lost_end`), диапазон истории не растёт.
+#[test]
+fn thread_exit_in_paused_block_marks_lane_exited() {
+    use prof_core::format::LockOp;
+    let lock = LocationId::from_raw(1);
+    let zone = LocationId::from_raw(2);
+    let mut w = format::BlockWriter::new();
+    w.begin(Vec::new(), 5, 0, 0);
+    w.zone_begin(100, zone);
+    w.lock(LockOp::Obtain { shared: false }, 200, lock, 1);
+    let mut c = Capture::new();
+    c.ingest_block(&w.finish());
+    assert!(!c.lane(5).unwrap().is_exited());
+    let end = c.end_ns();
+
+    w.begin(Vec::new(), 5, 1, 0);
+    w.lock(LockOp::Release, 300, lock, 1);
+    w.zone_end(400, false);
+    w.thread_exit(5);
+    let mut snap = Snapshot::new();
+    snap.blocks.push(prof_core::WireBlock {
+        stream_id: 5,
+        bytes: w.finish(),
+        meta: format::BlockMeta::default(),
+    });
+    assert!(c.ingest_paused(&snap));
+    let lane = c.lane(5).unwrap();
+    assert!(lane.is_exited(), "дорожка завершена");
+    assert_eq!(c.end_ns(), end, "пауза не растягивает историю");
+    let last = lane.last_ns();
+    let z = lane.zones(0)[0];
+    assert_eq!(z.end_ns, last, "зона закрыта последним известным моментом");
+    let h = c.locks()[0].holds()[0];
+    assert!(h.lost_end, "удержание закрыто потерей");
+    assert_eq!(h.end_ns, last);
+
+    // Повтор (или блок без выхода) ничего не меняет.
+    w.begin(Vec::new(), 5, 2, 0);
+    w.thread_exit(5);
+    let mut again = Snapshot::new();
+    again.blocks.push(prof_core::WireBlock {
+        stream_id: 5,
+        bytes: w.finish(),
+        meta: format::BlockMeta::default(),
+    });
+    assert!(!c.ingest_paused(&again));
 }

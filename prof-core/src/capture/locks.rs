@@ -4,13 +4,84 @@
 //! (`prof_core::sync`) складываются в [`LockTrack`] на пару «колсайт
 //! создания + экземпляр»: удержания ([`LockHold`], с тем, сколько поток
 //! перед этим ждал) и ожидания ([`LockWaitSpan`], с местом захвата и
-//! потоком, который держал блокировку, когда ожидание началось). Без
-//! конкуренции ожиданий нет вовсе — производитель пишет их только тогда.
+//! потоком, из-за которого ждали). Без конкуренции ожиданий нет вовсе —
+//! производитель пишет их только тогда.
+//!
+//! Слив приходит блоками поток за потоком, а не по времени: удержания и
+//! ожидания вставляются по началу (обычно в конец), держатель ожидания
+//! уточняется, когда удержание держателя принято позже ожидания
+//! ([`Locks::settle`] в конце каждого блока). Потеря событий потока
+//! (разрыв `seq`, `dropped_before`, `Gap`, выход потока, пауза живой
+//! истории) закрывает его открытые удержания с пометкой
+//! [`LockHold::lost_end`] — «призрачных» держателей не остаётся.
+//!
+//! # Идущие ожидания
+//!
+//! Ожидание видно сразу с «ждёт», а не только после «захвачена»: пока
+//! захвата нет, оно **идёт** (`end_ns` = [`OPEN`],
+//! [`LockWaitSpan::is_ongoing`]) — в [`LockTrack::ongoing_waits`], в
+//! индексе потока ([`ThreadWaits`]) и в отчёте. При взаимоблокировке
+//! полоса ожиданий и отчёт показывают, кто кого ждёт. Отмена ожидания
+//! (захват не состоялся — паника `lock`, место захвата с колсайтом 0) и
+//! потеря событий потока убирают его.
+//!
+//! # Удержания: классы длительности
+//!
+//! Запросы по окну и срез истории опираются на префиксный максимум концов
+//! (отсортировано по началу — первый, кто мог дожить до момента, ищется
+//! двоичным поиском). Одно открытое или очень долгое удержание подняло бы
+//! этот максимум до конца истории: срез перестал бы срезать, запросы —
+//! искать. Поэтому:
+//!
+//! * открытые удержания (и закрытые потерей, ждущие продления) — в
+//!   отдельном малом списке (их не больше, чем пар «поток, экземпляр»);
+//! * закрытые — по классам длительности (< 65 мкс, дальше — ×8 на класс):
+//!   у каждого класса свой префиксный максимум, и он опережает настоящие
+//!   концы не больше чем на длительность класса. Лишних элементов на
+//!   запрос — `O(конкурентность × 8)` на класс, а не `O(n)`; срез
+//!   отстаёт не дальше длительности класса.
+//!
+//! Запросы ([`LockTrack::holds_in`]) сливают классы и малый список по
+//! началу.
+//!
+//! # Уточнение держателя без временного окна
+//!
+//! Ожидание, в начале которого держатель не виден, ждёт уточнения, пока
+//! не случится одно из:
+//!
+//! * пришло удержание, перекрывающее начало ожидания (держатель
+//!   подтверждён — окончательно);
+//! * рубеж приёма прошёл начало ожидания (удержание, начатое до ожидания,
+//!   уже было бы принято) — держатель «первый захвативший после начала»
+//!   окончателен. Рубеж — наименьший последний момент живых потоков, но
+//!   не меньше конца истории на начало позапрошлой партии приёма
+//!   ([`Locks::begin_batch`]): всё, что старше, уже слито — молчащий
+//!   поток рубеж не держит;
+//! * ожидание ушло из истории (удержание) или список переполнен
+//!   ([`MAX_PENDING`], уходят самые старые).
+//!
+//! Загрузка файла ([`Locks::begin_bulk`]) не уточняет по блокам: файл
+//! идёт поток за потоком, и рубежа нет. Все ожидания уточняются одним
+//! проходом в конце загрузки ([`Locks::end_bulk`]), `O(W log n)`.
+//!
+//! # Снимки
+//!
+//! Удержания и ожидания — кусочные хранилища, экземпляр и индекс потока —
+//! ячейки «своё или общее со снимком» ([`super::cow::CowCell`]):
+//! [`Locks::share`] (из [`super::Capture::snapshot`]) делает их общими без
+//! копии, первое изменение после — своими (копия только открытых частей
+//! хранилищ), дальше приём пишет без атомарных проверок. Экземпляры без
+//! новых событий снимок не копирует вовсе.
+
+use std::collections::VecDeque;
+use std::ops::Range;
 
 use crate::location::LocationId;
 
-use super::FastMap;
+use super::chunked::{ChunkIter, ChunkSlice, ChunkedVec};
+use super::cow::CowCell;
 use super::lane::OPEN;
+use super::{FastMap, TimeRange};
 
 /// Экземпляр блокировки.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -34,6 +105,10 @@ pub struct LockHold {
     pub shared: bool,
     /// Сколько поток ждал перед захватом, нс (0 — без конкуренции).
     pub waited_ns: u64,
+    /// Конец неизвестен: события потока потеряны (или поток вышел, не
+    /// отпустив), удержание закрыто последним известным моментом.
+    /// Пришедшее потом «отпущена» того же потока продлевает его.
+    pub lost_end: bool,
 }
 
 impl LockHold {
@@ -56,19 +131,677 @@ pub struct LockWaitSpan {
     pub thread_id: u32,
     /// Начало ожидания, нс.
     pub start_ns: u64,
-    /// Захват, нс.
+    /// Захват, нс ([`OPEN`] — ожидание идёт, [`LockWaitSpan::is_ongoing`]).
     pub end_ns: u64,
     /// Место захвата (колсайт кода, который ждал).
     pub site: Option<LocationId>,
-    /// Поток, державший блокировку исключительно в начале ожидания.
+    /// Поток, из-за которого ждали: исключительный держатель в начале
+    /// ожидания; если блокировку держали читатели (`RwLock::read`) — тот
+    /// из них, кто отпустил последним; если в начале ожидания держателя
+    /// не видно (захват держателя записан на миг позже) — первый
+    /// захвативший за время ожидания. `None` — держатель неизвестен.
     pub holder: Option<u32>,
+    /// Сколько удержаний (других потоков) было в начале ожидания: 1 —
+    /// исключительное, больше — читатели; 0 — держатель найден после
+    /// начала или неизвестен.
+    pub holders: u32,
 }
 
 impl LockWaitSpan {
+    /// Длительность ожидания, нс (у идущего — до [`OPEN`]; см.
+    /// [`LockWaitSpan::duration_or`]).
+    #[must_use]
+    pub const fn duration(&self) -> u64 {
+        self.end_ns.saturating_sub(self.start_ns)
+    }
+
+    /// Длительность; идущее — до `now_ns`.
+    #[must_use]
+    pub fn duration_or(&self, now_ns: u64) -> u64 {
+        let end = if self.end_ns == OPEN {
+            now_ns
+        } else {
+            self.end_ns
+        };
+        end.saturating_sub(self.start_ns)
+    }
+
+    /// Ожидание идёт: «ждёт» записано, «захвачена» — ещё нет.
+    #[must_use]
+    pub const fn is_ongoing(&self) -> bool {
+        self.end_ns == OPEN
+    }
+}
+
+/// Ожидание в индексе по потоку ([`super::Capture::thread_waits`]):
+/// время и экземпляр. Устойчивая ссылка на полную запись
+/// ([`LockWaitSpan`]) — `(key, поток, start_ns)`:
+/// [`super::Capture::lock_track`] и [`LockTrack::find_wait`] (индексы в
+/// треке сдвигаются при удержании истории и вставках); идущее —
+/// [`LockTrack::find_ongoing`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ThreadWait {
+    /// Начало ожидания, нс.
+    pub start_ns: u64,
+    /// Захват, нс ([`OPEN`] — ожидание идёт).
+    pub end_ns: u64,
+    /// Экземпляр блокировки.
+    pub key: LockKey,
+}
+
+impl ThreadWait {
     /// Длительность ожидания, нс.
     #[must_use]
     pub const fn duration(&self) -> u64 {
         self.end_ns.saturating_sub(self.start_ns)
+    }
+
+    /// Ожидание идёт (захвата ещё нет).
+    #[must_use]
+    pub const fn is_ongoing(&self) -> bool {
+        self.end_ns == OPEN
+    }
+}
+
+// ── Индекс «лучшего» ожидания ───────────────────────────────────────────
+
+/// Подкусок индекса представителей, элементов (степень двойки).
+const BEST_SUB_BITS: u32 = 6;
+/// Кусок индекса представителей, элементов (степень двойки).
+const BEST_CHUNK_BITS: u32 = 10;
+
+/// Кандидат в представители: длительность и абсолютный номер ожидания.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct Best {
+    dur: u64,
+    at: u64,
+}
+
+impl Best {
+    /// Лучший из двух: дольше, при равенстве — раньше.
+    fn better(self, other: Self) -> Self {
+        if other.dur > self.dur || (other.dur == self.dur && other.at < self.at) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+fn best_of(a: Option<Best>, b: Option<Best>) -> Option<Best> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.better(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+/// Самое долгое ожидание на любом отрезке индекса потока — точно, без
+/// прохода по отрезку.
+///
+/// Номера — абсолютные (от первого ожидания потока за жизнь истории), так
+/// что срез начала не сдвигает ни подкуски, ни куски: «лучшее» на
+/// подкусок (64) и на завершённый кусок (1024) и sparse table над кусками
+/// (уровень `k` — лучшее на `2^k` кусков подряд). Приём в конец — `O(1)`
+/// амортизированно (завершённый кусок добавляет по записи на уровень,
+/// `O(log C)`); срез начала выбрасывает записи ушедших целиком частей;
+/// вставка в середину пересчитывает хвост. Запрос — ≤ 63 + 15 элементов и
+/// подкусков с каждого края и две записи таблицы. Хранилища кусочные:
+/// снимок делит всё, кроме открытых частей.
+#[derive(Clone, Debug, Default)]
+struct BestIndex {
+    /// Лучшее по подкускам, начиная с подкуска `sub_base`.
+    sub: ChunkedVec<Best>,
+    sub_base: u64,
+    /// Уровни sparse table по завершённым кускам, начиная с куска
+    /// `chunk_base` (уровень 0 — сами куски).
+    levels: Vec<ChunkedVec<Best>>,
+    chunk_base: u64,
+}
+
+impl BestIndex {
+    /// Добавить ожидание номер `a` (следующий по порядку) длительностью
+    /// `dur`.
+    fn push(&mut self, a: u64, dur: u64) {
+        let b = Best { dur, at: a };
+        let s = a >> BEST_SUB_BITS;
+        let expect = self.sub_base + self.sub.len() as u64;
+        if self.sub.is_empty() || s >= expect {
+            if !self.sub.is_empty() && s != expect {
+                // Разрыв номеров (не бывает при приёме по порядку):
+                // начать заново, старые подкуски — сканированием.
+                self.sub.clear();
+            }
+            if self.sub.is_empty() {
+                self.sub_base = s;
+            }
+            self.sub.push(b);
+        } else if let Some(last) = self.sub.last_mut() {
+            *last = last.better(b);
+        }
+        if a & ((1 << BEST_CHUNK_BITS) - 1) == (1 << BEST_CHUNK_BITS) - 1 {
+            self.close_chunk(a >> BEST_CHUNK_BITS);
+        }
+    }
+
+    /// Кусок `c` завершён: его лучшее — в таблицу.
+    fn close_chunk(&mut self, c: u64) {
+        let per = 1u64 << (BEST_CHUNK_BITS - BEST_SUB_BITS);
+        let mut best = None;
+        for s in c * per..(c + 1) * per {
+            best = best_of(best, self.sub_at(s));
+        }
+        let best = best.unwrap_or_default();
+        let fresh = self.levels.first().is_none_or(ChunkedVec::is_empty);
+        if fresh || c != self.chunk_base + self.levels[0].len() as u64 {
+            self.levels.clear();
+            self.levels.push(ChunkedVec::default());
+            self.chunk_base = c;
+        }
+        self.levels[0].push(best);
+        let n = self.levels[0].len();
+        let mut k = 1;
+        while (1usize << k) <= n {
+            let half = 1usize << (k - 1);
+            let i = n - (1usize << k);
+            let (Some(&x), Some(&y)) =
+                (self.levels[k - 1].get(i), self.levels[k - 1].get(i + half))
+            else {
+                break;
+            };
+            if self.levels.len() == k {
+                self.levels.push(ChunkedVec::default());
+            }
+            self.levels[k].push(x.better(y));
+            k += 1;
+        }
+    }
+
+    fn sub_at(&self, s: u64) -> Option<Best> {
+        s.checked_sub(self.sub_base)
+            .and_then(|i| self.sub.get(usize::try_from(i).ok()?))
+            .copied()
+    }
+
+    /// Лучшее на завершённых кусках `[c0, c1)`; `None` — куска нет в
+    /// таблице.
+    fn chunks(&self, c0: u64, c1: u64) -> Option<Best> {
+        let r0 = usize::try_from(c0.checked_sub(self.chunk_base)?).ok()?;
+        let r1 = usize::try_from(c1.checked_sub(self.chunk_base)?).ok()?;
+        if r1 <= r0 || r1 > self.levels.first()?.len() {
+            return None;
+        }
+        let k = (usize::BITS - 1 - (r1 - r0).leading_zeros()) as usize;
+        let level = self.levels.get(k)?;
+        let a = *level.get(r0)?;
+        let b = *level.get(r1 - (1 << k))?;
+        Some(a.better(b))
+    }
+
+    /// Срез начала: первое оставшееся ожидание теперь `new_base`.
+    fn drain(&mut self, new_base: u64) {
+        let s = new_base >> BEST_SUB_BITS;
+        if s > self.sub_base {
+            let d = usize::try_from(s - self.sub_base).unwrap_or(usize::MAX);
+            self.sub.drain_front(d);
+            self.sub_base = s;
+        }
+        let c = new_base >> BEST_CHUNK_BITS;
+        if c > self.chunk_base {
+            let d = usize::try_from(c - self.chunk_base).unwrap_or(usize::MAX);
+            for level in &mut self.levels {
+                level.drain_front(d);
+            }
+            self.chunk_base = c;
+        }
+    }
+
+    /// Пересчитать всё с ожидания номер `from` (вставка в середину):
+    /// `waits` — ожидания с номера `base`.
+    fn rebuild_from(&mut self, from: u64, waits: ChunkSlice<'_, ThreadWait>, base: u64) {
+        let s = from >> BEST_SUB_BITS;
+        if s <= self.sub_base {
+            self.sub.clear();
+            self.sub_base = s;
+        } else {
+            self.sub
+                .truncate(usize::try_from(s - self.sub_base).unwrap_or(usize::MAX));
+        }
+        let c = from >> BEST_CHUNK_BITS;
+        if c <= self.chunk_base {
+            self.levels.clear();
+            self.chunk_base = c;
+        } else {
+            let r = usize::try_from(c - self.chunk_base).unwrap_or(usize::MAX);
+            for (k, level) in self.levels.iter_mut().enumerate() {
+                level.truncate((r + 1).saturating_sub(1 << k));
+            }
+        }
+        let start = (s << BEST_SUB_BITS).max(base);
+        let skip = usize::try_from(start - base).unwrap_or(usize::MAX);
+        for (i, w) in waits.tail(skip).iter().enumerate() {
+            self.push(start + i as u64, w.duration());
+        }
+    }
+
+    /// Самое долгое среди ожиданий `[from, to)` (индексы в `waits`,
+    /// первое — номер `base`). Индекс.
+    fn longest(
+        &self,
+        waits: ChunkSlice<'_, ThreadWait>,
+        base: u64,
+        from: usize,
+        to: usize,
+    ) -> Option<usize> {
+        let to = to.min(waits.len());
+        if from >= to {
+            return None;
+        }
+        let (lo, hi) = (base + from as u64, base + to as u64);
+        let elem = |a: u64| {
+            waits.get(usize::try_from(a - base).ok()?).map(|w| Best {
+                dur: w.duration(),
+                at: a,
+            })
+        };
+        let sub_w = 1u64 << BEST_SUB_BITS;
+        let chunk_mask = (1u64 << BEST_CHUNK_BITS) - 1;
+        let sub_or_scan = |s: u64| {
+            self.sub_at(s)
+                .or_else(|| (s * sub_w..(s + 1) * sub_w).fold(None, |b, a| best_of(b, elem(a))))
+        };
+        let mut best = None;
+        let mut a = lo;
+        while a < hi && a & (sub_w - 1) != 0 {
+            best = best_of(best, elem(a));
+            a += 1;
+        }
+        while a + sub_w <= hi && a & chunk_mask != 0 {
+            best = best_of(best, sub_or_scan(a >> BEST_SUB_BITS));
+            a += sub_w;
+        }
+        let (c0, c1) = (a >> BEST_CHUNK_BITS, hi >> BEST_CHUNK_BITS);
+        if c1 > c0 {
+            let whole = self.chunks(c0, c1).or_else(|| {
+                let per = 1u64 << (BEST_CHUNK_BITS - BEST_SUB_BITS);
+                (c0 * per..c1 * per).fold(None, |b, s| best_of(b, sub_or_scan(s)))
+            });
+            best = best_of(best, whole);
+            a = c1 << BEST_CHUNK_BITS;
+        }
+        while a + sub_w <= hi {
+            best = best_of(best, sub_or_scan(a >> BEST_SUB_BITS));
+            a += sub_w;
+        }
+        while a < hi {
+            best = best_of(best, elem(a));
+            a += 1;
+        }
+        best.and_then(|b| usize::try_from(b.at - base).ok())
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.sub.heap_bytes()
+            + self
+                .levels
+                .iter()
+                .map(ChunkedVec::heap_bytes)
+                .sum::<usize>()
+            + self.levels.capacity() * std::mem::size_of::<ChunkedVec<Best>>()
+    }
+}
+
+// ── Индекс ожиданий потока ──────────────────────────────────────────────
+
+/// Ожидания одного потока по всем блокировкам, по началу (`start_ns` не
+/// убывает) — вид на индекс истории ([`super::Capture::thread_waits`]).
+/// Последним может идти идущее ожидание ([`ThreadWaits::ongoing`], конец
+/// [`OPEN`]): поток ждёт одну блокировку за раз, и начал он его позже
+/// всех законченных.
+///
+/// Поток ждёт одну блокировку за раз: его ожидания не пересекаются, и
+/// концы тоже монотонны. На случай испорченных данных рядом хранится
+/// префиксный максимум концов ([`ThreadWaits::reach`]) — поиск по окну и
+/// слияние опираются на него, а не на монотонность.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ThreadWaits<'a> {
+    waits: ChunkSlice<'a, ThreadWait>,
+    reach: ChunkSlice<'a, u64>,
+    best: Option<&'a BestIndex>,
+    base: u64,
+    ongoing: Option<ThreadWait>,
+}
+
+impl<'a> ThreadWaits<'a> {
+    /// Законченные ожидания по началу (без идущего —
+    /// [`ThreadWaits::ongoing`]; индексы `0..waits().len()` совпадают с
+    /// индексами [`ThreadWaits::get`]).
+    #[must_use]
+    pub fn waits(&self) -> ChunkSlice<'a, ThreadWait> {
+        self.waits
+    }
+
+    /// Идущее ожидание потока (последнее, индекс `waits().len()`).
+    #[must_use]
+    pub fn ongoing(&self) -> Option<ThreadWait> {
+        self.ongoing
+    }
+
+    /// Ожидание `i`: законченное или, за ними, идущее.
+    #[must_use]
+    pub fn get(&self, i: usize) -> Option<ThreadWait> {
+        let n = self.waits.len();
+        if i < n {
+            self.waits.get(i).copied()
+        } else if i == n {
+            self.ongoing
+        } else {
+            None
+        }
+    }
+
+    /// Сколько ожиданий (с идущим).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.waits.len() + usize::from(self.ongoing.is_some())
+    }
+
+    /// Ожиданий нет (и идущего тоже).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Наибольший конец среди ожиданий `0..=i` (`0` — вне диапазона;
+    /// идущее — [`OPEN`]).
+    #[must_use]
+    pub fn reach(&self, i: usize) -> u64 {
+        let n = self.waits.len();
+        if i < n {
+            self.reach.get(i).copied().unwrap_or(0)
+        } else if i == n && self.ongoing.is_some() {
+            OPEN
+        } else {
+            0
+        }
+    }
+
+    /// Первый индекс не раньше `from`, начатый позже `bound`.
+    fn upper(&self, from: usize, bound: u64) -> usize {
+        let n = self.waits.len();
+        if from < n {
+            let k = from
+                + self
+                    .waits
+                    .tail(from)
+                    .partition_point(|w| w.start_ns <= bound);
+            if k < n {
+                return k;
+            }
+        }
+        let i = from.max(n);
+        if i == n && self.ongoing.is_some_and(|o| o.start_ns <= bound) {
+            n + 1
+        } else {
+            i
+        }
+    }
+
+    /// Первый индекс, чей префиксный максимум концов не раньше `t`.
+    fn lower(&self, t: u64) -> usize {
+        // За законченными — идущее (конец `OPEN`) или конец списка.
+        self.reach.partition_point(|&r| r < t)
+    }
+
+    /// Индексы ожиданий, пересекающих `range` (конец `≥ range.start_ns`,
+    /// начало `≤ range.end_ns`): непрерывный диапазон, по краям возможны
+    /// лишние только в испорченных данных. `O(log n)`.
+    #[must_use]
+    pub fn range(&self, range: TimeRange) -> Range<usize> {
+        let lo = self.lower(range.start_ns);
+        lo..self.upper(lo, range.end_ns).max(lo)
+    }
+
+    /// Самое долгое ожидание среди `[from, to)` (идущее — всегда
+    /// представитель: оно ещё не кончилось). Точно, `O(1)` по таблице
+    /// кусков и ≤ 160 элементов с краёв.
+    fn longest(&self, from: usize, to: usize) -> usize {
+        let n = self.waits.len();
+        if to > n && self.ongoing.is_some() {
+            return n;
+        }
+        let to = to.min(n);
+        match self.best {
+            Some(best) => best.longest(self.waits, self.base, from, to),
+            None => (from..to).max_by_key(|&i| {
+                (
+                    self.waits.get(i).map_or(0, ThreadWait::duration),
+                    std::cmp::Reverse(i),
+                )
+            }),
+        }
+        .unwrap_or(from)
+    }
+
+    /// Участки ожиданий в `range`: соседние ожидания, между которыми не
+    /// больше `merge_ns`, слиты в один. Обход с перескоком: участок
+    /// растёт двоичным поиском последнего ожидания, начатого не позже
+    /// «конец участка + `merge_ns`», поэтому шагов ([`WaitRuns::steps`])
+    /// порядка `длина окна / merge_ns` (`ширина / lod_px` на таймлайне),
+    /// а не числа ожиданий в окне.
+    #[must_use]
+    pub fn runs(&self, range: TimeRange, merge_ns: u64) -> WaitRuns<'a> {
+        WaitRuns {
+            waits: *self,
+            range,
+            merge_ns,
+            next: self.lower(range.start_ns),
+            steps: 0,
+        }
+    }
+}
+
+/// Участок полосы ожиданий потока ([`ThreadWaits::runs`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct WaitRun {
+    /// Первое слитое ожидание (индекс в [`ThreadWaits::get`]).
+    pub from: usize,
+    /// За последним слитым.
+    pub to: usize,
+    /// Начало первого, нс.
+    pub start_ns: u64,
+    /// Наибольший конец, нс ([`OPEN`] — в участке идущее ожидание).
+    pub end_ns: u64,
+    /// Представитель — самое долгое ожидание участка (индекс в
+    /// [`ThreadWaits::get`]); идущее ожидание — всегда представитель.
+    /// Точно при любом размере участка.
+    pub longest: usize,
+}
+
+impl WaitRun {
+    /// Сколько ожиданий слито.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.to - self.from
+    }
+}
+
+/// Обход участков ожиданий потока ([`ThreadWaits::runs`]).
+#[derive(Clone, Debug)]
+pub struct WaitRuns<'a> {
+    waits: ThreadWaits<'a>,
+    range: TimeRange,
+    merge_ns: u64,
+    next: usize,
+    steps: usize,
+}
+
+impl WaitRuns<'_> {
+    /// Шагов обхода (двоичных поисков) с начала — счётчик для проверки
+    /// `O(пикселей)`.
+    #[must_use]
+    pub fn steps(&self) -> usize {
+        self.steps
+    }
+}
+
+impl Iterator for WaitRuns<'_> {
+    type Item = WaitRun;
+
+    fn next(&mut self) -> Option<WaitRun> {
+        let from = self.next;
+        let first = self.waits.get(from)?;
+        if first.start_ns > self.range.end_ns {
+            return None;
+        }
+        // Начатые после конца окна не сливаются в участок: обход не выходит
+        // за окно.
+        let limit = self.range.end_ns;
+        let mut end = first.end_ns.max(self.waits.reach(from));
+        let mut to = from + 1;
+        loop {
+            self.steps += 1;
+            let bound = end.saturating_add(self.merge_ns).min(limit);
+            // Последний, начатый не позже `bound` (`to - 1` уже в участке и
+            // начат не позже).
+            let j = self.waits.upper(to, bound) - 1;
+            let grown = end.max(self.waits.reach(j));
+            to = j + 1;
+            if grown == end {
+                break;
+            }
+            end = grown;
+        }
+        self.next = to;
+        Some(WaitRun {
+            from,
+            to,
+            start_ns: first.start_ns,
+            end_ns: end,
+            longest: self.waits.longest(from, to),
+        })
+    }
+}
+
+/// Индекс ожиданий одного потока (общий со снимками).
+#[derive(Clone, Debug, Default)]
+struct ThreadWaitData {
+    waits: ChunkedVec<ThreadWait>,
+    /// Префиксный максимум концов.
+    reach: ChunkedVec<u64>,
+    /// Абсолютный номер `waits[0]` (сколько срезано с начала).
+    base: u64,
+    best: BestIndex,
+}
+
+/// Ожидания потока в индексе истории.
+#[derive(Clone, Debug)]
+struct ThreadIndex {
+    thread_id: u32,
+    data: CowCell<ThreadWaitData>,
+    /// Идущее ожидание потока.
+    ongoing: Option<ThreadWait>,
+}
+
+impl ThreadIndex {
+    fn view(&self) -> ThreadWaits<'_> {
+        ThreadWaits {
+            waits: self.data.waits.view(),
+            reach: self.data.reach.view(),
+            best: Some(&self.data.best),
+            base: self.data.base,
+            ongoing: self.ongoing,
+        }
+    }
+
+    /// Вставить по началу (обычно в конец: блоки потока идут по порядку).
+    fn insert(&mut self, w: ThreadWait) {
+        let at = self
+            .data
+            .waits
+            .view()
+            .partition_point(|x| x.start_ns <= w.start_ns);
+        let d = self.data.get_mut();
+        let append = at == d.waits.len();
+        d.waits.insert(at, w);
+        reach_insert(&mut d.reach, at, w.end_ns);
+        let abs = d.base + at as u64;
+        if append {
+            d.best.push(abs, w.duration());
+        } else {
+            d.best.rebuild_from(abs, d.waits.view(), d.base);
+        }
+    }
+
+    /// Удалить префикс, заведомо кончившийся до `cut_ns`.
+    fn retain_since(&mut self, cut_ns: u64) {
+        let m = self.data.reach.view().partition_point(|&r| r < cut_ns);
+        if m > 0 {
+            let d = self.data.get_mut();
+            d.waits.drain_front(m);
+            d.reach.drain_front(m);
+            d.base += m as u64;
+            d.best.drain(d.base);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.data.waits.is_empty() && self.ongoing.is_none()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.data.waits.heap_bytes() + self.data.reach.heap_bytes() + self.data.best.heap_bytes()
+    }
+}
+
+// ── Экземпляр ───────────────────────────────────────────────────────────
+
+/// Сколько кандидатов в держатели смотреть на класс (патологические
+/// наложения).
+const HOLDER_SCAN: usize = 256;
+
+/// Граница класса 0 длительностей удержаний: `2^16` нс ≈ 65 мкс.
+const CLASS_BASE_BITS: u32 = 16;
+/// Шаг классов: ×8.
+const CLASS_STEP_BITS: u32 = 3;
+
+/// Класс длительности закрытого удержания.
+fn hold_class(duration: u64) -> usize {
+    let bits = u64::BITS - duration.leading_zeros();
+    if bits <= CLASS_BASE_BITS {
+        0
+    } else {
+        1 + ((bits - 1 - CLASS_BASE_BITS) / CLASS_STEP_BITS) as usize
+    }
+}
+
+/// Закрытые удержания одного класса длительности: по началу, с
+/// префиксным максимумом концов.
+#[derive(Clone, Debug, Default)]
+struct HoldClass {
+    holds: ChunkedVec<LockHold>,
+    reach: ChunkedVec<u64>,
+}
+
+impl HoldClass {
+    /// Индексы, которые могут пересекать `range`.
+    fn span(&self, range: TimeRange) -> Range<usize> {
+        let holds = self.holds.view();
+        span_range(self.reach.view(), |i| holds[i].start_ns, holds.len(), range)
+    }
+
+    /// Начатые не позже `t` и, по префиксному максимуму, способные
+    /// дожить до `t` (с конца — ближайшие к `t`).
+    fn around(&self, t: u64) -> ChunkSlice<'_, LockHold> {
+        let holds = self.holds.view();
+        let hi = holds.partition_point(|h| h.start_ns <= t);
+        let lo = self.reach.view().slice(0..hi).partition_point(|&r| r <= t);
+        holds.slice(lo..hi)
+    }
+
+    /// Начатые позже `t`.
+    fn after(&self, t: u64) -> ChunkSlice<'_, LockHold> {
+        let holds = self.holds.view();
+        holds.tail(holds.partition_point(|h| h.start_ns <= t))
     }
 }
 
@@ -76,40 +809,612 @@ impl LockWaitSpan {
 #[derive(Clone, Debug)]
 pub struct LockTrack {
     key: LockKey,
-    holds: Vec<LockHold>,
-    waits: Vec<LockWaitSpan>,
+    data: CowCell<TrackData>,
+}
+
+/// Удержания и ожидания экземпляра (общие со снимками).
+#[derive(Clone, Debug, Default)]
+struct TrackData {
+    /// Закрытые удержания по классам длительности ([`hold_class`]).
+    classes: Vec<HoldClass>,
+    /// Открытые удержания и закрытые потерей, ждущие продления (по
+    /// началу; малый список).
+    side: Vec<LockHold>,
+    /// Удержаний в классах.
+    closed: usize,
+    /// Законченные ожидания по началу.
+    waits: ChunkedVec<LockWaitSpan>,
+    /// Префиксный максимум концов ожиданий.
+    wait_reach: ChunkedVec<u64>,
+    /// Идущие ожидания (конец [`OPEN`]).
+    ongoing: Vec<LockWaitSpan>,
+}
+
+/// Индексы элементов, отсортированных по началу, которые могут
+/// пересекать окно: все пересекающие (и немного лишних по краям).
+fn span_range(
+    reach: ChunkSlice<'_, u64>,
+    starts: impl Fn(usize) -> u64,
+    len: usize,
+    range: TimeRange,
+) -> Range<usize> {
+    let lo = reach.partition_point(|&r| r < range.start_ns);
+    // Первый, кто начался не раньше конца окна (точечный на границе —
+    // тоже берём: лишний допустим).
+    let (mut a, mut b) = (lo, len);
+    while a < b {
+        let mid = a + (b - a) / 2;
+        if starts(mid) <= range.end_ns {
+            a = mid + 1;
+        } else {
+            b = mid;
+        }
+    }
+    lo..a.max(lo)
+}
+
+/// Вставить конец `end` в `reach` на место `at` и поднять хвост до `end`
+/// (префиксный максимум). Вставка обычно у конца — копируется только
+/// открытая часть.
+fn reach_insert(reach: &mut ChunkedVec<u64>, at: usize, end: u64) {
+    let prev = at
+        .checked_sub(1)
+        .and_then(|i| reach.get(i))
+        .copied()
+        .unwrap_or(0);
+    reach.insert(at, prev.max(end));
+    reach.update_while(at + 1, |_, &r| (r < end).then_some(end));
+}
+
+/// Удержание ещё идёт после `t`.
+fn ends_after(h: &LockHold, t: u64) -> bool {
+    h.end_ns == OPEN || h.end_ns > t
+}
+
+/// Удержание пересекает окно.
+fn intersects(h: &LockHold, range: TimeRange) -> bool {
+    h.start_ns <= range.end_ns && (h.end_ns == OPEN || h.end_ns >= range.start_ns)
+}
+
+/// Удержания экземпляра по началу: слияние классов длительности и малого
+/// списка ([`LockTrack::holds`], [`LockTrack::holds_in`]).
+#[derive(Clone)]
+pub struct Holds<'a> {
+    parts: Vec<std::iter::Peekable<ChunkIter<'a, LockHold>>>,
+    side: std::iter::Peekable<std::slice::Iter<'a, LockHold>>,
+    window: Option<TimeRange>,
+    left: usize,
+}
+
+impl std::fmt::Debug for Holds<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<'a> Holds<'a> {
+    /// Сколько осталось (без окна — точно; с окном — не больше).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.left
+    }
+
+    /// Ничего не осталось (без окна — точно).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.left == 0
+    }
+
+    /// Обход заново (копия итератора).
+    #[must_use]
+    pub fn iter(&self) -> Self {
+        self.clone()
+    }
+
+    /// Все оставшиеся — в `Vec`.
+    #[must_use]
+    pub fn to_vec(&self) -> Vec<LockHold> {
+        self.clone().copied().collect()
+    }
+}
+
+/// `holds()[i]` — `i`-е по началу, `O(i)` (слияние идёт с начала); для
+/// обхода — итератор.
+impl std::ops::Index<usize> for Holds<'_> {
+    type Output = LockHold;
+
+    fn index(&self, i: usize) -> &LockHold {
+        match self.clone().nth(i) {
+            Some(h) => h,
+            None => panic!("удержание {i} вне списка ({} осталось)", self.left),
+        }
+    }
+}
+
+impl<'a> Iterator for Holds<'a> {
+    type Item = &'a LockHold;
+
+    fn next(&mut self) -> Option<&'a LockHold> {
+        loop {
+            let mut pick: Option<(usize, u64)> = None;
+            for (i, p) in self.parts.iter_mut().enumerate() {
+                if let Some(h) = p.peek()
+                    && pick.is_none_or(|(_, s)| h.start_ns < s)
+                {
+                    pick = Some((i, h.start_ns));
+                }
+            }
+            let side_first = match (self.side.peek(), pick) {
+                (Some(h), Some((_, s))) => h.start_ns < s,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            let h = if side_first {
+                self.side.next()?
+            } else {
+                self.parts[pick?.0].next()?
+            };
+            self.left = self.left.saturating_sub(1);
+            match self.window {
+                Some(r) if !intersects(h, r) => {}
+                _ => return Some(h),
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self.window {
+            None => (self.left, Some(self.left)),
+            Some(_) => (0, Some(self.left)),
+        }
+    }
 }
 
 impl LockTrack {
+    fn new(key: LockKey) -> Self {
+        Self {
+            key,
+            data: CowCell::default(),
+        }
+    }
+
     /// Экземпляр.
     #[must_use]
     pub fn key(&self) -> LockKey {
         self.key
     }
 
-    /// Удержания по времени захвата.
+    /// Удержаний (открытые тоже).
     #[must_use]
-    pub fn holds(&self) -> &[LockHold] {
-        &self.holds
+    pub fn hold_count(&self) -> usize {
+        self.data.closed + self.data.side.len()
     }
 
-    /// Ожидания по времени захвата.
+    /// Все удержания по времени захвата (`start_ns` не убывает): слияние
+    /// классов длительности и открытых. `O(n)` на полный обход.
     #[must_use]
-    pub fn waits(&self) -> &[LockWaitSpan] {
-        &self.waits
+    pub fn holds(&self) -> Holds<'_> {
+        let d = &*self.data;
+        Holds {
+            parts: d
+                .classes
+                .iter()
+                .map(|c| c.holds.view().iter().peekable())
+                .collect(),
+            side: d.side.iter().peekable(),
+            window: None,
+            left: self.hold_count(),
+        }
     }
 
-    /// Исключительный держатель в момент `t` (последний захват до `t`,
-    /// ещё не отпущенный к `t`).
-    fn exclusive_holder(&self, t: u64) -> Option<u32> {
-        self.holds
+    /// Удержания, пересекающие `range` (открытое тянется до
+    /// бесконечности), по началу. `O(классы × log n + лишние)`: лишних не
+    /// больше, чем удержаний класса, начатых за его длительность до окна.
+    #[must_use]
+    pub fn holds_in(&self, range: TimeRange) -> Holds<'_> {
+        let d = &*self.data;
+        let parts: Vec<_> = d
+            .classes
             .iter()
-            .rev()
-            .take(64)
-            .find(|h| !h.shared && h.start_ns <= t && (h.end_ns == OPEN || h.end_ns > t))
-            .map(|h| h.thread_id)
+            .map(|c| c.holds.view().slice(c.span(range)).iter().peekable())
+            .collect();
+        let left = parts.iter().map(ExactSizeIterator::len).sum::<usize>() + d.side.len();
+        Holds {
+            parts,
+            side: d.side.iter().peekable(),
+            window: Some(range),
+            left,
+        }
+    }
+
+    /// Сколько элементов смотрит запрос окна (для проверки `O(log n)`).
+    #[cfg(test)]
+    fn scanned(&self, range: TimeRange) -> usize {
+        self.data
+            .classes
+            .iter()
+            .map(|c| c.span(range).len())
+            .sum::<usize>()
+            + self.data.side.len()
+    }
+
+    /// Законченные ожидания по времени начала (`start_ns` не убывает);
+    /// вид на кусочное хранилище. Идущие —
+    /// [`LockTrack::ongoing_waits`].
+    #[must_use]
+    pub fn waits(&self) -> ChunkSlice<'_, LockWaitSpan> {
+        self.data.waits.view()
+    }
+
+    /// Идущие ожидания (конец [`OPEN`]): «ждёт» записано, «захвачена» —
+    /// ещё нет. При взаимоблокировке — здесь.
+    #[must_use]
+    pub fn ongoing_waits(&self) -> &[LockWaitSpan] {
+        &self.data.ongoing
+    }
+
+    /// Индексы в [`LockTrack::waits`] — непрерывный диапазон, в котором
+    /// все законченные ожидания, пересекающие `range`; по краям возможны
+    /// лишние — проверяйте время. Индекс — устойчивая ссылка до следующего
+    /// приёма или удержания истории. `O(log n)`.
+    #[must_use]
+    pub fn wait_range(&self, range: TimeRange) -> Range<usize> {
+        let waits = self.waits();
+        span_range(
+            self.data.wait_reach.view(),
+            |i| waits[i].start_ns,
+            waits.len(),
+            range,
+        )
+    }
+
+    /// Законченные ожидания из [`LockTrack::wait_range`].
+    #[must_use]
+    pub fn waits_in(&self, range: TimeRange) -> ChunkSlice<'_, LockWaitSpan> {
+        self.waits().slice(self.wait_range(range))
+    }
+
+    /// Индекс законченного ожидания потока `thread`, начатого в
+    /// `start_ns` (по устойчивой ссылке [`ThreadWait`]). `O(log n)`.
+    /// Идущее — [`LockTrack::find_ongoing`].
+    #[must_use]
+    pub fn find_wait(&self, thread: u32, start_ns: u64) -> Option<usize> {
+        self.wait_at(thread, start_ns)
+    }
+
+    /// Идущее ожидание потока `thread`.
+    #[must_use]
+    pub fn find_ongoing(&self, thread: u32) -> Option<&LockWaitSpan> {
+        self.data.ongoing.iter().find(|w| w.thread_id == thread)
+    }
+
+    /// Удержания, которые могут покрывать момент `t` (начаты не позже),
+    /// по убыванию начала — не больше [`HOLDER_SCAN`] на класс.
+    fn candidates(&self, t: u64) -> Vec<&LockHold> {
+        let d = &*self.data;
+        let mut out: Vec<&LockHold> = d
+            .classes
+            .iter()
+            .flat_map(|c| c.around(t).iter().rev().take(HOLDER_SCAN))
+            .chain(d.side.iter().filter(|h| h.start_ns <= t))
+            .filter(|h| ends_after(h, t))
+            .collect();
+        out.sort_by_key(|h| std::cmp::Reverse(h.start_ns));
+        out
+    }
+
+    /// Первое удержание, начатое в `(t, end)`, подходящее `pick`.
+    fn first_after(&self, t: u64, end: u64, pick: impl Fn(&LockHold) -> bool) -> Option<&LockHold> {
+        let d = &*self.data;
+        d.classes
+            .iter()
+            .filter_map(|c| {
+                c.after(t)
+                    .iter()
+                    .take(HOLDER_SCAN)
+                    .take_while(|h| h.start_ns < end)
+                    .find(|h| pick(h))
+            })
+            .chain(
+                d.side
+                    .iter()
+                    .filter(|h| h.start_ns > t && h.start_ns < end && pick(h)),
+            )
+            .min_by_key(|h| h.start_ns)
+    }
+
+    /// Удержание, из-за которого ждали (по [`LockWaitSpan::holder`]).
+    #[must_use]
+    pub fn blocking_hold(&self, wait: &LockWaitSpan) -> Option<&LockHold> {
+        let holder = wait.holder?;
+        self.candidates(wait.start_ns)
+            .into_iter()
+            .find(|h| h.thread_id == holder)
+            .or_else(|| self.first_after(wait.start_ns, wait.end_ns, |h| h.thread_id == holder))
+    }
+
+    /// Держатель для ожидания потока `thread` в `[start, end)`:
+    /// `(держатель, удержаний в начале, найден в начале)`.
+    fn holder_of(&self, thread: u32, start: u64, end: u64) -> (Option<u32>, u32, bool) {
+        let mut exclusive = None;
+        let mut reader: Option<&LockHold> = None;
+        let mut count = 0u32;
+        for h in self.candidates(start) {
+            if h.thread_id == thread {
+                continue;
+            }
+            count += 1;
+            if h.shared {
+                if reader.is_none_or(|r| h.end_ns > r.end_ns) {
+                    reader = Some(h);
+                }
+            } else if exclusive.is_none() {
+                exclusive = Some(h.thread_id);
+            }
+        }
+        if let Some(t) = exclusive.or(reader.map(|r| r.thread_id)) {
+            return (Some(t), count, true);
+        }
+        let after = self
+            .first_after(start, end, |h| h.thread_id != thread)
+            .map(|h| h.thread_id);
+        (after, 0, false)
+    }
+
+    /// Открыть удержание (в малый список).
+    fn open_hold(&mut self, hold: LockHold) {
+        let d = self.data.get_mut();
+        let at = d.side.partition_point(|h| h.start_ns <= hold.start_ns);
+        d.side.insert(at, hold);
+    }
+
+    /// Закрытое удержание — в свой класс.
+    fn file_hold(d: &mut TrackData, hold: LockHold) {
+        let class = hold_class(hold.end_ns.saturating_sub(hold.start_ns));
+        if d.classes.len() <= class {
+            d.classes.resize_with(class + 1, HoldClass::default);
+        }
+        let c = &mut d.classes[class];
+        let at = c
+            .holds
+            .view()
+            .partition_point(|h| h.start_ns <= hold.start_ns);
+        c.holds.insert(at, hold);
+        reach_insert(&mut c.reach, at, hold.end_ns);
+        d.closed += 1;
+    }
+
+    /// Закрыть открытое удержание потока, начатое в `start`, в `t`:
+    /// настоящим концом (или концом, потерянным при сохранении, —
+    /// `lost`) — окончательно, в класс.
+    fn close_open(&mut self, thread: u32, start: u64, t: u64, lost: bool) {
+        let d = self.data.get_mut();
+        let Some(i) = d
+            .side
+            .iter()
+            .position(|h| h.thread_id == thread && h.start_ns == start && h.end_ns == OPEN)
+        else {
+            return;
+        };
+        let mut h = d.side.remove(i);
+        h.end_ns = t.max(h.start_ns);
+        h.lost_end = lost;
+        Self::file_hold(d, h);
+    }
+
+    /// Потеря событий потока: его открытое удержание, начатое в `start`,
+    /// закрыть в `t` с пометкой «конец потерян» — оно остаётся в малом
+    /// списке и ждёт продления настоящим «отпущена».
+    fn lose_open(&mut self, thread: u32, start: u64, t: u64) -> bool {
+        let d = self.data.get_mut();
+        match d
+            .side
+            .iter_mut()
+            .find(|h| h.thread_id == thread && h.start_ns == start && h.end_ns == OPEN)
+        {
+            Some(h) => {
+                h.end_ns = t.max(h.start_ns);
+                h.lost_end = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// «Отпущена» без открытого захвата: продлить последнее удержание
+    /// потока, закрытое потерей (окончательно, в класс). `O(малый список)`.
+    fn extend_lost(&mut self, thread: u32, t: u64, lost: bool) {
+        let Some(i) = self
+            .data
+            .side
+            .iter()
+            .rposition(|h| h.thread_id == thread && h.end_ns != OPEN && h.lost_end)
+            .filter(|&i| self.data.side[i].start_ns <= t)
+        else {
+            return;
+        };
+        let d = self.data.get_mut();
+        let mut h = d.side.remove(i);
+        h.end_ns = t.max(h.start_ns);
+        h.lost_end = lost;
+        Self::file_hold(d, h);
+    }
+
+    /// Удержания потока, закрытые потерей, — окончательны (поток вышел
+    /// или снова захватил этот экземпляр): в классы.
+    fn settle_lost(&mut self, thread: u32) {
+        if !self
+            .data
+            .side
+            .iter()
+            .any(|h| h.thread_id == thread && h.end_ns != OPEN)
+        {
+            return;
+        }
+        let d = self.data.get_mut();
+        let mut i = 0;
+        while i < d.side.len() {
+            if d.side[i].thread_id == thread && d.side[i].end_ns != OPEN {
+                let h = d.side.remove(i);
+                Self::file_hold(d, h);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn insert_wait(&mut self, wait: LockWaitSpan) {
+        let at = self
+            .waits()
+            .partition_point(|w| w.start_ns <= wait.start_ns);
+        let d = self.data.get_mut();
+        d.waits.insert(at, wait);
+        reach_insert(&mut d.wait_reach, at, wait.end_ns);
+    }
+
+    /// Индекс ожидания потока `thread`, начатого в `start`.
+    fn wait_at(&self, thread: u32, start: u64) -> Option<usize> {
+        let waits = self.waits();
+        let from = waits.partition_point(|w| w.start_ns < start);
+        waits
+            .tail(from)
+            .iter()
+            .take_while(|w| w.start_ns == start)
+            .position(|w| w.thread_id == thread)
+            .map(|i| from + i)
+    }
+
+    /// Уточнённый держатель ожидания потока `thread`, начатого в `start`
+    /// (пишет, только если он изменился).
+    fn set_holder(&mut self, thread: u32, start: u64, holder: Option<u32>, holders: u32) {
+        let Some(w) = self.wait_at(thread, start) else {
+            return;
+        };
+        if self
+            .waits()
+            .get(w)
+            .is_some_and(|s| (s.holder, s.holders) == (holder, holders))
+        {
+            return;
+        }
+        if let Some(span) = self.data.get_mut().waits.get_mut(w) {
+            span.holder = holder;
+            span.holders = holders;
+        }
+    }
+
+    /// Убрать идущее ожидание потока.
+    fn drop_ongoing(&mut self, thread: u32) {
+        if self.data.ongoing.iter().any(|w| w.thread_id == thread) {
+            self.data
+                .get_mut()
+                .ongoing
+                .retain(|w| w.thread_id != thread);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.hold_count() == 0 && self.data.waits.is_empty() && self.data.ongoing.is_empty()
+    }
+
+    /// Удалить всё, что заведомо кончилось до `cut_ns`: префиксы классов
+    /// и ожиданий по префиксному максимуму концов, закрытые потерей из
+    /// малого списка. Возвращает число удалённых.
+    fn retain_since(&mut self, cut_ns: u64) -> usize {
+        let cuts: Vec<usize> = self
+            .data
+            .classes
+            .iter()
+            .map(|c| c.reach.view().partition_point(|&r| r < cut_ns))
+            .collect();
+        let m = self.data.wait_reach.view().partition_point(|&r| r < cut_ns);
+        let side = self
+            .data
+            .side
+            .iter()
+            .filter(|h| h.end_ns != OPEN && h.end_ns < cut_ns)
+            .count();
+        let k: usize = cuts.iter().sum();
+        if k + m + side == 0 {
+            return 0;
+        }
+        let d = self.data.get_mut();
+        for (c, &n) in d.classes.iter_mut().zip(&cuts) {
+            if n > 0 {
+                c.holds.drain_front(n);
+                c.reach.drain_front(n);
+            }
+        }
+        d.closed -= k;
+        d.waits.drain_front(m);
+        d.wait_reach.drain_front(m);
+        if side > 0 {
+            d.side.retain(|h| h.end_ns == OPEN || h.end_ns >= cut_ns);
+        }
+        k + m + side
+    }
+
+    fn ending_before(&self, t: u64) -> usize {
+        let d = &*self.data;
+        d.classes
+            .iter()
+            .map(|c| c.reach.view().partition_point(|&r| r < t))
+            .sum::<usize>()
+            + d.side
+                .iter()
+                .filter(|h| h.end_ns != OPEN && h.end_ns < t)
+                .count()
+            + d.wait_reach.view().partition_point(|&r| r < t)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let d = &*self.data;
+        d.classes
+            .iter()
+            .map(|c| c.holds.heap_bytes() + c.reach.heap_bytes())
+            .sum::<usize>()
+            + d.classes.capacity() * std::mem::size_of::<HoldClass>()
+            + d.side.capacity() * std::mem::size_of::<LockHold>()
+            + d.waits.heap_bytes()
+            + d.wait_reach.heap_bytes()
+            + d.ongoing.capacity() * std::mem::size_of::<LockWaitSpan>()
+    }
+
+    /// Те же данные, что у `other` (снимок их не копировал) — для тестов.
+    #[cfg(test)]
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        self.data.same_as(&other.data)
     }
 }
+
+// ── Все блокировки истории ──────────────────────────────────────────────
+
+/// Начала открытых удержаний потока на экземпляре (повторное чтение
+/// `RwLock` — больше одного; без аллокации в обычном случае).
+#[derive(Clone, Debug, Default)]
+struct OpenStarts {
+    last: u64,
+    more: Vec<u64>,
+}
+
+/// Ожидание, держатель которого ещё может уточниться.
+#[derive(Copy, Clone, Debug)]
+struct Pending {
+    key: LockKey,
+    /// Экземпляр — номер в `Locks::tracks` (переназначается, когда
+    /// удержание истории удаляет опустевшие экземпляры).
+    track: usize,
+    thread: u32,
+    start_ns: u64,
+    end_ns: u64,
+}
+
+/// Предел списка ожидающих уточнения в живом приёме (≈ 2,5 МиБ): сверх
+/// него уходят самые старые — их держатель «первый захвативший после
+/// начала». В обычной работе список короткий: ожидание уходит из него,
+/// как только рубеж приёма прошёл его начало (обычно — через одну-две
+/// партии). Загрузка файла предела не имеет (уточнение — в конце).
+pub(super) const MAX_PENDING: usize = 1 << 16;
 
 /// Блокировки истории.
 #[derive(Clone, Debug, Default)]
@@ -118,90 +1423,1095 @@ pub(super) struct Locks {
     index: FastMap<LockKey, usize>,
     /// Начатые ожидания: `(поток, экземпляр)` → (начало, место).
     waiting: FastMap<(u32, LockKey), (u64, Option<LocationId>)>,
+    /// Открытые удержания: `(поток, экземпляр)` → начала.
+    open: FastMap<(u32, LockKey), OpenStarts>,
+    /// Ожидания, держатель которых найден не в начале (или не найден),
+    /// в порядке приёма. Общий со снимками без копии, пока уточнять
+    /// нечего.
+    pending: CowCell<VecDeque<Pending>>,
+    /// Наименьшее начало среди `pending` (`u64::MAX` — пусто).
+    pending_min_start: u64,
+    /// Ожидающих уточнения по экземплярам (параллельно `tracks`).
+    pending_of: Vec<u32>,
+    /// Самое раннее начало удержаний, принятых с прошлого уточнения, по
+    /// экземплярам (`u64::MAX` — не было; параллельно `tracks`).
+    fresh_from: Vec<u64>,
+    /// Экземпляры с новыми удержаниями с прошлого уточнения.
+    fresh: Vec<usize>,
+    /// Индекс ожиданий по потокам (в порядке появления потоков).
+    by_thread: Vec<ThreadIndex>,
+    /// Поток → номер в `by_thread`.
+    thread_of: FastMap<u32, usize>,
+    /// Удержаний и законченных ожиданий всего.
+    len: usize,
+    /// Идёт загрузка файла: уточнение — в конце ([`Locks::end_bulk`]).
+    bulk: bool,
+    /// Конец истории на начало трёх последних партий приёма (старшая —
+    /// первой): рубеж не ниже первой ([`Locks::begin_batch`]).
+    batch_ends: [u64; 3],
 }
 
 impl Locks {
-    fn track(&mut self, key: LockKey) -> &mut LockTrack {
-        let i = *self.index.entry(key).or_insert_with(|| {
-            self.tracks.push(LockTrack {
-                key,
-                holds: Vec::new(),
-                waits: Vec::new(),
-            });
+    fn track(&mut self, key: LockKey) -> usize {
+        *self.index.entry(key).or_insert_with(|| {
+            self.tracks.push(LockTrack::new(key));
+            self.pending_of.push(0);
+            self.fresh_from.push(u64::MAX);
             self.tracks.len() - 1
-        });
-        &mut self.tracks[i]
+        })
+    }
+
+    /// Сделать экземпляры, индекс потоков и список уточнения общими со
+    /// снимком без копии (перед `clone` в [`super::Capture::snapshot`]).
+    pub(super) fn share(&mut self) {
+        for t in &mut self.tracks {
+            t.data.share();
+        }
+        for t in &mut self.by_thread {
+            t.data.share();
+        }
+        self.pending.share();
+    }
+
+    /// Начало партии приёма (слив профайлера, сообщение транспорта):
+    /// `end_ns` — конец истории до неё. Всё, что старше конца истории на
+    /// начало позапрошлой партии, уже слито со всех потоков (коллектор
+    /// начал тот слив позже): рубеж уточнения держателей не ниже этого —
+    /// молчащий поток его не держит.
+    pub(super) fn begin_batch(&mut self, end_ns: u64) {
+        self.batch_ends = [self.batch_ends[1], self.batch_ends[2], end_ns];
+    }
+
+    /// Нижняя граница рубежа по партиям приёма.
+    pub(super) fn frontier_floor(&self) -> u64 {
+        self.batch_ends[0]
+    }
+
+    /// Начало загрузки файла: блоки идут поток за потоком, рубежа нет —
+    /// уточнение держателей откладывается до [`Locks::end_bulk`].
+    pub(super) fn begin_bulk(&mut self) {
+        self.bulk = true;
+    }
+
+    /// Конец загрузки: все ожидания уточняются одним проходом по полной
+    /// истории, `O(W log n)`; держатели идущих ожиданий — тоже.
+    pub(super) fn end_bulk(&mut self) {
+        if !self.bulk {
+            return;
+        }
+        self.bulk = false;
+        let pending = std::mem::take(self.pending.get_mut());
+        for p in pending {
+            if let Some(track) = self.tracks.get_mut(p.track) {
+                let (holder, holders, _) = track.holder_of(p.thread, p.start_ns, p.end_ns);
+                track.set_holder(p.thread, p.start_ns, holder, holders);
+            }
+        }
+        self.pending_of.iter_mut().for_each(|n| *n = 0);
+        self.pending_min_start = u64::MAX;
+        for track in &mut self.tracks {
+            if track.data.ongoing.is_empty() {
+                continue;
+            }
+            let fixed: Vec<_> = track
+                .data
+                .ongoing
+                .iter()
+                .map(|w| track.holder_of(w.thread_id, w.start_ns, OPEN))
+                .collect();
+            for (w, (holder, holders, _)) in track.data.get_mut().ongoing.iter_mut().zip(fixed) {
+                w.holder = holder;
+                w.holders = holders;
+            }
+        }
+        self.fresh_from.iter_mut().for_each(|f| *f = u64::MAX);
+        self.fresh.clear();
+    }
+
+    /// Убрать идущее ожидание потока `thread` на `key` (трек и индекс
+    /// потока).
+    fn clear_ongoing(&mut self, thread: u32, key: LockKey) {
+        if let Some(&i) = self.index.get(&key) {
+            self.tracks[i].drop_ongoing(thread);
+        }
+        if let Some(&i) = self.thread_of.get(&thread)
+            && self.by_thread[i].ongoing.is_some_and(|w| w.key == key)
+        {
+            self.by_thread[i].ongoing = None;
+        }
+    }
+
+    /// Индекс потока (создать при первом ожидании).
+    fn thread_index(&mut self, thread: u32) -> usize {
+        let by_thread = &mut self.by_thread;
+        *self.thread_of.entry(thread).or_insert_with(|| {
+            by_thread.push(ThreadIndex {
+                thread_id: thread,
+                data: CowCell::default(),
+                ongoing: None,
+            });
+            by_thread.len() - 1
+        })
     }
 
     pub(super) fn wait(&mut self, thread: u32, key: LockKey, t: u64) {
+        // Поток ждёт одну блокировку за раз: прежние незавершённые
+        // ожидания потока (их «захвачена» потеряна) — забыть.
+        let stale: Vec<LockKey> = self
+            .waiting
+            .keys()
+            .filter(|&&(th, _)| th == thread)
+            .map(|&(_, k)| k)
+            .collect();
+        for k in stale {
+            self.waiting.remove(&(thread, k));
+            self.clear_ongoing(thread, k);
+        }
         self.waiting.insert((thread, key), (t, None));
+        let i = self.track(key);
+        let (holder, holders, _) = self.tracks[i].holder_of(thread, t, OPEN);
+        self.tracks[i].data.get_mut().ongoing.push(LockWaitSpan {
+            thread_id: thread,
+            start_ns: t,
+            end_ns: OPEN,
+            site: None,
+            holder,
+            holders,
+        });
+        let ti = self.thread_index(thread);
+        self.by_thread[ti].ongoing = Some(ThreadWait {
+            start_ns: t,
+            end_ns: OPEN,
+            key,
+        });
     }
 
+    /// Место захвата ждущего потока; колсайт 0 ([`LocationId::NONE`]) —
+    /// ожидание отменено (захват не состоялся).
     pub(super) fn mark(&mut self, thread: u32, key: LockKey, site: LocationId) {
+        if site == LocationId::NONE {
+            if self.waiting.remove(&(thread, key)).is_some() {
+                self.clear_ongoing(thread, key);
+            }
+            return;
+        }
         if let Some(w) = self.waiting.get_mut(&(thread, key)) {
             w.1 = Some(site);
+            if let Some(&i) = self.index.get(&key)
+                && self.tracks[i].find_ongoing(thread).is_some()
+            {
+                for w in &mut self.tracks[i].data.get_mut().ongoing {
+                    if w.thread_id == thread {
+                        w.site = Some(site);
+                    }
+                }
+            }
         }
     }
 
     pub(super) fn obtain(&mut self, thread: u32, key: LockKey, t: u64, shared: bool) {
         let waited = self.waiting.remove(&(thread, key));
-        let track = self.track(key);
+        if waited.is_some() {
+            self.clear_ongoing(thread, key);
+        }
+        // Ожидание позже захвата — не этого захвата (испорченный поток).
+        let waited = waited.filter(|&(start, _)| start <= t);
+        let i = self.track(key);
+        // Прежнее удержание этого потока, закрытое потерей, продлить уже
+        // некому — окончательно.
+        self.tracks[i].settle_lost(thread);
         let mut waited_ns = 0;
         if let Some((start, site)) = waited {
-            let start = start.min(t);
             waited_ns = t - start;
-            let holder = track.exclusive_holder(start).filter(|&h| h != thread);
-            track.waits.push(LockWaitSpan {
+            let track = &mut self.tracks[i];
+            let (holder, holders, settled) = track.holder_of(thread, start, t);
+            track.insert_wait(LockWaitSpan {
                 thread_id: thread,
                 start_ns: start,
                 end_ns: t,
                 site,
                 holder,
+                holders,
             });
+            self.len += 1;
+            let ti = self.thread_index(thread);
+            self.by_thread[ti].insert(ThreadWait {
+                start_ns: start,
+                end_ns: t,
+                key,
+            });
+            // Загрузка файла: держатель — одним проходом в конце.
+            if !settled || self.bulk {
+                self.add_pending(Pending {
+                    key,
+                    track: i,
+                    thread,
+                    start_ns: start,
+                    end_ns: t,
+                });
+            }
         }
-        track.holds.push(LockHold {
+        self.tracks[i].open_hold(LockHold {
             thread_id: thread,
             start_ns: t,
             end_ns: OPEN,
             shared,
             waited_ns,
+            lost_end: false,
         });
+        if self.fresh_from[i] == u64::MAX {
+            self.fresh.push(i);
+        }
+        self.fresh_from[i] = self.fresh_from[i].min(t);
+        self.len += 1;
+        match self.open.entry((thread, key)) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let o = e.get_mut();
+                let prev = std::mem::replace(&mut o.last, t);
+                o.more.push(prev);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(OpenStarts {
+                    last: t,
+                    more: Vec::new(),
+                });
+            }
+        }
     }
 
+    /// Ожидания потока (пусто — не ждал или всё ушло из истории).
+    pub(super) fn thread_waits(&self, thread: u32) -> ThreadWaits<'_> {
+        self.thread_of
+            .get(&thread)
+            .map(|&i| self.by_thread[i].view())
+            .unwrap_or_default()
+    }
+
+    /// Экземпляр по ключу.
+    pub(super) fn track_of(&self, key: LockKey) -> Option<&LockTrack> {
+        self.index.get(&key).map(|&i| &self.tracks[i])
+    }
+
+    fn add_pending(&mut self, p: Pending) {
+        let pending = self.pending.get_mut();
+        if !self.bulk
+            && pending.len() >= MAX_PENDING
+            && let Some(old) = pending.pop_front()
+            && let Some(n) = self.pending_of.get_mut(old.track)
+        {
+            *n = n.saturating_sub(1);
+        }
+        pending.push_back(p);
+        self.pending_of[p.track] += 1;
+        self.pending_min_start = self.pending_min_start.min(p.start_ns);
+    }
+
+    #[cfg(test)]
     pub(super) fn release(&mut self, thread: u32, key: LockKey, t: u64) {
+        self.release_as(thread, key, t, false);
+    }
+
+    /// «Отпущена»; `lost` — с флагом формата «конец потерян»
+    /// (перечитанная история, [`LockHold::lost_end`]): удержание
+    /// закрывается с той же пометкой — окончательно.
+    pub(super) fn release_as(&mut self, thread: u32, key: LockKey, t: u64, lost: bool) {
+        // Незавершённое ожидание раньше «отпущена» — его «захвачена»
+        // потеряна (начатое в тот же момент — уже следующее, не трогаем).
+        if self
+            .waiting
+            .get(&(thread, key))
+            .is_some_and(|&(start, _)| start < t)
+        {
+            self.waiting.remove(&(thread, key));
+            self.clear_ongoing(thread, key);
+        }
         let Some(&i) = self.index.get(&key) else {
             return;
         };
-        if let Some(h) = self.tracks[i]
-            .holds
-            .iter_mut()
-            .rev()
-            .find(|h| h.thread_id == thread && h.end_ns == OPEN)
-        {
-            h.end_ns = t.max(h.start_ns);
+        let start = match self.open.get_mut(&(thread, key)) {
+            Some(o) => {
+                let start = o.last;
+                match o.more.pop() {
+                    Some(prev) => o.last = prev,
+                    None => {
+                        self.open.remove(&(thread, key));
+                    }
+                }
+                Some(start)
+            }
+            None => None,
+        };
+        let track = &mut self.tracks[i];
+        match start {
+            Some(start) => track.close_open(thread, start, t, lost),
+            // Захват не открыт: удержание могло быть закрыто потерей — его
+            // настоящий конец пришёл теперь.
+            None => track.extend_lost(thread, t, lost),
         }
+    }
+
+    /// Потеря событий потока `thread` в момент `t` (разрыв `seq`, `Gap`,
+    /// пауза): открытые удержания закрыть с пометкой «конец потерян» (их
+    /// может продлить пришедшее потом «отпущена»), начатые ожидания
+    /// забыть. `true` — что-то изменилось.
+    pub(super) fn on_loss(&mut self, thread: u32, t: u64) -> bool {
+        let stale: Vec<LockKey> = self
+            .waiting
+            .keys()
+            .filter(|&&(th, _)| th == thread)
+            .map(|&(_, k)| k)
+            .collect();
+        let mut changed = !stale.is_empty();
+        for k in stale {
+            self.waiting.remove(&(thread, k));
+            self.clear_ongoing(thread, k);
+        }
+        if self.open.is_empty() {
+            return changed;
+        }
+        let keys: Vec<LockKey> = self
+            .open
+            .keys()
+            .filter(|&&(th, _)| th == thread)
+            .map(|&(_, key)| key)
+            .collect();
+        for key in keys {
+            let Some(o) = self.open.remove(&(thread, key)) else {
+                continue;
+            };
+            let Some(&i) = self.index.get(&key) else {
+                continue;
+            };
+            let track = &mut self.tracks[i];
+            for start in o.more.iter().copied().chain(std::iter::once(o.last)) {
+                changed |= track.lose_open(thread, start, t);
+            }
+        }
+        changed
+    }
+
+    /// Выход потока `thread` (последний известный момент `t`): как потеря,
+    /// но продлевать больше нечему — удержания, закрытые потерей,
+    /// окончательны.
+    pub(super) fn on_exit(&mut self, thread: u32, t: u64) {
+        self.on_loss(thread, t);
+        for track in &mut self.tracks {
+            track.settle_lost(thread);
+        }
+    }
+
+    /// Есть ожидания, ждущие уточнения держателя (тогда [`Locks::settle`]
+    /// нужен рубеж потоков).
+    #[inline]
+    pub(super) fn has_pending(&self) -> bool {
+        !self.bulk && !self.pending.is_empty()
+    }
+
+    /// Уточнить держателей ожиданий (см. модуль). `frontier` — момент,
+    /// до которого всё принято (наименьший последний момент живых
+    /// потоков, но не ниже [`Locks::frontier_floor`]): удержание, начатое
+    /// раньше, уже принято. Держатель, найденный в начале ожидания,
+    /// окончателен; найденный после начала уточняется, пока рубеж не
+    /// прошёл начало ожидания. Пересматриваются только ожидания
+    /// экземпляров с новыми удержаниями, начатыми до конца ожидания;
+    /// дёшево, когда уточнять нечего. На загрузке файла — ничего (всё — в
+    /// [`Locks::end_bulk`]).
+    pub(super) fn settle(&mut self, frontier: u64) {
+        if self.bulk {
+            return;
+        }
+        let touched = self
+            .fresh
+            .iter()
+            .any(|&i| self.pending_of.get(i).is_some_and(|&n| n > 0));
+        if touched || frontier > self.pending_min_start {
+            let tracks = &mut self.tracks;
+            let fresh_from = &self.fresh_from;
+            let pending_of = &mut self.pending_of;
+            let mut min_start = u64::MAX;
+            self.pending.get_mut().retain(|p| {
+                let Some(track) = tracks.get_mut(p.track) else {
+                    return false;
+                };
+                let mut keep = true;
+                if fresh_from.get(p.track).is_some_and(|&f| f < p.end_ns) {
+                    let (holder, holders, settled) =
+                        track.holder_of(p.thread, p.start_ns, p.end_ns);
+                    if holder.is_some() {
+                        track.set_holder(p.thread, p.start_ns, holder, holders);
+                    }
+                    keep = !settled;
+                }
+                // Рубеж прошёл начало ожидания: удержание, перекрывающее
+                // его, уже не придёт.
+                keep &= frontier <= p.start_ns;
+                if keep {
+                    min_start = min_start.min(p.start_ns);
+                } else if let Some(n) = pending_of.get_mut(p.track) {
+                    *n = n.saturating_sub(1);
+                }
+                keep
+            });
+            self.pending_min_start = min_start;
+        }
+        for &i in &self.fresh {
+            if let Some(f) = self.fresh_from.get_mut(i) {
+                *f = u64::MAX;
+            }
+        }
+        self.fresh.clear();
     }
 
     pub(super) fn tracks(&self) -> &[LockTrack] {
         &self.tracks
     }
 
-    /// Удержание: удалить закончившееся до `cut_ns` (открытые остаются).
+    /// Удержаний и законченных ожиданий всего (для предела удержания
+    /// истории).
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Ожидающих уточнения держателя (для тестов).
+    #[cfg(test)]
+    pub(super) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Сколько удержаний и ожиданий удалит `retain_since(t)`.
+    /// `O(экземпляры × классы × log n)`.
+    pub(super) fn ending_before(&self, t: u64) -> usize {
+        self.tracks.iter().map(|tr| tr.ending_before(t)).sum()
+    }
+
+    /// Удержание: удалить закончившееся до `cut_ns` (открытые и идущие
+    /// остаются) и опустевшие экземпляры.
+    /// `O(экземпляры × классы × log n + удалённое)`.
     pub(super) fn retain_since(&mut self, cut_ns: u64) {
+        let mut removed = 0;
         for t in &mut self.tracks {
-            t.holds.retain(|h| h.end_ns == OPEN || h.end_ns >= cut_ns);
-            t.waits.retain(|w| w.end_ns >= cut_ns);
+            removed += t.retain_since(cut_ns);
+        }
+        self.len -= removed;
+        // Индекс по потокам: префикс, кончившийся до среза (у потока концы
+        // монотонны — ровно ожидания с концом раньше `cut_ns`; экземпляр
+        // может держать такие дольше, до своего префиксного максимума).
+        for t in &mut self.by_thread {
+            t.retain_since(cut_ns);
+        }
+        if self.by_thread.iter().any(ThreadIndex::is_empty) {
+            self.by_thread.retain(|t| !t.is_empty());
+            self.thread_of.clear();
+            for (i, t) in self.by_thread.iter().enumerate() {
+                self.thread_of.insert(t.thread_id, i);
+            }
+        }
+        let dead = self.tracks.iter().any(LockTrack::is_empty);
+        if dead {
+            self.tracks.retain(|t| !t.is_empty());
+            self.index.clear();
+            for (i, t) in self.tracks.iter().enumerate() {
+                self.index.insert(t.key, i);
+            }
+            // Номера экземпляров сдвинулись: все оставшиеся — «с новыми
+            // удержаниями», ожидающие пересматриваются при уточнении.
+            self.fresh = (0..self.tracks.len()).collect();
+            self.fresh_from = vec![0; self.tracks.len()];
+        }
+        if dead || self.pending.iter().any(|p| p.end_ns < cut_ns) {
+            let index = &self.index;
+            let pending = self.pending.get_mut();
+            pending.retain_mut(|p| match index.get(&p.key) {
+                Some(&i) if p.end_ns >= cut_ns => {
+                    p.track = i;
+                    true
+                }
+                _ => false,
+            });
+            self.pending_of = vec![0; self.tracks.len()];
+            self.pending_min_start = u64::MAX;
+            for p in self.pending.iter() {
+                self.pending_of[p.track] += 1;
+                self.pending_min_start = self.pending_min_start.min(p.start_ns);
+            }
         }
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        self.tracks
-            .iter()
-            .map(|t| {
-                t.holds.capacity() * std::mem::size_of::<LockHold>()
-                    + t.waits.capacity() * std::mem::size_of::<LockWaitSpan>()
-            })
-            .sum::<usize>()
+        let entry = |k: usize, v: usize| k + v + 8;
+        self.tracks.iter().map(LockTrack::heap_bytes).sum::<usize>()
             + self.tracks.capacity() * std::mem::size_of::<LockTrack>()
+            + self.index.capacity() * entry(std::mem::size_of::<LockKey>(), 8)
+            + self.waiting.capacity() * entry(16, 24)
+            + self.open.capacity() * entry(16, std::mem::size_of::<OpenStarts>())
+            + self
+                .open
+                .values()
+                .map(|o| o.more.capacity() * 8)
+                .sum::<usize>()
+            + self.pending.capacity() * std::mem::size_of::<Pending>()
+            + self
+                .by_thread
+                .iter()
+                .map(ThreadIndex::heap_bytes)
+                .sum::<usize>()
+            + self.by_thread.capacity() * std::mem::size_of::<ThreadIndex>()
+            + self.thread_of.capacity() * entry(4, 8)
+            + self.pending_of.capacity() * 4
+            + (self.fresh_from.capacity() + self.fresh.capacity()) * 8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(instance: u32) -> LockKey {
+        LockKey {
+            lock: LocationId::from_raw(1),
+            instance,
+        }
+    }
+
+    #[test]
+    fn holder_found_when_waiter_block_comes_first() {
+        let mut l = Locks::default();
+        // Блок ждавшего (поток 1) — раньше блока держателя (поток 2).
+        l.wait(1, key(1), 100);
+        l.obtain(1, key(1), 500, false);
+        l.release(1, key(1), 600);
+        l.settle(0);
+        l.obtain(2, key(1), 50, false);
+        l.release(2, key(1), 500);
+        l.settle(0);
+        let t = &l.tracks()[0];
+        assert_eq!(
+            t.holds().to_vec()[0].thread_id,
+            2,
+            "по времени: {:?}",
+            t.holds()
+        );
+        assert_eq!(t.waits()[0].holder, Some(2));
+        assert_eq!(t.waits()[0].holders, 1);
+        assert_eq!(t.blocking_hold(&t.waits()[0]).map(|h| h.start_ns), Some(50));
+        assert_eq!(l.pending_len(), 0, "держатель подтверждён — окончательно");
+    }
+
+    #[test]
+    fn pending_wait_is_final_once_every_thread_passed_its_start() {
+        let mut l = Locks::default();
+        l.wait(1, key(1), 100);
+        l.obtain(1, key(1), 500, false);
+        l.settle(50);
+        assert_eq!(l.pending_len(), 1, "потоки ещё не прошли начало ожидания");
+        l.settle(101);
+        assert_eq!(l.pending_len(), 0, "удержание до начала уже не придёт");
+        // Пришедшее потом удержание (испорченный порядок) не пересматривает
+        // окончательное.
+        l.obtain(2, key(1), 50, false);
+        l.settle(101);
+        assert_eq!(l.tracks()[0].waits()[0].holder, None);
+    }
+
+    #[test]
+    fn writer_waiting_for_readers_is_attributed_to_last_reader() {
+        let mut l = Locks::default();
+        l.obtain(2, key(1), 10, true);
+        l.obtain(3, key(1), 20, true);
+        l.wait(1, key(1), 30);
+        l.release(2, key(1), 40);
+        l.release(3, key(1), 90);
+        l.obtain(1, key(1), 90, false);
+        let w = l.tracks()[0].waits()[0];
+        assert_eq!((w.holder, w.holders), (Some(3), 2));
+    }
+
+    #[test]
+    fn loss_closes_open_holds_and_late_release_extends() {
+        let mut l = Locks::default();
+        l.obtain(1, key(1), 10, false);
+        l.wait(1, key(2), 15);
+        l.on_loss(1, 20);
+        let h = l.tracks()[0].holds().to_vec()[0];
+        assert_eq!((h.end_ns, h.lost_end), (20, true));
+        assert!(l.waiting.is_empty());
+        assert!(l.tracks()[1].ongoing_waits().is_empty(), "идущее забыто");
+        l.release(1, key(1), 50);
+        let h = l.tracks()[0].holds().to_vec()[0];
+        assert_eq!((h.end_ns, h.lost_end), (50, false));
+        l.retain_since(60);
+        assert!(l.tracks().is_empty(), "пустые экземпляры удалены");
+        assert_eq!(l.len(), 0);
+    }
+
+    #[test]
+    fn late_release_after_loss_is_found_without_a_scan_and_exit_settles() {
+        let mut l = Locks::default();
+        // Тысячи закрытых удержаний потока 1, потом одно — закрыто потерей.
+        for i in 0..5_000u64 {
+            l.obtain(1, key(1), i * 10, false);
+            l.release(1, key(1), i * 10 + 5);
+        }
+        l.obtain(1, key(1), 100_000, false);
+        l.on_loss(1, 100_010);
+        assert_eq!(
+            l.tracks()[0].data.side.len(),
+            1,
+            "ждёт продления в малом списке"
+        );
+        l.release(1, key(1), 100_050);
+        let last = *l.tracks()[0].holds().to_vec().last().unwrap();
+        assert_eq!((last.end_ns, last.lost_end), (100_050, false));
+        assert!(l.tracks()[0].data.side.is_empty());
+        // Выход потока: закрытое потерей окончательно.
+        l.obtain(1, key(1), 200_000, false);
+        l.on_exit(1, 200_010);
+        assert!(l.tracks()[0].data.side.is_empty());
+        let last = *l.tracks()[0].holds().to_vec().last().unwrap();
+        assert_eq!((last.end_ns, last.lost_end), (200_010, true));
+        assert_eq!(l.tracks()[0].hold_count(), 5_002);
+    }
+
+    #[test]
+    fn stale_wait_is_not_paired_with_later_obtain() {
+        let mut l = Locks::default();
+        l.obtain(1, key(1), 5, false);
+        l.wait(1, key(1), 10); // «захвачена» этого ожидания потеряна
+        l.release(1, key(1), 20);
+        l.obtain(1, key(1), 1_000, false);
+        assert!(l.tracks()[0].waits().is_empty());
+        assert!(l.tracks()[0].ongoing_waits().is_empty());
+        assert_eq!(l.tracks()[0].holds().to_vec()[1].waited_ns, 0);
+    }
+
+    #[test]
+    fn ongoing_waits_are_visible_and_cancel_removes_them() {
+        let mut l = Locks::default();
+        // Взаимоблокировка: 1 держит A и ждёт B, 2 держит B и ждёт A.
+        let (a, b) = (key(1), key(2));
+        l.obtain(1, a, 10, false);
+        l.obtain(2, b, 12, false);
+        l.wait(1, b, 20);
+        l.mark(1, b, LocationId::from_raw(7));
+        l.wait(2, a, 21);
+        let ta = l.track_of(a).unwrap();
+        let tb = l.track_of(b).unwrap();
+        let wa = ta.find_ongoing(2).copied().unwrap();
+        let wb = tb.find_ongoing(1).copied().unwrap();
+        assert!(wa.is_ongoing() && wb.is_ongoing());
+        assert_eq!((wa.holder, wb.holder), (Some(1), Some(2)), "кто кого ждёт");
+        assert_eq!(wb.site, Some(LocationId::from_raw(7)));
+        let tw = l.thread_waits(1);
+        assert_eq!(tw.len(), 1);
+        assert_eq!(tw.ongoing().map(|w| w.key), Some(b));
+        let runs: Vec<_> = tw.runs(TimeRange::new(0, 1_000), 0).collect();
+        assert_eq!(runs.len(), 1);
+        assert_eq!((runs[0].end_ns, runs[0].longest), (OPEN, 0));
+        // Идущие не срезаются удержанием истории.
+        l.retain_since(1_000);
+        assert_eq!(l.thread_waits(2).len(), 1);
+        assert!(l.track_of(a).unwrap().find_ongoing(2).is_some());
+        // Отмена (паника `lock`) убирает идущее.
+        l.mark(2, a, LocationId::NONE);
+        assert!(l.track_of(a).unwrap().find_ongoing(2).is_none());
+        assert!(l.thread_waits(2).is_empty());
+        // Захват завершает идущее.
+        l.obtain(1, b, 30, false);
+        assert!(l.track_of(b).unwrap().ongoing_waits().is_empty());
+        let w = l.track_of(b).unwrap().waits()[0];
+        assert_eq!((w.start_ns, w.end_ns, w.holder), (20, 30, Some(2)));
+        assert_eq!(l.thread_waits(1).ongoing(), None);
+    }
+
+    #[test]
+    fn ranges_cover_intersecting_spans() {
+        let mut l = Locks::default();
+        for i in 0..100u64 {
+            l.wait(1, key(1), i * 10);
+            l.obtain(1, key(1), i * 10 + 5, false);
+            l.release(1, key(1), i * 10 + 8);
+        }
+        let t = &l.tracks()[0];
+        let r = TimeRange::new(503, 527);
+        let got = t.waits_in(r);
+        let want: Vec<_> = t
+            .waits()
+            .iter()
+            .filter(|w| w.end_ns >= r.start_ns && w.start_ns < r.end_ns)
+            .copied()
+            .collect();
+        for w in &want {
+            assert!(got.iter().any(|g| g == w));
+        }
+        assert!(got.len() <= want.len() + 2);
+        let hs: Vec<u64> = t.holds_in(r).map(|h| h.start_ns).collect();
+        assert_eq!(hs, [505, 515, 525], "ровно пересекающие, по началу");
+        assert_eq!(t.holds_in(TimeRange::new(2_000, 3_000)).count(), 0);
+        assert_eq!(l.ending_before(500), 100);
+    }
+
+    #[test]
+    fn out_of_order_holds_keep_reach_and_order_across_chunks() {
+        // Удержания двух потоков вперемешку (блоки по потокам), тысячи —
+        // через границы кусков: порядок по началу и окна — как у наивного.
+        let mut l = Locks::default();
+        for block in 0..40u64 {
+            for th in [1u32, 2] {
+                for k in 0..60u64 {
+                    let t = block * 10_000 + k * 150 + u64::from(th) * 70;
+                    l.obtain(th, key(1), t, false);
+                    l.release(th, key(1), t + 50 + (k % 7) * 3);
+                }
+            }
+            l.settle(0);
+        }
+        let t = &l.tracks()[0];
+        let holds = t.holds().to_vec();
+        assert!(holds.windows(2).all(|p| p[0].start_ns <= p[1].start_ns));
+        for probe in [
+            (0, 100),
+            (15_000, 15_400),
+            (123_456, 200_000),
+            (399_000, 1 << 40),
+        ] {
+            let r = TimeRange::new(probe.0, probe.1);
+            let got: Vec<_> = t.holds_in(r).copied().collect();
+            let want: Vec<_> = holds.iter().filter(|h| intersects(h, r)).copied().collect();
+            assert_eq!(got, want, "{probe:?}");
+        }
+        // Снимок: экземпляр без новых событий делится целиком.
+        l.share();
+        let snap = l.clone();
+        assert!(l.tracks()[0].same_as(&snap.tracks()[0]));
+        l.obtain(1, key(2), 1 << 41, false);
+        assert!(l.tracks()[0].same_as(&snap.tracks()[0]));
+    }
+
+    #[test]
+    fn open_and_very_long_holds_do_not_block_retention_or_queries() {
+        // Читатель держит блокировку всю сессию, ещё один — очень долго
+        // (закрыт), остальные — коротко и часто.
+        let mut l = Locks::default();
+        l.obtain(9, key(1), 0, true);
+        l.obtain(8, key(1), 1, true);
+        let n = 200_000u64;
+        let mut max_len = 0;
+        for i in 0..n {
+            let t = 10 + i * 100;
+            l.obtain(1, key(1), t, true);
+            l.release(1, key(1), t + 30);
+            if i == n / 2 {
+                l.release(8, key(1), t);
+            }
+            if i % 1_000 == 999 {
+                // Удержание истории: последние ~50 000 нс.
+                l.retain_since(t.saturating_sub(50_000));
+                max_len = max_len.max(l.tracks()[0].hold_count());
+            }
+        }
+        assert!(max_len < 2_000, "трек ограничен удержанием: {max_len}");
+        let t = &l.tracks()[0];
+        assert!(t.holds().any(|h| h.thread_id == 9 && h.end_ns == OPEN));
+        let end = 10 + (n - 1) * 100;
+        let r = TimeRange::new(end - 1_000, end - 500);
+        assert!(
+            t.scanned(r) <= 20,
+            "запрос окна смотрит {} элементов",
+            t.scanned(r)
+        );
+        let got: Vec<u32> = t.holds_in(r).map(|h| h.thread_id).collect();
+        assert!(got.contains(&9), "открытое удержание в любом окне");
+        assert_eq!(got.iter().filter(|&&th| th == 1).count(), 6);
+    }
+
+    /// Ожидания потока в экземплярах — как в индексе: `(начало, конец,
+    /// экземпляр)` по началу.
+    fn from_tracks(l: &Locks, thread: u32, cut: u64) -> Vec<(u64, u64, LockKey)> {
+        let mut v: Vec<_> = l
+            .tracks()
+            .iter()
+            .flat_map(|t| t.waits().iter().map(move |w| (w, t.key())))
+            .filter(|(w, _)| w.thread_id == thread && w.end_ns >= cut)
+            .map(|(w, k)| (w.start_ns, w.end_ns, k))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn from_index(l: &Locks, thread: u32) -> Vec<(u64, u64, LockKey)> {
+        l.thread_waits(thread)
+            .waits()
+            .iter()
+            .map(|w| (w.start_ns, w.end_ns, w.key))
+            .collect()
+    }
+
+    /// Ожидания потоков 1..=3 на двух экземплярах, блоки по потокам не по
+    /// времени (поток 3 приходит «из прошлого»).
+    fn three_threads() -> Locks {
+        let mut l = Locks::default();
+        for block in 0..30u64 {
+            for th in [1u32, 2, 3] {
+                let base = if th == 3 {
+                    block * 10_000
+                } else {
+                    block * 10_000 + 5_000
+                };
+                for k in 0..40u64 {
+                    let t = base + k * 100 + u64::from(th) * 7;
+                    let lock = key(1 + u32::try_from(k % 2).unwrap());
+                    l.wait(th, lock, t);
+                    l.obtain(th, lock, t + 20 + k % 5, false);
+                    l.release(th, lock, t + 60);
+                }
+            }
+            l.settle(0);
+        }
+        l
+    }
+
+    #[test]
+    fn thread_index_matches_tracks_after_ingest_retention_and_snapshot() {
+        let mut l = three_threads();
+        for th in [1, 2, 3] {
+            let idx = from_index(&l, th);
+            assert_eq!(idx.len(), 1_200, "поток {th}");
+            assert_eq!(idx, from_tracks(&l, th, 0), "поток {th}");
+            // Потоки не смешиваются, концы монотонны.
+            let tw = l.thread_waits(th);
+            assert!(idx.windows(2).all(|p| p[0].0 <= p[1].0 && p[0].1 <= p[1].1));
+            assert_eq!(tw.reach(tw.len() - 1), idx.last().unwrap().1);
+            // Устойчивая ссылка: ключ + поток + начало.
+            for w in tw.waits().iter().step_by(97) {
+                let t = l.track_of(w.key).unwrap();
+                let span = t.waits()[t.find_wait(th, w.start_ns).unwrap()];
+                assert_eq!((span.thread_id, span.end_ns), (th, w.end_ns));
+            }
+        }
+        assert!(l.thread_waits(4).is_empty());
+
+        // Снимок делит индекс; новые ожидания одного потока не трогают
+        // индексы остальных и сам снимок.
+        l.share();
+        let snap = l.clone();
+        l.wait(2, key(1), 1 << 40);
+        l.obtain(2, key(1), (1 << 40) + 5, false);
+        assert_eq!(snap.thread_waits(2).len(), 1_200);
+        assert_eq!(l.thread_waits(2).len(), 1_201);
+        for th in [1, 3] {
+            let i = l.thread_of[&th];
+            assert!(l.by_thread[i].data.same_as(&snap.by_thread[i].data));
+        }
+
+        // Удержание: всё, что кончилось не раньше среза, — и там, и там.
+        let cut = 150_000;
+        l.retain_since(cut);
+        for th in [1, 2, 3] {
+            let idx = from_index(&l, th);
+            assert!(idx.iter().all(|w| w.1 >= cut));
+            assert_eq!(idx, from_tracks(&l, th, cut), "поток {th}");
+        }
+        assert_eq!(from_index(&snap, 1), from_tracks(&snap, 1, 0), "снимок цел");
+        // Всё ушло — поток пропадает из индекса.
+        l.retain_since(1 << 41);
+        assert!(l.thread_waits(1).is_empty() && l.by_thread.is_empty());
+    }
+
+    /// Наивное слияние: пересекающие окно, соседние ближе `merge`.
+    fn naive_runs(ws: &[(u64, u64)], r: TimeRange, merge: u64) -> Vec<(usize, usize, u64, u64)> {
+        let mut out: Vec<(usize, usize, u64, u64)> = Vec::new();
+        for (i, &(s, e)) in ws.iter().enumerate() {
+            if e < r.start_ns || s > r.end_ns {
+                continue;
+            }
+            match out.last_mut() {
+                Some(last) if s <= last.3.saturating_add(merge) => {
+                    last.1 = i + 1;
+                    last.3 = last.3.max(e);
+                }
+                _ => out.push((i, i + 1, s, e)),
+            }
+        }
+        out
+    }
+
+    /// Наивный представитель: самое долгое, при равенстве — первое.
+    fn naive_longest(ws: &[(u64, u64)], from: usize, to: usize) -> usize {
+        (from..to)
+            .max_by_key(|&i| (ws[i].1 - ws[i].0, std::cmp::Reverse(i)))
+            .unwrap()
+    }
+
+    #[test]
+    fn runs_match_naive_merge_and_pick_longest_exactly() {
+        let mut l = Locks::default();
+        let mut t = 0u64;
+        let mut ws = Vec::new();
+        for i in 0..5_000u64 {
+            // Паузы и длительности вразнобой: и плотные пачки, и одиночки.
+            t += [3, 40, 1, 500, 9][(i % 5) as usize] + (i * 7919) % 13;
+            let d = 1 + (i * 104_729) % 60;
+            l.wait(1, key(1 + (i % 3) as u32), t);
+            l.obtain(1, key(1 + (i % 3) as u32), t + d, false);
+            l.release(1, key(1 + (i % 3) as u32), t + d);
+            ws.push((t, t + d));
+            t += d;
+        }
+        let tw = l.thread_waits(1);
+        for (a, b) in [(0, u64::MAX), (1_000, 30_000), (77_777, 78_000), (t, t + 5)] {
+            for merge in [0u64, 1, 10, 100, 5_000] {
+                let r = TimeRange::new(a, b);
+                let mut it = tw.runs(r, merge);
+                let got: Vec<_> = it.by_ref().collect();
+                let want = naive_runs(&ws, r, merge);
+                let flat: Vec<_> = got
+                    .iter()
+                    .map(|g| (g.from, g.to, g.start_ns, g.end_ns))
+                    .collect();
+                assert_eq!(flat, want, "окно {r:?}, слияние {merge}");
+                for g in &got {
+                    assert_eq!(g.longest, naive_longest(&ws, g.from, g.to), "{g:?}");
+                }
+                assert!(
+                    it.steps()
+                        <= 2 * got.len() + 2 * flat.iter().map(|f| f.1 - f.0).sum::<usize>() + 1
+                );
+            }
+        }
+        assert_eq!(tw.range(TimeRange::new(1_000, 30_000)), {
+            let w = naive_runs(&ws, TimeRange::new(1_000, 30_000), 0);
+            w[0].0..w.last().unwrap().1
+        });
+    }
+
+    /// Генератор для случайного теста (xorshift64*).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn longest_is_exact_on_random_ranges_after_retention_and_inserts() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut idx = ThreadIndex {
+            thread_id: 1,
+            data: CowCell::default(),
+            ongoing: None,
+        };
+        let mut naive: Vec<(u64, u64)> = Vec::new();
+        let mut t = 0u64;
+        for step in 0..40_000u64 {
+            let d = match rng.below(10) {
+                0 => rng.below(100_000),
+                1..=3 => rng.below(1_000),
+                _ => rng.below(20),
+            };
+            let (start, end) = if step % 997 == 0 && t > 5_000 {
+                // Изредка — «из прошлого» (вставка в середину).
+                let s = t - 1 - rng.below(3_000);
+                (s, s + d.min(10))
+            } else {
+                t += 1 + rng.below(50);
+                let s = t;
+                t += d;
+                (s, t)
+            };
+            idx.insert(ThreadWait {
+                start_ns: start,
+                end_ns: end,
+                key: key(1),
+            });
+            let at = naive.partition_point(|w| w.0 <= start);
+            naive.insert(at, (start, end));
+            if step % 5_000 == 4_999 {
+                // Срез начала и снимок посреди.
+                let cut = naive[naive.len() / 3].1;
+                idx.retain_since(cut);
+                let m = idx_len_before(&naive, cut);
+                naive.drain(..m);
+                idx.data.share();
+                let _snap = idx.clone();
+            }
+            if step % 1_000 == 0 && !naive.is_empty() {
+                let view = idx.view();
+                assert_eq!(view.len(), naive.len());
+                for _ in 0..50 {
+                    let a = rng.below(naive.len() as u64) as usize;
+                    let b = a + 1 + rng.below((naive.len() - a) as u64) as usize;
+                    let got = view.longest(a, b);
+                    let want = naive_longest(&naive, a, b);
+                    assert_eq!(
+                        naive[got].1 - naive[got].0,
+                        naive[want].1 - naive[want].0,
+                        "[{a}, {b})"
+                    );
+                    assert_eq!(got, want, "при равенстве — первое");
+                }
+            }
+        }
+    }
+
+    /// Сколько срежет `retain_since(cut)` у индекса с монотонным
+    /// префиксным максимумом.
+    fn idx_len_before(ws: &[(u64, u64)], cut: u64) -> usize {
+        let mut reach = 0;
+        ws.iter()
+            .take_while(|w| {
+                reach = reach.max(w.1);
+                reach < cut
+            })
+            .count()
+    }
+
+    #[test]
+    fn runs_steps_are_bounded_by_window_over_merge_for_1m_waits() {
+        let mut l = Locks::default();
+        let n = 1_000_000u64;
+        for i in 0..n {
+            let t = i * 100;
+            l.wait(1, key(1), t);
+            l.obtain(1, key(1), t + 30 + i % 7, false);
+            l.release(1, key(1), t + 40);
+        }
+        let tw = l.thread_waits(1);
+        assert_eq!(tw.len(), 1_000_000);
+        let span = n * 100;
+        // 1000 «пикселей», слияние — 2 пикселя.
+        let px = span / 1_000;
+        let mut it = tw.runs(TimeRange::new(0, span), 2 * px);
+        let runs: Vec<_> = it.by_ref().collect();
+        assert_eq!(runs.len(), 1, "плотная полоса — один участок");
+        assert_eq!(runs[0].count(), 1_000_000);
+        // Самое долгое — `30 + 6` нс, первое такое — индекс 6.
+        assert_eq!(runs[0].longest, 6);
+        assert!(it.steps() <= 1_000, "шагов {}", it.steps());
+        // Разреженная полоса (приближение): промежутки шире слияния — каждый
+        // участок из одного ожидания, шагов на участок не больше двух.
+        let mut it = tw.runs(TimeRange::new(span / 2, span / 2 + 100_000), 10);
+        let runs = it.by_ref().count();
+        assert!((1_000..=1_001).contains(&runs), "{runs}");
+        assert!(it.steps() <= 2 * runs + 2);
+    }
+
+    #[test]
+    fn hold_classes_split_by_duration() {
+        assert_eq!(hold_class(0), 0);
+        assert_eq!(hold_class((1 << 16) - 1), 0);
+        assert_eq!(hold_class(1 << 16), 1);
+        assert_eq!(hold_class((1 << 19) - 1), 1);
+        assert_eq!(hold_class(1 << 19), 2);
+        assert_eq!(hold_class(u64::MAX), 16);
     }
 }

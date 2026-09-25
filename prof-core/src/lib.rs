@@ -10,6 +10,8 @@ mod collector;
 pub mod control;
 pub mod export;
 pub mod format;
+#[doc(hidden)]
+pub mod gate;
 pub mod insights;
 mod live;
 mod location;
@@ -26,8 +28,8 @@ pub use capture::{
     Annotation, CallNode, CallTree, CallsiteControl, Capture, ChunkIter, ChunkSlice, FilteredZones,
     FrameSet, GapEvent, Histogram, Integrity, Lane, LockHold, LockKey, LockTrack, LockWaitSpan,
     LodRun, MemoryUsage, MessageEvent, NO_NODE, OPEN, RecordingSettings, Retention, ScopeStats,
-    Series, SeriesKind, StateChange, StatsOrder, StatsQuery, StatsScratch, TimeRange, TreeQuery,
-    Zone, ZoneRef, Zones,
+    Series, SeriesKind, StateChange, StatsOrder, StatsQuery, StatsScratch, ThreadWait, ThreadWaits,
+    TimeRange, TreeQuery, WaitRun, WaitRuns, Zone, ZoneRef, Zones,
 };
 pub use clock::{ClockSource, invariant_tsc};
 pub use collector::{Collector, CollectorStats};

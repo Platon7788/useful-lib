@@ -94,6 +94,70 @@ fn restricted_capture() -> Vec<u8> {
     bytes
 }
 
+/// Захват с блокировками `prof_core::sync` (SPEC §5.5), тики = нс:
+/// `assets` — одно ожидание 1,6 мкс на месте `load_site`; `cache` — два
+/// экземпляра, разделяемый захват и удержание, которое поток не отпустил
+/// до выхода (`lost_end`).
+fn locks_capture() -> Vec<u8> {
+    use prof_core::export::{Compression, RecorderOptions, StreamRecorder};
+    use prof_core::format::{BlockMeta, BlockWriter, ClockKind, LockOp, Role, StreamInfo};
+    use prof_core::{Location, LocationId};
+    let id = LocationId::from_raw;
+    let info = StreamInfo {
+        clock: ClockKind::Manual,
+        ns_per_tick: 1.0,
+        app_name: "locks".into(),
+        app_version: "1.0".into(),
+        pid: 7,
+        ..StreamInfo::default()
+    };
+    let mut rec = StreamRecorder::with_writer(
+        Vec::new(),
+        &info,
+        RecorderOptions {
+            compression: Compression::None,
+            flush_interval: std::time::Duration::MAX,
+        },
+    )
+    .unwrap();
+    let mut w = BlockWriter::new();
+    let put = |rec: &mut StreamRecorder, stream: u32, bytes: Vec<u8>| {
+        rec.write_block(stream, &bytes, BlockMeta::scan(&bytes));
+    };
+    let at = |name: &'static str, role| Location::new(name, "src/app.rs", 1, "app").with_role(role);
+    w.begin(Vec::new(), 0, 0, 0);
+    w.def_callsite(id(1), &at("assets", Role::Lock));
+    w.def_callsite(id(2), &at("load_site", Role::Lock));
+    w.def_callsite(id(3), &at("cache", Role::Lock));
+    w.def_callsite(id(4), &at("work", Role::Zone));
+    w.def_thread(1, 101, "main");
+    w.def_thread(2, 102, "loader");
+    put(&mut rec, 0, w.finish());
+
+    w.begin(Vec::new(), 1, 0, 0);
+    w.zone_begin(0, id(4));
+    w.lock(LockOp::Obtain { shared: false }, 100, id(1), 1);
+    w.lock(LockOp::Release, 2100, id(1), 1);
+    w.lock(LockOp::Obtain { shared: true }, 3000, id(3), 1);
+    w.lock(LockOp::Release, 3200, id(3), 1);
+    w.lock(LockOp::Obtain { shared: false }, 3300, id(3), 2);
+    w.lock(LockOp::Release, 3400, id(3), 2);
+    w.zone_end(10_000, false);
+    put(&mut rec, 1, w.finish());
+
+    w.begin(Vec::new(), 2, 0, 0);
+    w.zone_begin(50, id(4));
+    w.lock(LockOp::Wait, 500, id(1), 1);
+    w.lock(LockOp::Mark { site: id(2) }, 500, id(1), 1);
+    w.lock(LockOp::Obtain { shared: false }, 2100, id(1), 1);
+    w.lock(LockOp::Release, 2600, id(1), 1);
+    w.lock(LockOp::Obtain { shared: false }, 5000, id(3), 1);
+    w.zone_end(9000, false);
+    w.thread_exit(2);
+    put(&mut rec, 2, w.finish());
+    rec.finish().unwrap()
+}
+
 /// Каталог с файлами тестов (создаётся один раз).
 fn fixtures() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -120,6 +184,7 @@ fn fixtures() -> &'static Path {
         );
         write("junk.prof", b"definitely not a capture");
         write("restricted.prof", &restricted_capture());
+        write("locks.prof", &locks_capture());
         write("budgets_ok.toml", BUDGETS_OK.as_bytes());
         write("budgets_bad.toml", BUDGETS_BAD.as_bytes());
         write("budgets_typo.toml", BUDGETS_TYPO.as_bytes());
@@ -190,6 +255,53 @@ fn info_text() {
     assert_eq!(v["recording"]["min_zone_ns"], 100);
     assert_eq!(v["recording"]["filtered_zones"]["count"], 3);
     assert_eq!(v["recording"]["restricted"][0]["state"], "off");
+}
+
+#[test]
+fn locks_in_info_and_stats() {
+    // Без блокировок — ни строки, ни таблицы, ни ключа JSON.
+    assert!(!ok(&["info", "base.prof"]).contains("locks"));
+    assert!(!ok(&["stats", "base.prof", "--top", "3"]).contains("locks"));
+    let v: Value = serde_json::from_str(&ok(&["info", "base.prof", "--json"])).unwrap();
+    assert!(v.get("locks").is_none());
+
+    snapshot("info_locks", &ok(&["info", "locks.prof"]));
+    snapshot("stats_locks", &ok(&["stats", "locks.prof", "--top", "5"]));
+
+    let v: Value = serde_json::from_str(&ok(&["info", "locks.prof", "--json"])).unwrap();
+    let l = &v["locks"];
+    assert_eq!(l["instances"], 3);
+    assert_eq!(l["names"], 2);
+    assert_eq!(l["acquisitions"], 5);
+    assert_eq!(l["shared_acquisitions"], 1);
+    assert_eq!(l["contended"], 1);
+    assert_eq!(l["wait_total_ns"], 1600);
+    assert_eq!(l["lost_end_holds"], 1);
+    let top = &l["top"][0];
+    assert_eq!(top["lock"]["name"], "assets");
+    assert_eq!(top["hold_total_ns"], 2500);
+    assert_eq!(top["sites"][0]["callsite"]["name"], "load_site");
+    assert_eq!(top["waiters"][0]["thread"], 2);
+    assert_eq!(top["blockers"][0]["thread"], 1);
+    // Удержание, не отпущенное до выхода потока, закрыто его последним
+    // моментом (9000): 5000..9000 плюс 3000..3200 и 3300..3400.
+    assert_eq!(l["top"][1]["hold_total_ns"], 4300);
+
+    // Окно `stats --range` считает только своё: до ожидания — без
+    // конкуренции.
+    let v: Value = serde_json::from_str(&ok(&[
+        "stats",
+        "locks.prof",
+        "--json",
+        "--range",
+        "..0.0004",
+    ]))
+    .unwrap();
+    assert_eq!(v["locks"]["contended"], 0);
+    assert_eq!(v["locks"]["acquisitions"], 1);
+    let v: Value =
+        serde_json::from_str(&ok(&["stats", "locks.prof", "--json", "--thread"])).unwrap();
+    assert_eq!(v["locks"]["contended"], 1);
 }
 
 #[test]

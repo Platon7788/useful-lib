@@ -22,9 +22,10 @@
 //! ```
 //!
 //! Встроенные правила — [`builtin_rules`]; свои правила добавляются через
-//! [`run_rules`]. Виды `thread.starved`, `lock.*`, `alloc.*`
-//! зарезервированы: данных для них нет до `prof-sys` / Фазы 5 / `prof-alloc`
-//! — правило только сообщает (`Info`), что заданный бюджет не проверен.
+//! [`run_rules`]. Виды `thread.starved` и `alloc.*` зарезервированы:
+//! данных для них нет до `prof-sys` / `prof-alloc` — правило только
+//! сообщает (`Info`), что заданный бюджет не проверен. `lock.*` —
+//! блокировки `prof_core::sync` ([`crate::sync`]).
 
 mod budgets;
 mod rules;
@@ -102,9 +103,11 @@ pub enum InsightKind {
     ThreadIdleMain,
     /// `thread.starved` — резерв (`prof-sys`).
     ThreadStarved,
-    /// `lock.hotspot` — резерв (Фаза 5).
+    /// `lock.hotspot` — поток долго ждёт блокировку (доля его времени
+    /// жизни).
     LockHotspot,
-    /// `lock.long_hold` — резерв (Фаза 5).
+    /// `lock.long_hold` — долгое удержание блокировки, из-за которого
+    /// ждали (или дольше бюджета).
     LockLongHold,
     /// `alloc.churn` — резерв (`prof-alloc`).
     AllocChurn,
@@ -302,6 +305,28 @@ pub struct Insight {
     pub evidence: Vec<Evidence>,
     /// Вывод сделан по неполным данным (в захвате есть потери).
     pub incomplete: bool,
+    /// Предмет вывода внутри правила: что именно нарушено (колсайт и
+    /// метрика, набор кадров, блокировка…) **без чисел измерений** —
+    /// основа [`Insight::key`]. Пусто — ключ выводится из ссылок.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub subject: String,
+}
+
+/// Устойчивый ключ вывода ([`Insight::key`]): вид правила и предмет. Не
+/// зависит от измеренных чисел, порядка выводов и имён в заголовке —
+/// выделение в UI и сопоставление отчётов переживают пересчёт.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InsightKey {
+    /// Вид (id правила).
+    pub kind: InsightKind,
+    /// Предмет внутри правила (`callsite:12/p95`, `set:3`, `lock:7`…).
+    pub subject: String,
+}
+
+impl std::fmt::Display for InsightKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}[{}]", self.kind.id(), self.subject)
+    }
 }
 
 impl Insight {
@@ -317,6 +342,41 @@ impl Insight {
             threshold: None,
             evidence: Vec::new(),
             incomplete: false,
+            subject: String::new(),
+        }
+    }
+
+    /// С предметом (см. [`Insight::subject`]): для правил, которые выносят
+    /// несколько выводов одного вида, — чтобы [`Insight::key`] их различал.
+    #[must_use]
+    pub fn subject(mut self, subject: impl Into<String>) -> Self {
+        self.subject = subject.into();
+        self
+    }
+
+    /// Устойчивый ключ: вид + предмет. Встроенные правила задают предмет
+    /// явно (колсайт и метрика бюджета, набор кадров, блокировка, поток) —
+    /// ключ не меняется, когда меняются числа, и различает выводы одного
+    /// правила. Без явного предмета — первая ссылка на колсайт или поток,
+    /// иначе заголовок (своим правилам с числами в заголовке стоит
+    /// задавать [`Insight::subject`]).
+    #[must_use]
+    pub fn key(&self) -> InsightKey {
+        let subject = if self.subject.is_empty() {
+            self.evidence
+                .iter()
+                .find_map(|e| match e {
+                    Evidence::Callsite { id, .. } => Some(format!("callsite:{id}")),
+                    Evidence::Thread { id, .. } => Some(format!("thread:{id}")),
+                    _ => None,
+                })
+                .unwrap_or_else(|| self.title.clone())
+        } else {
+            self.subject.clone()
+        };
+        InsightKey {
+            kind: self.kind,
+            subject,
         }
     }
 
@@ -568,6 +628,139 @@ mod tests {
         assert!(InsightKind::AllocLeak.is_reserved());
         assert!(!InsightKind::FrameHitch.is_reserved());
         assert!(Severity::Error > Severity::Warn && Severity::Warn > Severity::Info);
+    }
+
+    /// Бюджеты, которые synth-захват нарушает многими выводами: несколько
+    /// порогов на колсайт и на набор кадров, неизвестные бюджеты.
+    fn strict_budgets() -> Budgets {
+        let mut b = Budgets::default();
+        b.frame.insert(
+            "main".into(),
+            FrameBudget {
+                p95_ms: Some(1.0),
+                max_ms: Some(1.0),
+                max_hitches: Some(0),
+                ..FrameBudget::default()
+            },
+        );
+        b.frame.insert("nope".into(), FrameBudget::default());
+        b.zone.insert(
+            "draw".into(),
+            ZoneBudget {
+                mean_us: Some(0.001),
+                p95_us: Some(0.001),
+                max_us: Some(0.001),
+                calls_per_frame: Some(0.5),
+                ..ZoneBudget::default()
+            },
+        );
+        b.zone.insert("ghost".into(), ZoneBudget::default());
+        b
+    }
+
+    fn synth(seed: u64, slow: f64) -> Capture {
+        use crate::analysis::synth::{SynthConfig, synth_capture};
+        synth_capture(&SynthConfig {
+            seed,
+            frames: 150,
+            slow: vec![("draw".to_owned(), slow)],
+            ..SynthConfig::default()
+        })
+    }
+
+    #[test]
+    fn keys_are_unique_within_a_report() {
+        let base = synth(1, 1.0);
+        let c = synth(2, 1.6);
+        let r = run(&c, &strict_budgets(), Some(&base));
+        assert!(r.insights.len() > 8, "{:#?}", r.insights);
+        let mut keys: Vec<InsightKey> = r.insights.iter().map(Insight::key).collect();
+        keys.sort();
+        let n = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "повторяющиеся ключи: {keys:#?}");
+        // Несколько порогов одного колсайта — разные ключи.
+        let draw: Vec<InsightKey> = r
+            .of_kind(InsightKind::ZoneBudget)
+            .filter(|i| i.title.starts_with("draw:"))
+            .map(Insight::key)
+            .collect();
+        assert!(draw.len() >= 3, "{draw:#?}");
+        assert!(draw.iter().all(|k| k.subject.starts_with("draw/callsite:")));
+        // Во всех ключах встроенных правил предмет задан явно.
+        assert!(r.insights.iter().all(|i| !i.subject.is_empty()));
+    }
+
+    #[test]
+    fn keys_survive_changed_measurements() {
+        let b = strict_budgets();
+        let base = synth(1, 1.0);
+        let a = run(&synth(2, 1.6), &b, Some(&base));
+        let z = run(&synth(3, 1.9), &b, Some(&base));
+        let keys = |r: &Report| {
+            let mut k: Vec<InsightKey> = r
+                .insights
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i.kind,
+                        InsightKind::ZoneBudget
+                            | InsightKind::FrameBudget
+                            | InsightKind::FrameHitch
+                    )
+                })
+                .map(Insight::key)
+                .collect();
+            k.sort();
+            k
+        };
+        // Числа (и заголовки) другие, ключи — те же.
+        assert_eq!(keys(&a), keys(&z));
+        let title = |r: &Report, k: &InsightKey| {
+            r.insights
+                .iter()
+                .find(|i| i.key() == *k)
+                .map(|i| (i.title.clone(), i.metric.to_bits()))
+        };
+        let changed = keys(&a)
+            .iter()
+            .filter(|k| title(&a, k) != title(&z, k))
+            .count();
+        assert!(changed > 0, "числа должны отличаться");
+        // Ключ не содержит чисел измерений: только id колсайта/набора.
+        for k in keys(&a) {
+            assert!(
+                !k.subject.contains(" ms") && !k.subject.contains('.'),
+                "{k}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_falls_back_to_evidence_then_title() {
+        let i = Insight::new(InsightKind::ZoneNoisy, Severity::Info, "x: 1.2 ms").with(
+            Evidence::Callsite {
+                id: 7,
+                name: "x".into(),
+            },
+        );
+        assert_eq!(i.key().subject, "callsite:7");
+        let t = Insight::new(InsightKind::DataLoss, Severity::Warn, "t").with(Evidence::Thread {
+            id: 3,
+            name: "w".into(),
+        });
+        assert_eq!(t.key().subject, "thread:3");
+        let plain = Insight::new(InsightKind::DataLoss, Severity::Warn, "title");
+        assert_eq!(plain.key().subject, "title");
+        let explicit = plain.clone().subject("events");
+        assert_eq!(
+            explicit.key(),
+            InsightKey {
+                kind: InsightKind::DataLoss,
+                subject: "events".into()
+            }
+        );
+        assert_eq!(explicit.key().to_string(), "data.loss[events]");
     }
 
     #[test]

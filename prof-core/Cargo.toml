@@ -38,7 +38,7 @@ tracing  = ["dep:tracing-core", "dep:tracing-subscriber"]
 # и его методы): полоса потока без `RefCell`, запись без проверок границ,
 # прямой `rdtsc`. Весь `unsafe` — в prof-fast, этот крейт остаётся
 # `forbid(unsafe_code)`. Поток и API те же — переключается одной фичей.
-fast     = ["dep:prof-fast"]
+fast     = []
 # serde для `insights::Budgets` (Deserialize, TOML в prof-cli) и отчётов
 # `insights::Report` (Serialize, `prof check --json`).
 serde    = ["dep:serde"]
@@ -47,7 +47,9 @@ serde    = ["dep:serde"]
 foldhash           = { workspace = true }
 lz4_flex           = { version = "0.14", optional = true, default-features = false, features = ["safe-encode", "safe-decode", "checked-decode"] }
 prof-core-macros   = { path = "../prof-core-macros", optional = true }
-prof-fast          = { path = "../prof-fast", optional = true }
+# Всегда: асимметричный барьер событийного коллектора (`prof_fast::barrier`).
+# Полоса записи `prof-fast` — только с фичей `fast`.
+prof-fast          = { path = "../prof-fast" }
 quanta             = { version = "0.12", optional = true, default-features = false }
 serde              = { workspace = true, optional = true }
 # Id потока ОС для `DefThread` (внутри — вызов ОС, наружу безопасный API).

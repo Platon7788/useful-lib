@@ -1,0 +1,20 @@
+file       locks.prof (423 B)
+app        locks 1.0 (pid 7)
+system     0 logical cores
+clock      manual, 1.000 ns/tick
+overhead   zone pair cost not calibrated
+span       10.0 us
+zones      2 in 2 threads, 1 zone callsites, max depth 1
+other      0 messages, 0 series, 0 annotations
+integrity  complete
+locks      3 instance(s) of 2 lock(s); 5 acquisitions (1 shared), 1 contended (20.0 %); wait 1.60 us total, 1.60 us max; held 6.80 us total, 4.00 us max; 1 hold(s) with lost end
+
+threads
+  id  name    zones     busy     util  dropped  state
+  1   main        1  10.0 us  100.0 %        0  alive
+  2   loader      1  8.95 us   89.5 %        0  exited
+
+locks (top 2 of 2 by wait)
+  name    inst  acq  contended   cont%     wait  max wait     held  max hold  top wait site
+  assets     1    2          1  50.0 %  1.60 us   1.60 us  2.50 us   2.00 us  load_site
+  cache      2    3          0   0.0 %     0 ns      0 ns  4.30 us   4.00 us  -

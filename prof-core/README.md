@@ -3,8 +3,8 @@
 Headless instrumentation profiler for Rust: zones (with text, value and
 color), named and discontinuous frame sets, plots with units, monotonic
 counters, leveled colored messages and annotations from any thread; one
-binary stream format for the in-process panel, capture files and (Phase 4)
-the shared-memory transport. No UI, no `unsafe`. The egui viewer lives in
+binary stream format for the in-process panel, capture files and the
+shared-memory transport (`prof-shm`). No UI, no `unsafe`. The egui viewer lives in
 `egui-custom-mods/egui-prof`; the roadmap and the normative format are in
 `docs/SPEC.md`.
 
@@ -71,9 +71,21 @@ pairs never break. A forgotten (`mem::forget`) or out-of-order guard does
 not corrupt nesting.
 
 **Collector and sinks.** `ProfilerBuilder::background_collector()` starts
-the `prof-collector` thread (1 ms, adaptive up to 10 ms when idle; no sleep
-while the stream is dense). Without it, `Profiler::drain_now()` /
-`Collector::update()` drain synchronously. Every drain is transcoded once
+the `prof-collector` thread: it drains every 1 ms while data flows (no
+sleep at all while the stream is dense) and, after an empty and a control
+drain, **sleeps without a timer** — recording on or off. The first record
+written after that (zone, text, mark, plot, message, lock event, extension,
+thread exit) wakes it: the writer already loads the recording flag after
+every record, and that word also carries a "consumer sleeps" bit — the fast
+path compares the whole word, only the first writer after the sleep takes
+the cold path (Dekker-style handshake; the consumer side pays an asymmetric
+heavy barrier, `FlushProcessWriteBuffers` / `membarrier`, once per idle
+period, so the hot path gets no `mfence`; model-checked with loom). Sinks
+get `Sink::on_sleep` before the collector sleeps (a file flushes its
+tail). Without it, `Profiler::drain_now()` / `Collector::update()` drain
+synchronously; `Collector::set_on_data` then reports new data by event
+(first write after `update` found the rings empty), so a UI repaints
+without polling. Every drain is transcoded once
 into wire blocks and handed to all sinks (`trait Sink`): `Collector` (live
 `Capture`, bounded backlog, drop-oldest), `export::StreamRecorder` (file),
 `ChannelSink` (tests). A sink added later first receives a prelude with all
@@ -93,9 +105,10 @@ waits for ingestion and ingestion never waits for the UI. Everything is
 driven by events: the ingest thread sleeps until the source wakes it
 (`LiveWaker`; the profiler's collector drain does), a delayed publish waits
 for its deadline, `set_on_change` notifies the UI on each publish (the
-panel requests a repaint — no timer, no frames while idle or paused); the
-background collector parks without timeout while recording is off and is
-woken by `set_enabled` / a new sink. Retention keeps 5 % headroom so a
+panel requests a repaint — no timer, no frames while idle or paused;
+`set_ignore_thread` keeps an app that profiles its own UI frame from
+repainting itself forever); the background collector sleeps without a
+timer whenever there is no data. Retention keeps 5 % headroom so a
 history at its limit is not trimmed on every batch. Measured with 8 threads
 recording flat out and a 1080p panel: UI wait median 0.4 µs, frame median
 0.4 ms.
@@ -147,14 +160,19 @@ insight tells that those callsites' counts are partial on purpose.
 
 ## Locks
 
-`prof_core::sync::{Mutex, RwLock}` are drop-in `std::sync` wrappers: the name
-is the creation call site (`Mutex::named("assets", v)` adds a name),
-instances are numbered. Uncontended acquisitions record only obtain/release
-(`try_lock` first); contention records the wait and the acquiring call site
-(`#[track_caller]`). `Capture::locks()` gives holds and waits per instance
-(with the holder at wait start), `analysis::lock_report` the summary,
-insights `lock.hotspot` / `lock.long_hold` (budgets `[lock."name"]
-wait_total_pct / max_hold_us`).
+`prof_core::sync::{Mutex, RwLock, Condvar}` are drop-in `std::sync` wrappers
+(`new` / `named` are `const fn`, fine in a `static`): the name is the creation
+call site (`Mutex::named("assets", v)` adds a name), instances are numbered.
+Uncontended acquisitions record only obtain/release (`try_lock` first);
+contention records the wait and the acquiring call site (`#[track_caller]`).
+A recorded acquisition always records its release, even across a pause;
+`Condvar::wait*` records release/re-acquire, not contention.
+`Capture::locks()` gives holds and waits per instance sorted by start
+(`wait_range` / `holds_in` for a time window, ongoing waits — e.g. a
+deadlock — as `ongoing_waits`, the holder a wait was blocked
+by, the last reader for a writer), `analysis::lock_report` the summary,
+insights `lock.hotspot` (share of the waiting thread's lifetime) /
+`lock.long_hold` (budgets `[lock."name"] wait_total_pct / max_hold_us`).
 
 ## Read
 
@@ -240,7 +258,7 @@ assert!(report.has_errors());                            // frame.budget, zone.r
 | `analysis::overhead`, `data_loss` | instrumentation cost from the calibrated pair cost (`StreamInfo::zone_pair_ns`), flagged callsites; drops, `Gap` records (`Capture::gaps`), lost blocks |
 | `analysis::compare` | two captures matched by `(name, file, function)`: Δ time per frame or per call, bootstrap / Welch noise, symmetric significance |
 | `analysis::synth` | deterministic synthetic captures written through the real wire format (tests, benches) |
-| `insights::run`, `Rule`, `Budgets` | rules `frame.hitch`, `frame.budget`, `zone.budget`, `zone.regression`, `overhead.*`, `data.loss`, `data.restricted`, `thread.idle_main`, `zone.noisy`; reserved `alloc.*`, `lock.*`, `thread.starved`; `Report` with evidence links |
+| `insights::run`, `Rule`, `Budgets` | rules `frame.hitch`, `frame.budget`, `zone.budget`, `zone.regression`, `overhead.*`, `data.loss`, `data.restricted`, `thread.idle_main`, `zone.noisy`, `lock.hotspot`, `lock.long_hold`; reserved `alloc.*`, `thread.starved`; `Report` with evidence links |
 
 ## Stream format and files
 
@@ -283,8 +301,8 @@ cargo test -p prof-cli                              # the `prof` CLI: golden out
 
 ## Not here
 
-Sampling, allocation tracking and lock hooks need `unsafe` or OS APIs; they
-are planned as separate opt-in crates (`prof-alloc`, `prof-sys`) writing
-into the same stream (reserved record kinds `0x80–0xBF`). A faster
-recording front-end with `unsafe` TLS (`prof-fast`) can reuse `ring` and
-`raw` and replace only the thread binding.
+Sampling and allocation tracking need `unsafe` or OS APIs; they are planned
+as separate opt-in crates (`prof-alloc`, `prof-sys`) writing into the same
+stream (reserved record kinds `0x80–0xBF`). Locks are here
+(`prof_core::sync`); the `unsafe` TLS front-end is `prof-fast` (feature
+`fast`).

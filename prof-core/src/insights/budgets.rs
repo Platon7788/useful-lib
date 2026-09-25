@@ -42,8 +42,9 @@
 //!
 //! [alloc]                   # резерв (prof-alloc, Фаза 6): читается, не проверяется
 //! per_frame_max = 200
-//! [lock."assets"]           # резерв (Фаза 5)
-//! wait_total_pct = 1
+//! [lock."assets"]           # имя блокировки prof_core::sync (Mutex::named)
+//! wait_total_pct = 1        # поток ждёт ≥ 1 % своего времени жизни — Error
+//! max_hold_us = 2000        # удержание дольше 2 мс — Error
 //! ```
 
 use std::collections::BTreeMap;
@@ -71,7 +72,8 @@ pub struct Budgets {
     pub hygiene: HygieneBudget,
     /// Резерв: аллокации (`prof-alloc`, Фаза 6) — читается, не проверяется.
     pub alloc: Option<AllocBudget>,
-    /// Резерв: блокировки (Фаза 5) — читается, не проверяется.
+    /// Блокировки `prof_core::sync` по имени (`lock.hotspot`,
+    /// `lock.long_hold`).
     pub lock: BTreeMap<String, LockBudget>,
 }
 
@@ -230,12 +232,13 @@ pub struct AllocBudget {
     pub bytes_per_frame_max: Option<u64>,
 }
 
-/// Резерв: бюджет блокировки (Фаза 5).
+/// Бюджет блокировки (правила `lock.*`).
 #[derive(Clone, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct LockBudget {
-    /// Суммарное ожидание, % времени потока.
+    /// Предел ожидания самого ждущего потока, % его времени жизни в
+    /// истории.
     pub wait_total_pct: Option<f64>,
     /// Самое долгое удержание, мкс.
     pub max_hold_us: Option<f64>,
@@ -289,6 +292,10 @@ impl Budgets {
             "thread.info_idle_main_pct",
             Some(self.thread.info_idle_main_pct),
         )?;
+        for (k, l) in &self.lock {
+            check(&format!("lock.\"{k}\".wait_total_pct"), l.wait_total_pct)?;
+            check(&format!("lock.\"{k}\".max_hold_us"), l.max_hold_us)?;
+        }
         check("hygiene.noisy_ratio", Some(self.hygiene.noisy_ratio))?;
         check(
             "hygiene.noisy_min_share_pct",

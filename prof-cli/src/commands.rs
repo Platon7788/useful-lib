@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use prof_core::analysis::{
     CompareMetric, CompareOptions, DiffRow, FindQuery, FrameAnalysis, FrameOptions, FrameTable,
-    GroupBy, GroupKey, OverheadOptions, PairSource, ZoneMatcher, analyze_frames, compare,
-    data_loss, find_zones, frame_set_name, overhead, per_frame_stats, resolve_frame_set,
-    thread_usage,
+    GroupBy, GroupKey, LockSummary, OverheadOptions, PairSource, ZoneMatcher, analyze_frames,
+    compare, data_loss, find_zones, frame_set_name, lock_report, overhead, per_frame_stats,
+    resolve_frame_set, thread_usage,
 };
 use prof_core::{Capture, LocationId, ScopeStats, StatsOrder, StatsQuery, StatsScratch, TimeRange};
 use serde_json::{Value, json};
@@ -39,6 +39,184 @@ fn to_json(v: &Value) -> String {
     let mut s = serde_json::to_string_pretty(v).unwrap_or_default();
     s.push('\n');
     s
+}
+
+// ── блокировки ──────────────────────────────────────────────────────────
+
+/// Сколько блокировок показывает `info` (по убыванию ожидания).
+const INFO_TOP_LOCKS: usize = 5;
+
+/// Блокировки `prof_core::sync` за окно (SPEC §5.5): сводки по имени
+/// (колсайту создания) по убыванию суммарного ожидания и итоги по всем.
+struct LockOverview {
+    by_name: Vec<LockSummary>,
+    /// Экземпляров, активных в окне.
+    instances: u64,
+    acquisitions: u64,
+    shared: u64,
+    contended: u64,
+    wait_total_ns: u64,
+    wait_max_ns: u64,
+    /// Сумма по экземплярам (у каждого экземпляра — время, когда его
+    /// держал хоть кто-то; два экземпляра, занятые одновременно, дают
+    /// вдвое — как `LockSummary::hold_total_ns` по имени).
+    hold_total_ns: u64,
+    hold_max_ns: u64,
+    /// Удержаний, начатых в окне, с потерянным концом (потеря событий
+    /// или выход потока, не отпустившего блокировку).
+    lost_ends: u64,
+}
+
+/// `None` — в окне блокировок нет (тогда `info`/`stats` о них молчат).
+fn lock_overview(c: &Capture, range: TimeRange) -> Option<LockOverview> {
+    if c.locks().is_empty() {
+        return None;
+    }
+    let by_name = lock_report(c, range, true);
+    if by_name.is_empty() {
+        return None;
+    }
+    let lost_ends = c
+        .locks()
+        .iter()
+        .flat_map(|t| t.holds_in(range))
+        .filter(|h| h.lost_end && range.contains(h.start_ns))
+        .count() as u64;
+    let mut o = LockOverview {
+        instances: 0,
+        acquisitions: 0,
+        shared: 0,
+        contended: 0,
+        wait_total_ns: 0,
+        wait_max_ns: 0,
+        hold_total_ns: 0,
+        hold_max_ns: 0,
+        lost_ends,
+        by_name: Vec::new(),
+    };
+    for s in &by_name {
+        o.instances += u64::from(s.instances);
+        o.acquisitions += s.acquisitions;
+        o.shared += s.shared_acquisitions;
+        o.contended += s.contended;
+        o.wait_total_ns += s.wait_total_ns;
+        o.wait_max_ns = o.wait_max_ns.max(s.wait_max_ns);
+        o.hold_total_ns += s.hold_total_ns;
+        o.hold_max_ns = o.hold_max_ns.max(s.hold_max_ns);
+    }
+    o.by_name = by_name;
+    Some(o)
+}
+
+fn ratio(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        part as f64 / whole as f64
+    }
+}
+
+/// Строка-итог: экземпляры и имена, захваты, конкуренция, ожидание и
+/// удержание.
+fn locks_line(o: &LockOverview) -> String {
+    let mut line = format!(
+        "{} instance(s) of {} lock(s); {} acquisitions ({} shared), {} contended ({}); \
+         wait {} total, {} max; held {} total, {} max",
+        o.instances,
+        o.by_name.len(),
+        o.acquisitions,
+        o.shared,
+        o.contended,
+        pct(ratio(o.contended, o.acquisitions)),
+        fmt_ns(o.wait_total_ns as f64),
+        fmt_ns(o.wait_max_ns as f64),
+        fmt_ns(o.hold_total_ns as f64),
+        fmt_ns(o.hold_max_ns as f64),
+    );
+    if o.lost_ends > 0 {
+        let _ = write!(line, "; {} hold(s) with lost end", o.lost_ends);
+    }
+    line
+}
+
+/// Таблица первых `top` блокировок по ожиданию.
+fn locks_table(c: &Capture, o: &LockOverview, top: usize, out: &mut String) {
+    let _ = writeln!(
+        out,
+        "\nlocks (top {} of {} by wait)",
+        top.min(o.by_name.len()),
+        o.by_name.len()
+    );
+    let mut t = Table::new(
+        &[
+            "name",
+            "inst",
+            "acq",
+            "contended",
+            "cont%",
+            "wait",
+            "max wait",
+            "held",
+            "max hold",
+            "top wait site",
+        ],
+        &[9],
+    );
+    for s in o.by_name.iter().take(top) {
+        t.row(vec![
+            name_of(c, s.key.lock),
+            s.instances.to_string(),
+            s.acquisitions.to_string(),
+            s.contended.to_string(),
+            pct(s.contention_ratio()),
+            fmt_ns(s.wait_total_ns as f64),
+            fmt_ns(s.wait_max_ns as f64),
+            fmt_ns(s.hold_total_ns as f64),
+            fmt_ns(s.hold_max_ns as f64),
+            s.sites
+                .first()
+                .map_or_else(|| "-".to_owned(), |&(site, _, _)| name_of(c, site)),
+        ]);
+    }
+    t.render(out, 2);
+    if o.by_name.len() > top {
+        let _ = writeln!(out, "  … {} more", o.by_name.len() - top);
+    }
+}
+
+fn locks_json(c: &Capture, o: &LockOverview, top: usize) -> Value {
+    json!({
+        "instances": o.instances,
+        "names": o.by_name.len(),
+        "acquisitions": o.acquisitions,
+        "shared_acquisitions": o.shared,
+        "contended": o.contended,
+        "contention_ratio": ratio(o.contended, o.acquisitions),
+        "wait_total_ns": o.wait_total_ns,
+        "wait_max_ns": o.wait_max_ns,
+        "hold_total_ns": o.hold_total_ns,
+        "hold_max_ns": o.hold_max_ns,
+        "lost_end_holds": o.lost_ends,
+        "top": o.by_name.iter().take(top).map(|s| json!({
+            "lock": callsite_json(c, s.key.lock),
+            "instances": s.instances,
+            "acquisitions": s.acquisitions,
+            "shared_acquisitions": s.shared_acquisitions,
+            "contended": s.contended,
+            "contention_ratio": s.contention_ratio(),
+            "wait_total_ns": s.wait_total_ns, "wait_max_ns": s.wait_max_ns,
+            "hold_total_ns": s.hold_total_ns, "hold_max_ns": s.hold_max_ns,
+            "sites": s.sites.iter().map(|&(site, waits, ns)| json!({
+                "callsite": callsite_json(c, site), "waits": waits, "wait_ns": ns,
+            })).collect::<Vec<_>>(),
+            "waiters": s.waiters.iter().map(|&(thread, ns)| json!({
+                "thread": thread, "wait_ns": ns,
+            })).collect::<Vec<_>>(),
+            "blockers": s.blockers.iter().map(|&(thread, ns)| json!({
+                "thread": thread, "wait_ns": ns,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
 }
 
 // ── info ────────────────────────────────────────────────────────────────
@@ -124,8 +302,9 @@ pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
     let callsites = c.history_stats(StatsOrder::Location).len();
     let messages: usize = c.lanes().map(|l| l.messages().len()).sum();
     let span = c.time_range();
+    let locks = lock_overview(&c, TimeRange::all());
     if as_json {
-        let v = json!({
+        let mut v = json!({
             "file": path.display().to_string(),
             "bytes": size,
             "app": {
@@ -179,6 +358,9 @@ pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
                 })).collect::<Vec<_>>(),
             },
         });
+        if let Some(o) = &locks {
+            v["locks"] = locks_json(&c, o, INFO_TOP_LOCKS);
+        }
         return Ok(Output::ok(to_json(&v)));
     }
     let mut out = String::new();
@@ -293,6 +475,9 @@ pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
     if let Some(line) = recording_line(&c) {
         kv(&mut out, "recording", line);
     }
+    if let Some(o) = &locks {
+        kv(&mut out, "locks", locks_line(o));
+    }
     if !frames.is_empty() {
         out.push_str("\nframe sets\n");
         let mut t = Table::new(
@@ -340,6 +525,9 @@ pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
     // Первая колонка — числа: выравниваем её по правому краю вручную нельзя,
     // таблица держит первую колонку слева — для id это нормально.
     t.render(&mut out, 2);
+    if let Some(o) = &locks {
+        locks_table(&c, o, INFO_TOP_LOCKS, &mut out);
+    }
     Ok(Output::ok(out))
 }
 
@@ -498,8 +686,9 @@ pub(crate) fn stats(a: &StatsArgs) -> Result<Output, Fail> {
     } else {
         "whole capture".to_owned()
     };
+    let locks = lock_overview(&c, range);
     if a.json {
-        let v = if a.thread {
+        let mut v = if a.thread {
             json!({
                 "file": a.file.display().to_string(),
                 "window": { "start_ns": range.start_ns, "end_ns": range.end_ns.min(c.end_ns()) },
@@ -520,6 +709,9 @@ pub(crate) fn stats(a: &StatsArgs) -> Result<Output, Fail> {
                 "callsites": stats_json(&c, &s, a.top, &calls_for(None)),
             })
         };
+        if let Some(o) = &locks {
+            v["locks"] = locks_json(&c, o, a.top);
+        }
         return Ok(Output::ok(to_json(&v)));
     }
     let mut out = String::new();
@@ -552,6 +744,10 @@ pub(crate) fn stats(a: &StatsArgs) -> Result<Output, Fail> {
     } else {
         out.push('\n');
         stats_table(&c, &query(None), a.top, &calls_for(None), &mut out);
+    }
+    if let Some(o) = &locks {
+        let _ = writeln!(out, "\nlocks: {}", locks_line(o));
+        locks_table(&c, o, a.top, &mut out);
     }
     Ok(Output::ok(out))
 }

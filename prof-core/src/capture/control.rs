@@ -6,6 +6,8 @@
 //! и вьюер показывает, что часть данных не записана **намеренно**:
 //! колсайт выключен или прорежен, короткие листья отфильтрованы.
 
+use std::sync::Arc;
+
 use crate::control::{AutoMute, CallsiteState, ControlRecord, StateReason};
 use crate::format::StreamInfo;
 use crate::location::LocationId;
@@ -86,7 +88,9 @@ pub struct RecordingSettings {
 #[derive(Clone, Debug, Default)]
 pub(super) struct ControlState {
     states: FastMap<u32, CallsiteControl>,
-    changes: Vec<StateChange>,
+    /// Журнал смен (под `Arc`: снимок его не копирует, запись — копией
+    /// при записи; смены редки).
+    changes: Arc<Vec<StateChange>>,
     filtered: FastMap<u32, FilteredZones>,
     filtered_total: FilteredZones,
     settings: Option<RecordingSettings>,
@@ -121,7 +125,7 @@ impl ControlState {
                 // истории: это знание, а не событие — в журнал не идёт.
                 if reason != StateReason::Snapshot {
                     let at = self.changes.partition_point(|c| c.time_ns <= time_ns);
-                    self.changes.insert(
+                    Arc::make_mut(&mut self.changes).insert(
                         at,
                         StateChange {
                             time_ns,
@@ -224,13 +228,15 @@ impl ControlState {
     /// и настройки остаются (они по-прежнему действуют).
     pub(super) fn retain_since(&mut self, cut_ns: u64) {
         let k = self.changes.partition_point(|c| c.time_ns < cut_ns);
-        self.changes.drain(..k);
+        if k > 0 {
+            Arc::make_mut(&mut self.changes).drain(..k);
+        }
     }
 
     /// Очистка истории: действующие состояния и настройки — факты о
     /// производителе, остаются; журнал и счётчики фильтра обнуляются.
     pub(super) fn clear_history(&mut self) {
-        self.changes.clear();
+        self.changes = Arc::default();
         self.filtered.clear();
         self.filtered_total = FilteredZones::default();
     }

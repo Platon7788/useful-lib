@@ -7,7 +7,6 @@
 //! глубине, а её старые дети уходят (их время уже сложено в `child_ns`
 //! родителя, так что self-время родителя не портится).
 
-use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -15,7 +14,7 @@ use crate::format::{Level, ZoneValue};
 use crate::location::LocationId;
 
 use super::TimeRange;
-use super::chunked::{ChunkedVec, Zones};
+use super::chunked::{ChunkSlice, ChunkedVec, Spine, Zones};
 use super::lod::{Lod, Run};
 
 /// Конец открытой зоны.
@@ -146,11 +145,115 @@ impl Zone {
     }
 }
 
-/// Отрезок текста в арене дорожки.
+/// Отрезок текста в арене дорожки: `off` — страница (старшие биты) и
+/// начало в ней (младшие [`PAGE_BITS`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TextSpan {
     pub off: u32,
     pub len: u32,
+}
+
+/// Байт на страницу арены текста (степень двойки): начало отрезка — в
+/// младших битах `TextSpan::off`, номер страницы — в старших.
+const PAGE_BITS: u32 = 12;
+const PAGE: usize = 1 << PAGE_BITS;
+/// Страниц в адресном пространстве `u32` (4 ГиБ / 4 КиБ).
+const MAX_PAGES: usize = 1 << (32 - PAGE_BITS);
+
+/// Страничная арена текста дорожки: закрытые страницы — `Arc<str>` в
+/// персистентной очереди ([`Spine`]: клон — одна ссылка, закрытие
+/// страницы после снимка копирует только узлы пути, а не весь список),
+/// открытая — до 4 КиБ, её копирует клон. Отрезок не пересекает страницу;
+/// текст длиннее страницы получает свою. Страниц — не больше
+/// [`MAX_PAGES`] (адреса `u32`): дальше текст пропадает до уплотнения.
+#[derive(Clone, Debug)]
+pub(crate) struct TextArena {
+    pages: Spine<Arc<str>>,
+    open: String,
+    /// Байт в закрытых страницах.
+    sealed: usize,
+    /// Предел страниц ([`MAX_PAGES`]; тесты ставят меньше).
+    max_pages: usize,
+}
+
+impl Default for TextArena {
+    fn default() -> Self {
+        Self {
+            pages: Spine::default(),
+            open: String::new(),
+            sealed: 0,
+            max_pages: MAX_PAGES,
+        }
+    }
+}
+
+impl TextArena {
+    /// Арена с пределом `max_pages` страниц (исчерпание адресов в тестах).
+    #[cfg(test)]
+    pub(crate) fn with_max_pages(max_pages: usize) -> Self {
+        Self {
+            max_pages: max_pages.min(MAX_PAGES),
+            ..Self::default()
+        }
+    }
+
+    /// Всего байт (живых и мёртвых).
+    pub(crate) fn len(&self) -> usize {
+        self.sealed + self.open.len()
+    }
+
+    pub(crate) fn push(&mut self, text: &str) -> TextSpan {
+        const NONE: TextSpan = TextSpan { off: 0, len: 0 };
+        let Ok(len) = u32::try_from(text.len()) else {
+            // Больше 4 ГиБ — пусть лучше текст пропадёт, чем паника.
+            return NONE;
+        };
+        // Не помещается — или страница заполнена ровно до конца: начало
+        // `PAGE` не влезло бы в младшие биты `off` (указало бы на
+        // следующую страницу).
+        if !self.open.is_empty() && (self.open.len() + text.len() > PAGE || self.open.len() >= PAGE)
+        {
+            self.seal();
+        }
+        let page = self.pages.len();
+        if page >= self.max_pages {
+            // Адреса страниц кончились (4 ГиБ) — до уплотнения без текста.
+            return NONE;
+        }
+        let start = self.open.len();
+        let off = u32::try_from((page << PAGE_BITS) | start).unwrap_or(0);
+        if self.open.capacity() == 0 {
+            self.open.reserve(PAGE.min(text.len().max(64)));
+        }
+        self.open.push_str(text);
+        if text.len() > PAGE {
+            // Длинный текст — своя страница.
+            self.seal();
+        }
+        TextSpan { off, len }
+    }
+
+    fn seal(&mut self) {
+        let page: Arc<str> = Arc::from(self.open.as_str());
+        self.sealed += page.len();
+        self.open.clear();
+        self.pages.push_back(page);
+    }
+
+    pub(crate) fn get(&self, span: TextSpan) -> Option<&str> {
+        let page = (span.off >> PAGE_BITS) as usize;
+        let start = span.off as usize & (PAGE - 1);
+        let text = match self.pages.get(page) {
+            Some(p) => &**p,
+            None if page == self.pages.len() => self.open.as_str(),
+            None => return None,
+        };
+        text.get(start..start + span.len as usize)
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.sealed + self.open.capacity() + self.pages.heap_bytes()
+    }
 }
 
 /// Текст, число и цвет зоны (`ZoneBeginEx`, `ZoneText/Value/Color`).
@@ -190,11 +293,12 @@ pub(crate) struct DepthSums {
     closed: u64,
     /// Сумма длительностей закрытых зон `[0, closed)`.
     total: u64,
-    /// `chunks[j - chunk_base]` = сумма зон `[0, CHUNK * j)`.
-    chunks: VecDeque<u64>,
+    /// `chunks[j - chunk_base]` = сумма зон `[0, CHUNK * j)`. Под `Arc`:
+    /// растёт раз в 64 зоны, клон дорожки его не копирует.
+    chunks: Arc<ChunkedVec<u64>>,
     chunk_base: u64,
     /// LOD-пирамида (слитые участки по уровням).
-    lod: Lod,
+    pub(crate) lod: Lod,
 }
 
 impl Default for DepthSums {
@@ -203,7 +307,7 @@ impl Default for DepthSums {
             base: 0,
             closed: 0,
             total: 0,
-            chunks: VecDeque::from([0]),
+            chunks: Arc::new(std::iter::once(0).collect()),
             chunk_base: 0,
             lod: Lod::default(),
         }
@@ -211,14 +315,32 @@ impl Default for DepthSums {
 }
 
 impl DepthSums {
-    pub(crate) fn on_close(&mut self, start_ns: u64, end_ns: u64) {
+    /// Закрылась следующая по порядку зона глубины; `zones` — зоны
+    /// глубины (нужны, только если уровень LOD включается заново).
+    #[inline]
+    pub(crate) fn on_close(&mut self, start_ns: u64, end_ns: u64, zones: Zones<'_>) {
         let duration = end_ns.saturating_sub(start_ns);
-        self.lod.on_close(start_ns, end_ns);
+        if self.lod.on_close(start_ns, end_ns) {
+            self.rebuild_lod(zones);
+        }
         self.total = self.total.saturating_add(duration);
         self.closed += 1;
         if self.closed.is_multiple_of(CHUNK) {
-            self.chunks.push_back(self.total);
+            Arc::make_mut(&mut self.chunks).push(self.total);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rebuild_lod(&mut self, zones: Zones<'_>) {
+        // Закрытые зоны — все, кроме, может быть, последней (открытой);
+        // пересборка сама останавливается на растущем участке.
+        self.lod.rebuild(
+            zones
+                .iter()
+                .take_while(|z| !z.is_open())
+                .map(|z| (z.start_ns, z.end_ns)),
+        );
     }
 
     /// Удалены первые `k` зон; `first_start` — начало новой первой.
@@ -226,15 +348,18 @@ impl DepthSums {
         self.base += k as u64;
         self.lod.on_drain(self.base, first_start);
         let keep_from = self.base / CHUNK;
-        while self.chunk_base < keep_from && self.chunks.len() > 1 {
-            self.chunks.pop_front();
-            self.chunk_base += 1;
+        let n = keep_from
+            .saturating_sub(self.chunk_base)
+            .min(self.chunks.len().saturating_sub(1) as u64);
+        if n > 0 {
+            Arc::make_mut(&mut self.chunks).drain_front(n as usize);
+            self.chunk_base += n;
         }
     }
 
     /// Память `(префиксные суммы, LOD-пирамида)`, байт.
     pub(crate) fn heap_bytes(&self) -> (usize, usize) {
-        (self.chunks.capacity() * 8, self.lod.heap_bytes())
+        (self.chunks.heap_bytes(), self.lod.heap_bytes())
     }
 
     fn chunk(&self, j: u64) -> Option<u64> {
@@ -286,7 +411,13 @@ pub struct LodRun {
 }
 
 /// Дорожка одного потока ОС.
-#[derive(Clone, Debug)]
+///
+/// Клон дешёв: зоны, узлы, суммы, пирамида, сообщения, приписки и текст —
+/// в кусочных хранилищах с общими `Arc`-кусками (очереди кусков и страниц
+/// — персистентные, `O(1)`), копируются только открытые части (≤ 64
+/// элементов на хранилище, ≤ 4 КиБ текста) и счётчики активных колсайтов
+/// (`O(глубины)`).
+#[derive(Clone, Debug, Default)]
 pub struct Lane {
     pub(crate) thread_id: u32,
     pub(crate) name: Arc<str>,
@@ -299,13 +430,18 @@ pub struct Lane {
     pub(crate) open: usize,
     /// Ожидаемый `seq` следующего блока (обнаружение потерь транспорта).
     pub(crate) next_seq: Option<u64>,
-    pub(crate) messages: Vec<MessageEvent>,
-    pub(crate) extras: Vec<ZoneExtra>,
-    pub(crate) text: String,
+    pub(crate) messages: ChunkedVec<MessageEvent>,
+    pub(crate) extras: ChunkedVec<ZoneExtra>,
+    pub(crate) text: TextArena,
     /// Байт текста, на которые никто не ссылается (после удаления).
     pub(crate) dead_text: usize,
-    /// Активные вхождения колсайта (для рекурсии), индекс — `LocationId::index`.
-    pub(crate) active: Vec<u16>,
+    /// Записей `extras`, на которые никто не ссылается (зоны удалены).
+    pub(crate) dead_extras: usize,
+    /// Активные вхождения колсайтов (для рекурсии): редкий список пар
+    /// «колсайт — вхождений», а не плотный массив по всем колсайтам — клон
+    /// дорожки (первое изменение после снимка) копирует `O(глубины)`, а не
+    /// десятки тысяч счётчиков.
+    pub(crate) active: Vec<(u32, u16)>,
     pub(crate) last_ns: u64,
     pub(crate) exited: bool,
     pub(crate) dropped: u64,
@@ -319,22 +455,7 @@ impl Lane {
         Self {
             thread_id,
             name,
-            depths: Vec::new(),
-            nodes: Vec::new(),
-            sums: Vec::new(),
-            open: 0,
-            next_seq: None,
-            messages: Vec::new(),
-            extras: Vec::new(),
-            text: String::new(),
-            dead_text: 0,
-            active: Vec::new(),
-            last_ns: 0,
-            exited: false,
-            dropped: 0,
-            zone_count: 0,
-            max_depth_seen: 0,
-            os_tid: 0,
+            ..Self::default()
         }
     }
 
@@ -494,12 +615,14 @@ impl Lane {
         max_merged_ns: u64,
     ) -> Option<impl Iterator<Item = LodRun> + '_> {
         let sums = self.sums.get(depth)?;
-        let (runs, cur) = sums.lod.level_for(max_merged_ns)?;
+        let lod = &sums.lod;
+        let (runs, cur) = lod.level_for(max_merged_ns)?;
         let base = sums.base;
         let from = runs.partition_point(|r| r.end_ns <= range.start_ns);
         Some(
-            runs.range(from..)
-                .copied()
+            runs.tail(from)
+                .iter()
+                .map(move |&r| lod.trim(r))
                 .chain(cur.filter(|r| r.end_ns > range.start_ns))
                 .take_while(move |r| r.start_ns < range.end_ns)
                 .filter(|r| r.count > 0)
@@ -568,25 +691,23 @@ impl Lane {
     }
 
     fn span_text(&self, span: TextSpan) -> Option<&str> {
-        let start = span.off as usize;
-        self.text.get(start..start + span.len as usize)
+        self.text.get(span)
     }
 
-    /// Все сообщения дорожки по времени.
+    /// Все сообщения дорожки по времени (вид на кусочное хранилище).
     #[inline]
     #[must_use]
-    pub fn messages(&self) -> &[MessageEvent] {
-        &self.messages
+    pub fn messages(&self) -> ChunkSlice<'_, MessageEvent> {
+        self.messages.view()
     }
 
     /// Сообщения в окне.
     #[must_use]
-    pub fn messages_in(&self, range: TimeRange) -> &[MessageEvent] {
-        let from = self
-            .messages
-            .partition_point(|m| m.time_ns < range.start_ns);
-        let to = from + self.messages[from..].partition_point(|m| m.time_ns < range.end_ns);
-        &self.messages[from..to]
+    pub fn messages_in(&self, range: TimeRange) -> ChunkSlice<'_, MessageEvent> {
+        let all = self.messages.view();
+        let from = all.partition_point(|m| m.time_ns < range.start_ns);
+        let to = from + all.tail(from).partition_point(|m| m.time_ns < range.end_ns);
+        all.slice(from..to)
     }
 
     /// Открытые сейчас зоны, от внешней к внутренней.
@@ -620,14 +741,7 @@ impl Lane {
     }
 
     pub(crate) fn push_text(&mut self, text: &str) -> TextSpan {
-        let off = u32::try_from(self.text.len()).unwrap_or(u32::MAX);
-        let len = u32::try_from(text.len()).unwrap_or(0);
-        if off == u32::MAX || off.checked_add(len).is_none() {
-            // Арена 4 ГиБ — пусть лучше текст пропадёт, чем паника.
-            return TextSpan { off: 0, len: 0 };
-        }
-        self.text.push_str(text);
-        TextSpan { off, len }
+        self.text.push(text)
     }
 
     /// Доп. данные зоны `depth` (последней на глубине), создаются по
@@ -642,7 +756,7 @@ impl Lane {
                 zone.set_extra_index(Some(i));
                 if zone.extra_index() != Some(i) {
                     // Больше 2^29 доп. записей — без паники молча теряем.
-                    self.extras.pop();
+                    self.extras.truncate(i);
                     return None;
                 }
                 i
@@ -672,57 +786,75 @@ impl Lane {
         }
     }
 
-    /// Пересобрать арену, если мёртвого текста больше живого.
+    /// Пересобрать приписки (`extras`) и арену текста, если мёртвых
+    /// больше живых: мёртвого текста (удалённые зоны и сообщения,
+    /// перезаписанный текст) или мёртвых записей `extras` (удалённые
+    /// зоны с текстом, числом или цветом).
+    ///
+    /// Зоны переписываются (новый индекс приписки) только в кусках, где
+    /// есть зоны с приписками: остальные куски остаются общими с
+    /// опубликованными снимками — без копии всей дорожки.
     pub(crate) fn maybe_compact_text(&mut self) {
-        if self.dead_text < 4096 || self.dead_text * 2 < self.text.len() {
+        let text_waste = self.dead_text >= 4096 && self.dead_text * 2 >= self.text.len();
+        let extras_waste = self.dead_extras >= 1024 && self.dead_extras * 2 >= self.extras.len();
+        if !(text_waste || extras_waste) {
             return;
         }
-        let mut text = String::with_capacity(self.text.len() - self.dead_text);
-        let mut extras = Vec::with_capacity(self.extras.len() / 2);
+        let mut text = TextArena::default();
+        let mut extras = ChunkedVec::default();
+        let old_text = &self.text;
+        let old_extras = &self.extras;
         for zones in &mut self.depths {
-            for zone in zones.iter_mut() {
-                if let Some(index) = zone.extra_index() {
-                    let mut extra = self.extras.get(index).copied().unwrap_or_default();
+            zones.update_where(
+                |zone| zone.extra_index().is_some(),
+                |zone| {
+                    let index = zone.extra_index().unwrap_or(usize::MAX);
+                    let mut extra = old_extras.get(index).copied().unwrap_or_default();
                     if let Some(span) = extra.text {
-                        let start = span.off as usize;
-                        let piece = self
-                            .text
-                            .get(start..start + span.len as usize)
-                            .unwrap_or("");
-                        let off = u32::try_from(text.len()).unwrap_or(u32::MAX);
-                        text.push_str(piece);
-                        extra.text = Some(TextSpan { off, len: span.len });
+                        extra.text = Some(text.push(old_text.get(span).unwrap_or("")));
                     }
                     extras.push(extra);
                     zone.set_extra_index(Some(extras.len() - 1));
-                }
-            }
+                },
+            );
         }
-        for message in &mut self.messages {
-            let start = message.text.off as usize;
-            let piece = self
-                .text
-                .get(start..start + message.text.len as usize)
-                .unwrap_or("");
-            let off = u32::try_from(text.len()).unwrap_or(u32::MAX);
-            text.push_str(piece);
-            message.text.off = off;
-        }
+        let messages = self
+            .messages
+            .view()
+            .iter()
+            .map(|m| MessageEvent {
+                text: text.push(old_text.get(m.text).unwrap_or("")),
+                ..*m
+            })
+            .collect();
+        self.messages = messages;
         self.text = text;
         self.extras = extras;
         self.dead_text = 0;
+        self.dead_extras = 0;
     }
 
+    /// Счётчик активных вхождений колсайта (создаётся по требованию).
+    ///
+    /// Поиск — с конца: открывается и закрывается обычно самый недавний.
+    /// Нулевые счётчики выбрасываются при добавлении нового, поэтому
+    /// список не длиннее удвоенного числа одновременно активных колсайтов
+    /// (≤ 2 × глубины).
     pub(crate) fn active_slot(&mut self, location: LocationId) -> Option<&mut u16> {
         let index = location.index()?;
         if index >= super::MAX_CALLSITE_INDEX {
             return None;
         }
-        if index >= self.active.len() {
-            // Колсайтов бывают десятки тысяч; растём с запасом.
-            self.active.resize((index + 1).next_power_of_two(), 0);
-        }
-        self.active.get_mut(index)
+        let key = u32::try_from(index).ok()?;
+        let at = match self.active.iter().rposition(|&(k, _)| k == key) {
+            Some(at) => at,
+            None => {
+                self.active.retain(|&(_, n)| n > 0);
+                self.active.push((key, 0));
+                self.active.len() - 1
+            }
+        };
+        self.active.get_mut(at).map(|(_, n)| n)
     }
 
     /// Оценка занятой кучи, байт (по ёмкостям): зоны, индексы (узлы
@@ -738,16 +870,14 @@ impl Lane {
         let mut index = self.nodes.capacity() * size_of::<ChunkedVec<u32>>()
             + self.nodes.iter().map(ChunkedVec::heap_bytes).sum::<usize>()
             + self.sums.capacity() * size_of::<DepthSums>()
-            + self.active.capacity() * 2;
+            + self.active.capacity() * std::mem::size_of::<(u32, u16)>();
         let mut lod = 0;
         for s in &self.sums {
             let (sums, pyramid) = s.heap_bytes();
             index += sums;
             lod += pyramid;
         }
-        let text = self.text.capacity()
-            + self.extras.capacity() * size_of::<ZoneExtra>()
-            + self.messages.capacity() * size_of::<MessageEvent>();
+        let text = self.text.heap_bytes() + self.extras.heap_bytes() + self.messages.heap_bytes();
         (zones, index, lod, text)
     }
 
@@ -775,7 +905,7 @@ mod tests {
             z.end_ns = t + i % 7 + 1;
             t = z.end_ns + 3;
             lane.depths[0].push(z);
-            lane.sums[0].on_close(z.start_ns, z.end_ns);
+            lane.sums[0].on_close(z.start_ns, z.end_ns, lane.depths[0].view());
         }
         let naive = |lane: &Lane, a: usize, b: usize| -> u64 {
             lane.zones(0)
@@ -820,6 +950,38 @@ mod tests {
     }
 
     #[test]
+    fn compaction_copies_only_chunks_with_extras() {
+        let mut lane = Lane::new(1, Arc::from("t"));
+        lane.ensure_depth(0);
+        // 8 кусков зон по 1024; приписки — у зон одного куска.
+        for i in 0..1024 * 8u64 {
+            let mut z = Zone::new(i * 10, LocationId::from_raw(1));
+            z.end_ns = i * 10 + 5;
+            lane.depths[0].push(z);
+            if (3_000..3_010).contains(&i) {
+                let span = lane.push_text("приписка");
+                lane.extra_mut(0).unwrap().text = Some(span);
+            }
+        }
+        // Как после удержания: мёртвых приписок больше живых.
+        lane.dead_extras = 5_000;
+        lane.dead_text = 1 << 20;
+        let snap = lane.clone();
+        lane.maybe_compact_text();
+        assert_eq!(
+            lane.depths[0].shared_chunks(&snap.depths[0]),
+            lane.depths[0].full_chunks() - 1,
+            "скопирован только кусок с приписками"
+        );
+        assert_eq!(lane.extras.len(), 10);
+        assert_eq!(lane.dead_extras, 0);
+        let zones = lane.zones(0);
+        assert_eq!(lane.arg(&zones[3_005]), Some("приписка"));
+        assert_eq!(lane.arg(&zones[3_010]), None);
+        assert_eq!(snap.arg(&snap.zones(0)[3_005]), Some("приписка"));
+    }
+
+    #[test]
     fn skip_until_matches_naive_across_drains_and_open_tail() {
         let naive = |lane: &Lane, from: usize, t: u64| -> usize {
             let z = lane.zones(0);
@@ -842,7 +1004,7 @@ mod tests {
             z.end_ns = *t + len;
             *t = z.end_ns + gap;
             lane.depths[0].push(z);
-            lane.sums[0].on_close(z.start_ns, z.end_ns);
+            lane.sums[0].on_close(z.start_ns, z.end_ns, lane.depths[0].view());
         };
         for _ in 0..2_000 {
             let (len, gap) = (next() % 50, next() % 3);
@@ -898,5 +1060,98 @@ mod tests {
         lane.depths[0].drain_front(k);
         lane.sums[0].on_drain(k, None);
         assert_eq!(lane.skip_until(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn text_arena_page_boundaries() {
+        let mut a = TextArena::default();
+        // Пустой текст в пустой арене.
+        let e = a.push("");
+        assert_eq!(a.get(e), Some(""));
+        // Страница заполнена ровно до конца (4000 + 96 = 4096).
+        let x = "x".repeat(4000);
+        let y = "y".repeat(96);
+        let sx = a.push(&x);
+        let sy = a.push(&y);
+        assert_eq!(a.get(sx), Some(x.as_str()));
+        assert_eq!(a.get(sy), Some(y.as_str()));
+        assert_eq!(sy.off >> PAGE_BITS, 0, "та же страница");
+        // Пустой текст после полной страницы — не смещение за её конец.
+        let e = a.push("");
+        assert_eq!(a.get(e), Some(""), "пустой после полной страницы");
+        assert_eq!(e.off >> PAGE_BITS, 1, "новая страница");
+        let z = a.push("z");
+        assert_eq!(a.get(z), Some("z"));
+        // Ровно страница в пустой открытой части, затем пустой и обычный.
+        let mut b = TextArena::default();
+        let page = "p".repeat(PAGE);
+        let sp = b.push(&page);
+        assert_eq!(b.get(sp), Some(page.as_str()));
+        let e = b.push("");
+        assert_eq!(b.get(e), Some(""));
+        let q = b.push("q");
+        assert_eq!(b.get(q), Some("q"));
+        assert_eq!(b.get(sp), Some(page.as_str()), "прежний текст цел");
+        // Длиннее страницы — своя страница, соседи целы.
+        let long = "L".repeat(PAGE + 123);
+        let sl = b.push(&long);
+        let after = b.push("после");
+        assert_eq!(b.get(sl), Some(long.as_str()));
+        assert_eq!(b.get(after), Some("после"));
+        assert_eq!(b.get(q), Some("q"));
+        assert_eq!(b.len(), PAGE + 1 + PAGE + 123 + "после".len());
+    }
+
+    #[test]
+    fn text_arena_exhausted_pages_drop_text_without_panic() {
+        let mut a = TextArena::with_max_pages(2);
+        let big = "b".repeat(PAGE);
+        let s0 = a.push(&big);
+        let s1 = a.push(&big);
+        // Третья страница за пределом: текст пропадает, паники нет.
+        let lost = a.push("не влезло");
+        assert_eq!(lost.len, 0);
+        assert_eq!(a.get(lost).unwrap_or(""), "");
+        assert_eq!(a.get(s0), Some(big.as_str()));
+        assert_eq!(a.get(s1), Some(big.as_str()));
+        let lost_long = a.push(&"c".repeat(PAGE * 2));
+        assert_eq!(lost_long.len, 0);
+    }
+
+    #[test]
+    fn text_arena_clone_shares_sealed_pages() {
+        let mut a = TextArena::default();
+        let spans: Vec<_> = (0..50)
+            .map(|i| a.push(&format!("{i}:{}", "t".repeat(1000))))
+            .collect();
+        let snap = a.clone();
+        assert!(a.pages.same_root(&snap.pages), "клон не копирует страницы");
+        for i in 0..50 {
+            a.push(&format!("новое {i} {}", "n".repeat(1000)));
+        }
+        for (i, span) in spans.iter().enumerate() {
+            let want = format!("{i}:{}", "t".repeat(1000));
+            assert_eq!(snap.get(*span), Some(want.as_str()));
+            assert_eq!(a.get(*span), Some(want.as_str()));
+        }
+    }
+
+    #[test]
+    fn active_set_stays_small_and_counts_recursion() {
+        let mut lane = Lane::new(1, Arc::from("t"));
+        let id = |i: u32| LocationId::from_raw(i);
+        // Тысячи колсайтов по очереди: список не растёт.
+        for i in 1..5_000 {
+            *lane.active_slot(id(i)).unwrap() += 1;
+            *lane.active_slot(id(i)).unwrap() -= 1;
+        }
+        assert!(lane.active.len() <= 2, "{}", lane.active.len());
+        // Рекурсия: счётчик одного колсайта.
+        for _ in 0..3 {
+            *lane.active_slot(id(7)).unwrap() += 1;
+        }
+        *lane.active_slot(id(8)).unwrap() += 1;
+        assert_eq!(*lane.active_slot(id(7)).unwrap(), 3);
+        assert_eq!(*lane.active_slot(id(8)).unwrap(), 1);
     }
 }

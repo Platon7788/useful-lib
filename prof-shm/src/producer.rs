@@ -3,40 +3,72 @@
 //! Синк профайлера копит wire-блоки в **истории** (последние
 //! `history_bytes`, по умолчанию 32 МиБ — поздний вьюер видит недавнее
 //! прошлое) и, пока вьюер подключён, в очереди отправки (не больше
-//! `backlog_bytes`; переполнение выбрасывает старейшие блоки — вьюер видит
-//! разрыв `seq` блока и честно закрывает оборванные зоны).
+//! `backlog_bytes`; переполнение выбрасывает старейшие блоки потоков —
+//! вьюер видит разрыв `seq` блока и честно закрывает оборванные зоны;
+//! блоки системного потока с определениями не выбрасываются, а если
+//! пришлось — перед следующими данными заново уходят все определения).
 //!
 //! Поток `prof-shm` — только по событиям:
-//! - нет вьюера — спит на маяке лобби (`xshm::Beacon`) и своём сигнале
-//!   остановки: ни одного пробуждения, ни одной попытки подключения;
+//! - нет вьюера — спит на маяке лобби (`xshm::Beacon`) и своём безымянном
+//!   сигнале остановки: ни одного пробуждения, ни одной попытки
+//!   подключения;
 //! - вьюер появился — подключается, шлёт `HELLO` (заголовок потока),
-//!   `DEFS` (все определения — из таблиц последнего слива), историю
-//!   (`DATA` с [`FLAG_BACKLOG`](crate::proto::FLAG_BACKLOG)),
-//!   `BACKLOG_END`, дальше — живые блоки: спит на условной переменной,
-//!   будит слив профайлера;
+//!   `DEFS` (все определения — из таблиц последнего слива, блоками
+//!   ≤ 60 КиБ), историю (`DATA` с
+//!   [`FLAG_BACKLOG`](crate::proto::FLAG_BACKLOG)), `BACKLOG_END`, дальше —
+//!   живые блоки: спит на условной переменной, будит слив профайлера;
 //! - отправка — только `try_send` (без перезаписи непрочитанного); очередь
-//!   xshm полна — единственное место с коротким отступом (1 мс): у
-//!   очереди нет события «освободилось место»;
+//!   xshm полна — сон до события «вьюер освободил место»
+//!   (`DispatchClientHandler::on_space_available`), без опроса;
 //! - вьюер ушёл или умер (xshm замечает смерть за 1–4 мс) — снова сон на
-//!   маяке, история продолжает копиться.
+//!   маяке, история продолжает копиться. Вьюер упал, не сбросив маяк, —
+//!   лобби нет: продюсер сам сбрасывает маяк, перепроверяет лобби и спит
+//!   до нового взвода;
+//! - вьюер отказал (`BYE` с причиной: чужая ревизия протокола, сессию
+//!   закрыли во вьюере, ошибка) — сон до конца поколения этого вьюера (его
+//!   маяк поколения или смерть процесса; процесс не наблюдается — не
+//!   дольше [`BACKOFF_MAX`]), к нему же не переподключается;
+//! - любая другая ошибка — экспоненциальный отступ (100 мс … 30 с),
+//!   прерываемый остановкой; мгновенных переподключений нет.
 //!
 //! Команды вьюера ([`Control`](crate::proto::Control)) применяются к
-//! профайлеру сразу, в потоке xshm.
+//! профайлеру сразу, в потоке xshm; id колсайта проверяется по таблице
+//! последнего слива.
+//!
+//! **Память продюсера** (верхняя граница): история `history_bytes` +
+//! очередь отправки `backlog_bytes` + порция в полёте ≤ 1 МиБ + очередь
+//! xshm ≤ 64 сообщения × 64 КиБ = 4 МиБ + кольца канала 2 × 2 МиБ
+//! (разделяемая память). Блок, лежащий и в истории, и в очереди, хранится
+//! один раз.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use prof_core::format::{BlockWriter, PlotDef, StreamInfo};
+use prof_core::format::{BlockWriter, MAX_BLOCK_BYTES, PlotDef};
 use prof_core::{Location, LocationId, Profiler, Sink, SinkId, Snapshot, ThreadDef};
 use xshm::{
     Beacon, ClientRegistration, DisconnectReason, DispatchClient, DispatchClientHandler,
-    DispatchClientOptions, MAX_MESSAGE_SIZE, ShmError,
+    DispatchClientOptions, ProcessExit, ShmError, Waitable,
 };
 
-use crate::proto::{self, Control, Header};
+use crate::proto::{self, Bye, ByeReason, Control, Header};
+
+/// Порция истории / очереди за один проход потока передачи.
+const CHUNK_BYTES: usize = 1 << 20;
+/// Очередь xshm (сообщений ≤ 64 КиБ): вдвое больше кольца канала (2 МиБ).
+const MAX_SEND_QUEUE: usize = 64;
+/// Сколько ждать подъёма выделенного канала после регистрации.
+const CHANNEL_UP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Отступ после ошибки: от…
+const BACKOFF_MIN: Duration = Duration::from_millis(100);
+/// …до.
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Сессия не короче этого — отступ сбрасывается к минимуму.
+const STABLE_SESSION: Duration = Duration::from_secs(5);
 
 /// Настройки продюсера.
 #[derive(Clone, Debug)]
@@ -81,7 +113,8 @@ pub struct ShmStats {
     pub sent_messages: u64,
     /// Отправлено байт (с заголовками).
     pub sent_bytes: u64,
-    /// Блоков выброшено из переполненной очереди отправки.
+    /// Блоков потеряно: вытеснены из переполненной очереди отправки, из
+    /// истории до отправки позднему вьюеру, или не влезли в сообщение.
     pub dropped_blocks: u64,
     /// Байт в истории.
     pub history_bytes: usize,
@@ -89,40 +122,105 @@ pub struct ShmStats {
     pub backpressure_waits: u64,
     /// Команд вьюера применено.
     pub controls: u64,
+    /// Команд вьюера отвергнуто (неизвестный колсайт, битый payload).
+    pub rejected_controls: u64,
+    /// Неудачных попыток (подключение, канал, ошибка передачи) — после
+    /// каждой отступ; последняя ошибка — [`ShmProducer::last_error`].
+    pub failures: u64,
+    /// Отказов вьюера (`BYE` с причиной) — после каждого сон до конца
+    /// поколения этого вьюера.
+    pub rejections: u64,
+    /// Поток передачи остановлен ошибкой ожидания ОС (см.
+    /// [`ShmProducer::last_error`]); передачи больше не будет.
+    pub halted: bool,
 }
 
 /// Таблицы определений последнего слива.
 #[derive(Clone)]
 struct Tables {
-    info: Arc<StreamInfo>,
     locations: Arc<[Location]>,
     threads: Arc<[ThreadDef]>,
     plots: Arc<[(LocationId, PlotDef)]>,
 }
 
+/// Wire-блок в истории / очереди отправки.
+#[derive(Clone)]
+struct Block {
+    /// Сквозной номер (порядок; граница истории при подключении).
+    id: u64,
+    /// Блок системного потока (определения).
+    system: bool,
+    bytes: Arc<[u8]>,
+}
+
 #[derive(Default)]
 struct Queue {
-    history: VecDeque<Arc<[u8]>>,
+    history: VecDeque<Block>,
     history_bytes: usize,
-    pending: VecDeque<Arc<[u8]>>,
+    next_id: u64,
+    pending: VecDeque<Block>,
     pending_bytes: usize,
+    /// Из очереди выброшен системный блок — перед следующими данными снова
+    /// отправить все определения.
+    resend_defs: bool,
     tables: Option<Tables>,
     /// Идёт передача вьюеру: новые блоки — и в очередь отправки.
     streaming: bool,
     /// Канал поднят (событие xshm `on_connect`).
     channel_up: bool,
-    /// Канал разорван.
+    /// Канал разорван (или вьюер прислал `BYE`).
     disconnected: bool,
+    /// `BYE` вьюера в этом подключении.
+    bye: Option<Bye>,
+    /// Счётчик событий «вьюер освободил место» (ожидание `QueueFull`).
+    space_epoch: u64,
+    /// Остановка (пишется под этим мьютексом — без потерянных пробуждений).
+    stop: bool,
+}
+
+impl Queue {
+    /// Уложить очередь отправки в `limit` байт: сначала выбрасываются
+    /// старейшие блоки потоков (вьюер увидит разрыв `seq`), системные — только
+    /// если одних их больше лимита (тогда определения уйдут заново).
+    /// Возвращает число выброшенных блоков.
+    fn trim_pending(&mut self, limit: usize) -> u64 {
+        if self.pending_bytes <= limit {
+            return 0;
+        }
+        let mut excess = self.pending_bytes - limit;
+        let (mut dropped, mut freed) = (0u64, 0usize);
+        self.pending.retain(|b| {
+            if excess == 0 || b.system {
+                return true;
+            }
+            excess = excess.saturating_sub(b.bytes.len());
+            freed += b.bytes.len();
+            dropped += 1;
+            false
+        });
+        self.pending_bytes -= freed;
+        while self.pending_bytes > limit {
+            let Some(old) = self.pending.pop_front() else {
+                break;
+            };
+            self.pending_bytes -= old.bytes.len();
+            dropped += 1;
+            self.resend_defs |= old.system;
+        }
+        dropped
+    }
 }
 
 struct State {
     config: ShmConfig,
     queue: Mutex<Queue>,
     cv: Condvar,
-    stop: AtomicBool,
+    /// Безымянный сигнал остановки (рядом с маяком лобби в `wait_any`).
     stop_beacon: Beacon,
     stats: Mutex<ShmStats>,
-    seq: AtomicU64,
+    last_error: Mutex<Option<ShmError>>,
+    /// Номер следующего сообщения в подключении.
+    seq: AtomicU32,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -133,6 +231,23 @@ impl State {
     fn wait<'a>(&self, q: MutexGuard<'a, Queue>) -> MutexGuard<'a, Queue> {
         self.cv.wait(q).unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn stopped(&self) -> bool {
+        lock(&self.queue).stop
+    }
+
+    /// Неудачная попытка: счётчик и последняя ошибка.
+    fn record_failure(&self, err: ShmError) {
+        lock(&self.stats).failures += 1;
+        *lock(&self.last_error) = Some(err);
+    }
+
+    /// Ожидание ОС невозможно — поток передачи останавливается (без
+    /// холостого цикла); видно в статистике.
+    fn halt(&self, err: ShmError) {
+        lock(&self.stats).halted = true;
+        *lock(&self.last_error) = Some(err);
+    }
 }
 
 /// Синк: блоки — в историю и (при передаче) в очередь отправки.
@@ -141,42 +256,42 @@ struct ShmSink(Arc<State>);
 impl Sink for ShmSink {
     fn on_snapshot(&mut self, snap: &Snapshot) {
         let s = &self.0;
+        let keep_history = s.config.history_bytes > 0 && !s.config.on_demand;
         let mut q = lock(&s.queue);
         q.tables = Some(Tables {
-            info: Arc::clone(&snap.info),
             locations: Arc::clone(&snap.locations),
             threads: Arc::clone(&snap.threads),
             plots: Arc::clone(&snap.plots),
         });
-        let mut dropped = 0u64;
         for b in &snap.blocks {
-            let block: Arc<[u8]> = Arc::from(&b.bytes[..]);
-            if s.config.history_bytes > 0 && !s.config.on_demand {
-                q.history_bytes += block.len();
-                q.history.push_back(Arc::clone(&block));
+            let block = Block {
+                id: q.next_id,
+                system: b.stream_id == 0,
+                bytes: Arc::from(&b.bytes[..]),
+            };
+            q.next_id += 1;
+            if keep_history {
+                q.history_bytes += block.bytes.len();
+                q.history.push_back(block.clone());
                 while q.history_bytes > s.config.history_bytes {
                     match q.history.pop_front() {
-                        Some(old) => q.history_bytes -= old.len(),
+                        Some(old) => q.history_bytes -= old.bytes.len(),
                         None => break,
                     }
                 }
             }
             if q.streaming {
-                q.pending_bytes += block.len();
+                q.pending_bytes += block.bytes.len();
                 q.pending.push_back(block);
-                while q.pending_bytes > s.config.backlog_bytes {
-                    match q.pending.pop_front() {
-                        Some(old) => {
-                            q.pending_bytes -= old.len();
-                            dropped += 1;
-                        }
-                        None => break,
-                    }
-                }
             }
         }
+        let dropped = if q.streaming {
+            q.trim_pending(s.config.backlog_bytes)
+        } else {
+            0
+        };
         let history = q.history_bytes;
-        let wake = q.streaming && !q.pending.is_empty();
+        let wake = q.streaming && (!q.pending.is_empty() || q.resend_defs);
         drop(q);
         {
             let mut st = lock(&s.stats);
@@ -189,25 +304,56 @@ impl Sink for ShmSink {
     }
 }
 
-/// Обработчик канала: подключение, разрыв, команды вьюера.
+/// Обработчик канала: подключение, разрыв, место, команды вьюера.
 struct Handler {
     state: Arc<State>,
     profiler: Profiler,
 }
 
-impl DispatchClientHandler for Handler {
-    fn on_connect(&self, _client_id: u32, _channel_name: &str) {
-        lock(&self.state.queue).channel_up = true;
+impl Handler {
+    fn update(&self, f: impl FnOnce(&mut Queue)) {
+        f(&mut lock(&self.state.queue));
         self.state.cv.notify_all();
     }
 
+    /// Команда вьюера: id колсайта — только из таблицы последнего слива
+    /// (иначе чужой или испорченный id раздувал бы таблицы состояний
+    /// профайлера).
+    fn apply(&self, c: Control) -> bool {
+        match c {
+            Control::CallsiteState(id, state) => {
+                let known = lock(&self.state.queue)
+                    .tables
+                    .as_ref()
+                    .map_or(0, |t| t.locations.len());
+                let raw = id.raw() as usize;
+                if raw == 0 || raw > known {
+                    return false;
+                }
+                prof_core::set_callsite_state(id, state);
+            }
+            Control::MinZoneNs(ns) => self.profiler.set_min_zone_ns(ns),
+            Control::Enabled(on) => self.profiler.set_enabled(on),
+        }
+        true
+    }
+}
+
+impl DispatchClientHandler for Handler {
+    fn on_connect(&self, _client_id: u32, _channel_name: &str) {
+        self.update(|q| q.channel_up = true);
+    }
+
     fn on_disconnect(&self) {
-        lock(&self.state.queue).disconnected = true;
-        self.state.cv.notify_all();
+        self.update(|q| q.disconnected = true);
     }
 
     fn on_disconnect_reason(&self, _reason: DisconnectReason) {
         self.on_disconnect();
+    }
+
+    fn on_space_available(&self) {
+        self.update(|q| q.space_epoch = q.space_epoch.wrapping_add(1));
     }
 
     fn on_message(&self, data: &[u8]) {
@@ -216,17 +362,21 @@ impl DispatchClientHandler for Handler {
         };
         match h.ty {
             proto::CONTROL => {
-                let Some(c) = Control::decode(payload) else {
-                    return;
-                };
-                match c {
-                    Control::CallsiteState(id, state) => prof_core::set_callsite_state(id, state),
-                    Control::MinZoneNs(ns) => self.profiler.set_min_zone_ns(ns),
-                    Control::Enabled(on) => self.profiler.set_enabled(on),
+                let applied = Control::decode(payload).is_some_and(|c| self.apply(c));
+                let mut st = lock(&self.state.stats);
+                if applied {
+                    st.controls += 1;
+                } else {
+                    st.rejected_controls += 1;
                 }
-                lock(&self.state.stats).controls += 1;
             }
-            proto::BYE => self.on_disconnect(),
+            proto::BYE => {
+                let bye = Bye::decode(payload);
+                self.update(|q| {
+                    q.bye = Some(bye);
+                    q.disconnected = true;
+                });
+            }
             _ => {}
         }
     }
@@ -249,8 +399,6 @@ impl std::fmt::Debug for ShmProducer {
     }
 }
 
-static NEXT_STOP: AtomicU64 = AtomicU64::new(1);
-
 impl ShmProducer {
     /// Запустить продюсер. Если у профайлера нет фонового коллектора, он
     /// запускается (1 мс): слив будит передачу.
@@ -262,34 +410,38 @@ impl ShmProducer {
         if !profiler.collector_running() {
             let _ = profiler.start_collector(Duration::from_millis(1));
         }
-        let stop_name = format!(
-            "prof.shm.stop.{}.{}",
-            std::process::id(),
-            NEXT_STOP.fetch_add(1, Ordering::Relaxed)
-        );
         let state = Arc::new(State {
             config,
             queue: Mutex::new(Queue::default()),
             cv: Condvar::new(),
-            stop: AtomicBool::new(false),
-            stop_beacon: Beacon::open(&stop_name)?,
+            stop_beacon: Beacon::unnamed()?,
             stats: Mutex::new(ShmStats::default()),
-            seq: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+            seq: AtomicU32::new(0),
         });
         let lobby = Beacon::open(&state.config.lobby)?;
         let sink = Arc::new(Mutex::new(None));
         if !state.config.on_demand {
             *lock(&sink) = Some(profiler.add_sink(Box::new(ShmSink(Arc::clone(&state)))));
         }
-        let thread = {
+        let spawned = {
             let (state, profiler, sink) = (Arc::clone(&state), profiler.clone(), Arc::clone(&sink));
             std::thread::Builder::new()
                 .name("prof-shm".into())
                 .spawn(move || run(&state, &profiler, &sink, &lobby))
-                .map_err(|e| ShmError::WindowsError {
+        };
+        let thread = match spawned {
+            Ok(t) => t,
+            Err(e) => {
+                // Синк без потока передачи копил бы историю впустую.
+                if let Some(id) = lock(&sink).take() {
+                    profiler.remove_sink(id);
+                }
+                return Err(ShmError::WindowsError {
                     code: e.raw_os_error().map_or(u32::MAX, |c| c as u32),
                     context: "spawn prof-shm",
-                })?
+                });
+            }
         };
         Ok(Self {
             state,
@@ -305,6 +457,12 @@ impl ShmProducer {
         *lock(&self.state.stats)
     }
 
+    /// Последняя ошибка передачи (подключение, канал, ожидание ОС).
+    #[must_use]
+    pub fn last_error(&self) -> Option<ShmError> {
+        lock(&self.state.last_error).clone()
+    }
+
     /// Вьюер подключён.
     #[must_use]
     pub fn is_connected(&self) -> bool {
@@ -312,15 +470,17 @@ impl ShmProducer {
     }
 
     /// Остановить (то же делает `Drop`): штатный `BYE` вьюеру, поток
-    /// дожидается.
+    /// дожидается. Отправка истории прерывается сразу.
     pub fn stop(mut self) {
         self.shutdown();
     }
 
     fn shutdown(&mut self) {
-        self.state.stop.store(true, Ordering::Release);
-        let _ = self.state.stop_beacon.raise();
+        // Флаг — под мьютексом очереди: поток передачи проверяет его и
+        // засыпает под тем же мьютексом, пробуждение не теряется.
+        lock(&self.state.queue).stop = true;
         self.state.cv.notify_all();
+        let _ = self.state.stop_beacon.raise();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -336,30 +496,180 @@ impl Drop for ShmProducer {
     }
 }
 
-/// Цикл потока `prof-shm`.
-fn run(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>, lobby: &Beacon) {
-    while !state.stop.load(Ordering::Acquire) {
-        // Ждать вьюер или остановку — без опроса.
-        match Beacon::wait_any(&[lobby, &state.stop_beacon], None) {
-            Ok(Some(0)) => {}
-            _ => break,
-        }
-        if state.stop.load(Ordering::Acquire) {
-            break;
-        }
-        let connected = session(state, profiler, sink);
-        if !connected && !state.stop.load(Ordering::Acquire) {
-            // Маяк взведён, а лобби не отвечает (вьюер упал, не сбросив
-            // маяк): отступ, а не холостой цикл.
-            let _ = Beacon::wait_any(&[&state.stop_beacon], Some(Duration::from_secs(1)));
+/// Экспоненциальный отступ с разбросом ±25 % (продюсеры, разбуженные
+/// одним событием, не бьются в лобби строем).
+struct Backoff {
+    next: Duration,
+}
+
+impl Backoff {
+    const fn new() -> Self {
+        Self { next: BACKOFF_MIN }
+    }
+
+    const fn reset(&mut self) {
+        self.next = BACKOFF_MIN;
+    }
+
+    /// Выждать очередной отступ (прерывается остановкой). `false` — стоп.
+    fn wait(&mut self, state: &State) -> bool {
+        let base = self.next;
+        self.next = (self.next * 2).min(BACKOFF_MAX);
+        let spread = base.as_millis().max(4) as u64 / 2;
+        let jitter = random_u64() % spread;
+        let delay = base - Duration::from_millis(spread / 2) + Duration::from_millis(jitter);
+        match state.stop_beacon.wait(Some(delay)) {
+            Ok(true) => false,
+            Ok(false) => !state.stopped(),
+            Err(err) => {
+                state.halt(err);
+                false
+            }
         }
     }
 }
 
-/// Одно подключение: `true`, если канал поднялся.
-fn session(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>) -> bool {
-    let info = profiler.stream_info_arc();
-    let name = state.config.name.clone().unwrap_or_else(|| {
+/// Случайное число из ОС-энтропии (`RandomState`), без зависимостей.
+fn random_u64() -> u64 {
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.finish()
+}
+
+/// Чем закончилась попытка подключения.
+enum Outcome {
+    /// Остановка продюсера.
+    Stopped,
+    /// Маяк взведён, а лобби нет (вьюер упал, не сбросив маяк).
+    NoLobby,
+    /// Канал закрыт без отказа (вьюер ушёл, умер, разрыв).
+    Ended {
+        /// Сессия была устойчивой: история отправлена, прошло не меньше
+        /// [`STABLE_SESSION`].
+        stable: bool,
+    },
+    /// Ошибка — отступ.
+    Failed(ShmError),
+    /// Вьюер отказал — ждать конца его поколения.
+    Rejected { bye: Bye, server_pid: Option<u32> },
+}
+
+/// Цикл потока `prof-shm`.
+fn run(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>, lobby: &Beacon) {
+    let mut backoff = Backoff::new();
+    let mut skip_wait = false;
+    loop {
+        if !skip_wait {
+            // Ждать вьюер или остановку — без опроса и без таймаута.
+            match Beacon::wait_any(&[&state.stop_beacon, lobby], None) {
+                Ok(Some(1)) => {}
+                Ok(_) => return,
+                Err(err) => return state.halt(err),
+            }
+        }
+        skip_wait = false;
+        if state.stopped() {
+            return;
+        }
+        match session(state, profiler, sink) {
+            Outcome::Stopped => return,
+            Outcome::NoLobby => {
+                // Сбросить маяк за упавшего вьюера и перепроверить: вьюер,
+                // поднявшийся в этот промежуток, взвёл маяк уже после
+                // создания лобби — его видно здесь, иначе разбудит новый
+                // взвод.
+                let _ = lobby.lower();
+                if DispatchClient::lobby_exists(&state.config.lobby) {
+                    // Лобби есть: вернуть маяк (его ждут и другие продюсеры)
+                    // и подключаться сразу.
+                    let _ = lobby.raise();
+                    skip_wait = true;
+                }
+            }
+            Outcome::Ended { stable } => {
+                if stable {
+                    backoff.reset();
+                }
+                // Вьюер ушёл штатно или умер — лобби нет, ждём маяк. Лобби
+                // есть, а канал закрыт без отказа — не переподключаться
+                // мгновенно.
+                if DispatchClient::lobby_exists(&state.config.lobby) && !backoff.wait(state) {
+                    return;
+                }
+            }
+            Outcome::Failed(err) => {
+                state.record_failure(err);
+                if !backoff.wait(state) {
+                    return;
+                }
+            }
+            Outcome::Rejected { bye, server_pid } => {
+                lock(&state.stats).rejections += 1;
+                if !wait_generation_end(state, bye, server_pid, &mut backoff) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Вьюер отказал: спать до конца его поколения (маяк поколения из `BYE`)
+/// или смерти его процесса — без повторных подключений к нему. `false` —
+/// остановка.
+///
+/// Без наблюдаемого процесса вьюера (PID не пришёл, `ProcessExit` не
+/// открылся — нет прав, другая сессия) маяк поколения — единственный
+/// сигнал, а упавший вьюер его уже не взведёт. Тогда ожидание конечное:
+/// не дольше [`BACKOFF_MAX`], после чего — снова к маяку лобби (лобби нет —
+/// там работает алгоритм «упавшего вьюера»; есть — новая попытка, которую
+/// отказавший вьюер отклонит так же). Раньше продюсер в этом случае спал
+/// до `stop()`.
+fn wait_generation_end(
+    state: &State,
+    bye: Bye,
+    server_pid: Option<u32>,
+    backoff: &mut Backoff,
+) -> bool {
+    let end = bye
+        .generation
+        .and_then(|g| Beacon::open(&proto::generation_name(&state.config.lobby, g)).ok());
+    let exit = server_pid.and_then(ProcessExit::open);
+    if end.is_none() && exit.is_none() {
+        // Следить не за чем (вьюер старой версии, нет прав) — отступ.
+        return backoff.wait(state);
+    }
+    // Вьюер уже остановился, пока мы открывали маяк поколения.
+    if !DispatchClient::lobby_exists(&state.config.lobby) {
+        return !state.stopped();
+    }
+    let mut objects: Vec<&dyn Waitable> = vec![&state.stop_beacon];
+    if let Some(end) = &end {
+        objects.push(end);
+    }
+    if let Some(exit) = &exit {
+        objects.push(exit);
+    }
+    // Выход процесса гарантированно сигналится ядром; один маяк поколения —
+    // нет (вьюер мог упасть), поэтому без `exit` — дедлайн.
+    let limit = if exit.is_some() {
+        None
+    } else {
+        Some(BACKOFF_MAX)
+    };
+    match xshm::wait_any(&objects, limit) {
+        Ok(Some(0)) => false,
+        Ok(_) => !state.stopped(),
+        Err(err) => {
+            state.halt(err);
+            false
+        }
+    }
+}
+
+/// Имя приложения в лобби.
+fn app_name(state: &State, profiler: &Profiler) -> String {
+    state.config.name.clone().unwrap_or_else(|| {
+        let info = profiler.stream_info_arc();
         let exe = std::path::Path::new(info.exe_path.as_ref())
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -368,11 +678,16 @@ fn session(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>
             (false, true) => info.app_name.to_string(),
             (true, _) => exe,
         }
-    });
+    })
+}
+
+/// Одно подключение.
+fn session(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>) -> Outcome {
     {
         let mut q = lock(&state.queue);
         q.channel_up = false;
         q.disconnected = false;
+        q.bye = None;
     }
     let handler = Arc::new(Handler {
         state: Arc::clone(state),
@@ -382,24 +697,32 @@ fn session(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>
         lobby_timeout: Duration::from_millis(200),
         response_timeout: Duration::from_secs(1),
         channel_timeout: Duration::from_secs(2),
-        max_send_queue: 512,
+        max_send_queue: MAX_SEND_QUEUE,
         ..DispatchClientOptions::default()
     };
     let registration = ClientRegistration {
         pid: std::process::id(),
         revision: proto::PROTO_REV,
-        name,
+        name: app_name(state, profiler),
     };
-    let Ok(client) = DispatchClient::connect(&state.config.lobby, registration, handler, options)
-    else {
-        return false;
+    let client = match DispatchClient::connect(&state.config.lobby, registration, handler, options)
+    {
+        Ok(client) => client,
+        Err(err) => {
+            return if DispatchClient::lobby_exists(&state.config.lobby) {
+                Outcome::Failed(err)
+            } else {
+                Outcome::NoLobby
+            };
+        }
     };
-    // Канал поднимается асинхронно — ждать события `on_connect`.
+    // Канал поднимается асинхронно — ждать события `on_connect` (дедлайн,
+    // не опрос).
     {
         let mut q = lock(&state.queue);
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while !q.channel_up && !q.disconnected && !state.stop.load(Ordering::Acquire) {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let deadline = Instant::now() + CHANNEL_UP_TIMEOUT;
+        while !q.channel_up && !q.disconnected && !q.stop {
+            let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
@@ -409,92 +732,308 @@ fn session(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        if !q.channel_up {
+        let outcome = if q.stop {
+            Some(Outcome::Stopped)
+        } else if !q.channel_up {
+            Some(Outcome::Failed(if q.disconnected {
+                ShmError::NotConnected
+            } else {
+                ShmError::Timeout
+            }))
+        } else {
+            None
+        };
+        if let Some(outcome) = outcome {
             drop(q);
             client.stop();
-            return false;
+            return outcome;
         }
     }
+    let server_pid = client.server_pid();
+    state.seq.store(0, Ordering::Relaxed);
+    let start = begin_streaming(state);
     if state.config.on_demand {
+        // Передача уже включена: преамбула позднего синка (все определения)
+        // ляжет в очередь отправки, а не пропадёт.
         *lock(sink) = Some(profiler.add_sink(Box::new(ShmSink(Arc::clone(state)))));
-        // Преамбула позднего синка (все определения) — сразу.
         profiler.drain_now();
     }
-    lock(&state.stats).connects += 1;
-    lock(&state.stats).connected = true;
-    state.seq.store(0, Ordering::Relaxed);
-    let _ = stream(state, &client);
+    {
+        let mut st = lock(&state.stats);
+        st.connects += 1;
+        st.connected = true;
+    }
+    let began = Instant::now();
+    let mut streamed = false;
+    let end = stream(state, profiler, &client, start, &mut streamed);
     {
         let mut q = lock(&state.queue);
         q.streaming = false;
         q.pending.clear();
         q.pending_bytes = 0;
+        q.resend_defs = false;
     }
     if state.config.on_demand
         && let Some(id) = lock(sink).take()
     {
         profiler.remove_sink(id);
     }
-    if state.stop.load(Ordering::Acquire) {
-        let _ = send(state, &client, proto::BYE, 0, &[]);
-    }
-    client.stop();
     lock(&state.stats).connected = false;
-    true
+    let outcome = match end {
+        Ok(()) | Err(Interrupt::Stopped) => {
+            send_bye(state, &client);
+            Outcome::Stopped
+        }
+        Err(Interrupt::Disconnected) => match lock(&state.queue).bye.take() {
+            Some(bye) if bye.reason.is_rejection() => Outcome::Rejected { bye, server_pid },
+            _ => Outcome::Ended {
+                stable: streamed && began.elapsed() >= STABLE_SESSION,
+            },
+        },
+        Err(Interrupt::Failed(err)) => Outcome::Failed(err),
+    };
+    client.stop();
+    outcome
 }
 
-/// Передача: заголовок, определения, история, живые блоки.
-fn stream(state: &State, client: &DispatchClient) -> Result<(), ShmError> {
-    let (history, tables) = {
-        let mut q = lock(&state.queue);
-        q.streaming = true;
-        (
-            q.history.iter().cloned().collect::<Vec<_>>(),
-            q.tables.clone(),
-        )
-    };
-    let info = tables
-        .as_ref()
-        .map_or_else(StreamInfo::default, |t| (*t.info).clone());
-    let mut payload = Vec::new();
-    info.encode(&mut payload);
-    send(state, client, proto::HELLO, 0, &payload)?;
-    if let Some(t) = &tables {
-        send(state, client, proto::DEFS, 0, &defs_block(t))?;
+/// Начало передачи: что из истории и какие определения отправить.
+struct StreamStart {
+    /// Блоки истории `[history_from, history_to)`; новые — в очереди.
+    history_from: u64,
+    history_to: u64,
+    tables: Option<Tables>,
+}
+
+/// Включить передачу (новые блоки — в очередь) и зафиксировать границу
+/// истории — атомарно, под одним захватом.
+fn begin_streaming(state: &State) -> StreamStart {
+    let mut q = lock(&state.queue);
+    q.streaming = true;
+    q.pending.clear();
+    q.pending_bytes = 0;
+    q.resend_defs = false;
+    StreamStart {
+        history_from: q.history.front().map_or(q.next_id, |b| b.id),
+        history_to: q.next_id,
+        tables: q.tables.clone(),
     }
-    send_blocks(state, client, proto::FLAG_BACKLOG, &history)?;
-    send(state, client, proto::BACKLOG_END, 0, &[])?;
+}
+
+/// Почему передача прервана.
+enum Interrupt {
+    /// Остановка продюсера.
+    Stopped,
+    /// Канал разорван (или `BYE` вьюера).
+    Disconnected,
+    /// Ошибка отправки.
+    Failed(ShmError),
+}
+
+/// Остановка или разрыв (под захваченной очередью).
+const fn interrupted(q: &Queue) -> Option<Interrupt> {
+    if q.stop {
+        Some(Interrupt::Stopped)
+    } else if q.disconnected {
+        Some(Interrupt::Disconnected)
+    } else {
+        None
+    }
+}
+
+/// Передача: заголовок, определения, история, живые блоки. Возвращает
+/// только при прерывании.
+fn stream(
+    state: &State,
+    profiler: &Profiler,
+    client: &DispatchClient,
+    start: StreamStart,
+    streamed: &mut bool,
+) -> Result<(), Interrupt> {
+    // Заголовок — из профайлера (таблиц может ещё не быть, а заголовок по
+    // умолчанию сделал бы непонятными часы).
+    let mut payload = Vec::new();
+    profiler.stream_info_arc().encode(&mut payload);
+    send(state, client, proto::HELLO, 0, &payload)?;
+    if let Some(t) = &start.tables {
+        send_defs(state, client, t)?;
+    }
+
+    // История — порциями: память не удваивается, остановка не ждёт всей
+    // истории.
+    let mut cursor = start.history_from;
     loop {
-        let batch: Vec<Arc<[u8]>> = {
+        let chunk = {
+            let q = lock(&state.queue);
+            if let Some(i) = interrupted(&q) {
+                return Err(i);
+            }
+            let at = q.history.partition_point(|b| b.id < cursor);
+            let mut chunk = Vec::new();
+            let mut bytes = 0usize;
+            let mut skipped = 0u64;
+            for b in q.history.range(at..) {
+                if b.id >= start.history_to || (bytes >= CHUNK_BYTES && !chunk.is_empty()) {
+                    break;
+                }
+                if chunk.is_empty() {
+                    // Вытеснены из истории, пока шла передача.
+                    skipped = b.id - cursor;
+                }
+                bytes += b.bytes.len();
+                chunk.push(b.clone());
+            }
+            if chunk.is_empty() && cursor < start.history_to {
+                skipped = start.history_to - cursor;
+            }
+            if skipped > 0 {
+                lock(&state.stats).dropped_blocks += skipped;
+            }
+            chunk
+        };
+        let Some(last) = chunk.last() else {
+            break;
+        };
+        cursor = last.id + 1;
+        send_blocks(state, client, proto::FLAG_BACKLOG, &chunk)?;
+    }
+    send(state, client, proto::BACKLOG_END, 0, &[])?;
+    *streamed = true;
+
+    loop {
+        let (chunk, defs) = {
             let mut q = lock(&state.queue);
-            while q.pending.is_empty() && !q.disconnected && !state.stop.load(Ordering::Acquire) {
+            loop {
+                if let Some(i) = interrupted(&q) {
+                    return Err(i);
+                }
+                if q.resend_defs || !q.pending.is_empty() {
+                    break;
+                }
                 q = state.wait(q);
             }
-            if q.disconnected || state.stop.load(Ordering::Acquire) {
-                return Ok(());
+            let defs = if std::mem::take(&mut q.resend_defs) {
+                q.tables.clone()
+            } else {
+                None
+            };
+            let mut chunk = Vec::new();
+            let mut bytes = 0usize;
+            while let Some(b) = q.pending.front() {
+                if bytes >= CHUNK_BYTES && !chunk.is_empty() {
+                    break;
+                }
+                bytes += b.bytes.len();
+                if let Some(b) = q.pending.pop_front() {
+                    chunk.push(b);
+                }
             }
-            q.pending_bytes = 0;
-            q.pending.drain(..).collect()
+            q.pending_bytes -= bytes;
+            (chunk, defs)
         };
-        send_blocks(state, client, 0, &batch)?;
+        if let Some(t) = &defs {
+            send_defs(state, client, t)?;
+        }
+        send_blocks(state, client, 0, &chunk)?;
     }
 }
 
-/// Блок системного потока со всеми определениями.
-fn defs_block(t: &Tables) -> Vec<u8> {
-    let mut w = BlockWriter::new();
-    w.begin(Vec::new(), 0, 0, 0);
+/// Предел одной строки определения на проводе: запись определения — не
+/// больше ~4 × `MAX_DEF_STR` + заголовок, то есть всегда меньше блока.
+const MAX_DEF_STR: usize = 8 * 1024;
+
+/// Строка не длиннее `MAX_DEF_STR` байт (по границе символа, с «…»).
+fn clip(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.len() <= MAX_DEF_STR {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut end = MAX_DEF_STR - '…'.len_utf8();
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}…", &s[..end]))
+}
+
+/// Колсайт с обрезанными строками (если что-то длиннее `MAX_DEF_STR`).
+fn clipped(loc: &Location) -> std::borrow::Cow<'_, Location> {
+    let long = [&loc.name, &loc.function, &loc.file, &loc.category]
+        .iter()
+        .any(|s| s.len() > MAX_DEF_STR);
+    if !long {
+        return std::borrow::Cow::Borrowed(loc);
+    }
+    let mut l = loc.clone();
+    l.name = clip(&loc.name).into_owned().into();
+    l.function = clip(&loc.function).into_owned().into();
+    l.file = clip(&loc.file).into_owned().into();
+    l.category = clip(&loc.category).into_owned().into();
+    std::borrow::Cow::Owned(l)
+}
+
+/// Определения из таблиц — блоками системного потока ≤ 60 КиБ (как
+/// преамбула профайлера): сколько бы ни было колсайтов, каждое сообщение
+/// укладывается в лимит xshm. Место под запись считается по её длине
+/// (строки + 64 байта полей), сверхдлинные строки обрезаются
+/// (`MAX_DEF_STR`) — определение не теряется.
+fn defs_blocks(t: &Tables) -> Vec<Vec<u8>> {
+    struct Roll {
+        w: BlockWriter,
+        out: Vec<Vec<u8>>,
+        open: bool,
+        seq: u64,
+    }
+    impl Roll {
+        fn before_record(&mut self, need: usize) {
+            if self.open && self.w.len() + need <= MAX_BLOCK_BYTES {
+                return;
+            }
+            self.finish();
+            self.w.begin(Vec::new(), 0, self.seq, 0);
+            self.seq += 1;
+            self.open = true;
+        }
+        fn finish(&mut self) {
+            if std::mem::take(&mut self.open) {
+                self.out.push(self.w.finish());
+            }
+        }
+    }
+    let mut r = Roll {
+        w: BlockWriter::new(),
+        out: Vec::new(),
+        open: false,
+        seq: 0,
+    };
+    // Поля записи помимо строк (id, строка, цвет, роль, длины, заголовок).
+    const FIXED: usize = 64;
     for (i, loc) in t.locations.iter().enumerate() {
+        let loc = clipped(loc);
+        r.before_record(
+            FIXED + loc.name.len() + loc.function.len() + loc.file.len() + loc.category.len(),
+        );
         let id = LocationId::from_raw(u32::try_from(i + 1).unwrap_or(u32::MAX));
-        w.def_callsite(id, loc);
+        r.w.def_callsite(id, &loc);
     }
     for th in t.threads.iter() {
-        w.def_thread(th.stream_id, th.os_tid, &th.name);
+        let name = clip(&th.name);
+        r.before_record(FIXED + name.len());
+        r.w.def_thread(th.stream_id, th.os_tid, &name);
     }
     for (id, def) in t.plots.iter() {
-        w.def_plot(*id, def);
+        r.before_record(4096);
+        r.w.def_plot(*id, def);
     }
-    w.finish()
+    r.finish();
+    r.out
+}
+
+/// Отправить определения (`DEFS` на блок).
+fn send_defs(state: &State, client: &DispatchClient, t: &Tables) -> Result<(), Interrupt> {
+    for block in defs_blocks(t) {
+        // Строки обрезаны (`MAX_DEF_STR`), место считано по длине записи.
+        debug_assert!(block.len() <= proto::MAX_PAYLOAD, "{}", block.len());
+        send(state, client, proto::DEFS, 0, &block)?;
+    }
+    Ok(())
 }
 
 /// Упаковать блоки в сообщения `DATA` (сколько влезет в одно) и отправить.
@@ -502,19 +1041,21 @@ fn send_blocks(
     state: &State,
     client: &DispatchClient,
     flags: u8,
-    blocks: &[Arc<[u8]>],
-) -> Result<(), ShmError> {
-    let max = MAX_MESSAGE_SIZE - proto::HEADER;
+    blocks: &[Block],
+) -> Result<(), Interrupt> {
+    let max = proto::MAX_PAYLOAD;
     let mut payload = Vec::with_capacity(max);
     for b in blocks {
-        if proto::framed_len(b.len()) > max {
-            continue; // блок потока ≤ 60 КиБ — сюда не попасть
+        if proto::framed_len(b.bytes.len()) > max {
+            // Блок потока ≤ 60 КиБ — сюда не попасть; не молча.
+            lock(&state.stats).dropped_blocks += 1;
+            continue;
         }
-        if payload.len() + proto::framed_len(b.len()) > max {
+        if payload.len() + proto::framed_len(b.bytes.len()) > max {
             send(state, client, proto::DATA, flags, &payload)?;
             payload.clear();
         }
-        proto::push_block(&mut payload, b);
+        proto::push_block(&mut payload, &b.bytes);
     }
     if !payload.is_empty() {
         send(state, client, proto::DATA, flags, &payload)?;
@@ -522,25 +1063,39 @@ fn send_blocks(
     Ok(())
 }
 
-/// Отправить без потерь: очередь xshm полна — ждать места (1 мс, до
-/// разрыва или остановки).
+/// Сообщение с заголовком и очередным номером.
+fn message(state: &State, ty: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(proto::HEADER + payload.len());
+    Header {
+        ty,
+        flags,
+        seq: state.seq.fetch_add(1, Ordering::Relaxed),
+    }
+    .write(&mut msg);
+    msg.extend_from_slice(payload);
+    msg
+}
+
+/// Отправить без потерь: очередь xshm полна — спать до события «вьюер
+/// освободил место» (или остановки / разрыва), без опроса.
 fn send(
     state: &State,
     client: &DispatchClient,
     ty: u8,
     flags: u8,
     payload: &[u8],
-) -> Result<(), ShmError> {
-    let mut msg = Vec::with_capacity(proto::HEADER + payload.len());
-    Header {
-        ty,
-        flags,
-        seq: u32::try_from(state.seq.fetch_add(1, Ordering::Relaxed) & u64::from(u32::MAX))
-            .unwrap_or(0),
-    }
-    .write(&mut msg);
-    msg.extend_from_slice(payload);
+) -> Result<(), Interrupt> {
+    let msg = message(state, ty, flags, payload);
     loop {
+        // Номер события места — ДО попытки: событие между отказом и
+        // засыпанием не теряется.
+        let seen = {
+            let q = lock(&state.queue);
+            if let Some(i) = interrupted(&q) {
+                return Err(i);
+            }
+            q.space_epoch
+        };
         match client.try_send(&msg) {
             Ok(()) => {
                 let mut st = lock(&state.stats);
@@ -550,12 +1105,142 @@ fn send(
             }
             Err(ShmError::QueueFull) => {
                 lock(&state.stats).backpressure_waits += 1;
-                if lock(&state.queue).disconnected || state.stop.load(Ordering::Acquire) {
-                    return Err(ShmError::NotConnected);
+                let mut q = lock(&state.queue);
+                while q.space_epoch == seen && interrupted(&q).is_none() {
+                    q = state.wait(q);
                 }
-                std::thread::sleep(Duration::from_millis(1));
             }
-            Err(e) => return Err(e),
+            // Канал закрыт прокси xshm (разрыв) — `BYE` вьюера, если был,
+            // уже принят.
+            Err(ShmError::NotReady | ShmError::NotConnected) => {
+                return Err(Interrupt::Disconnected);
+            }
+            Err(err) => return Err(Interrupt::Failed(err)),
         }
+    }
+}
+
+/// Штатный `BYE` вьюеру при остановке — одна попытка, без ожидания места
+/// (остановка не должна ждать медленного вьюера; без `BYE` он всё равно
+/// увидит штатное отключение).
+fn send_bye(state: &State, client: &DispatchClient) {
+    let mut payload = Vec::new();
+    Bye {
+        reason: ByeReason::Normal,
+        generation: None,
+    }
+    .encode(&mut payload);
+    if client
+        .try_send(&message(state, proto::BYE, 0, &payload))
+        .is_ok()
+    {
+        lock(&state.stats).sent_messages += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prof_core::format::BlockReader;
+
+    fn block(id: u64, system: bool, len: usize) -> Block {
+        Block {
+            id,
+            system,
+            bytes: Arc::from(vec![0u8; len]),
+        }
+    }
+
+    fn queue_with(blocks: &[Block]) -> Queue {
+        let mut q = Queue::default();
+        for b in blocks {
+            q.pending_bytes += b.bytes.len();
+            q.pending.push_back(b.clone());
+        }
+        q
+    }
+
+    /// Регрессия (аудит 2026-09-25): переполнение очереди выбрасывало и
+    /// системные блоки с новыми определениями — колсайты у вьюера
+    /// оставались неизвестными. Теперь сначала уходят блоки потоков.
+
+    #[test]
+    fn giant_callsite_strings_are_clipped_not_dropped() {
+        let huge = "x".repeat(200 * 1024);
+        let mut loc = Location::new("big", file!(), line!(), "f");
+        loc.name = huge.clone().into();
+        loc.file = huge.clone().into();
+        let t = Tables {
+            locations: Arc::from(vec![loc, Location::new("small", file!(), line!(), "f")]),
+            threads: Arc::from(Vec::new()),
+            plots: Arc::from(Vec::new()),
+        };
+        let blocks = defs_blocks(&t);
+        assert!(!blocks.is_empty());
+        for b in &blocks {
+            assert!(b.len() <= MAX_BLOCK_BYTES, "блок {} байт", b.len());
+        }
+        assert!(clip(&huge).len() <= MAX_DEF_STR);
+        assert!(clip(&huge).ends_with('…'));
+        // Многобайтовые символы режутся по границе.
+        let ru = "я".repeat(MAX_DEF_STR);
+        assert!(clip(&ru).len() <= MAX_DEF_STR);
+    }
+
+    #[test]
+    fn trim_keeps_system_blocks_and_drops_oldest_thread_blocks() {
+        let mut q = queue_with(&[
+            block(0, false, 100),
+            block(1, true, 100),
+            block(2, false, 100),
+            block(3, false, 100),
+        ]);
+        assert_eq!(q.trim_pending(250), 2);
+        let ids: Vec<u64> = q.pending.iter().map(|b| b.id).collect();
+        assert_eq!(ids, [1, 3], "системный остался, старейшие потоковые ушли");
+        assert_eq!(q.pending_bytes, 200);
+        assert!(!q.resend_defs);
+    }
+
+    /// Одних системных блоков больше лимита — выбрасываются и они, но тогда
+    /// определения уходят заново.
+    #[test]
+    fn trim_of_system_blocks_requests_defs_resend() {
+        let mut q = queue_with(&[block(0, true, 100), block(1, true, 100)]);
+        assert_eq!(q.trim_pending(150), 1);
+        assert_eq!(q.pending_bytes, 100);
+        assert!(q.resend_defs);
+    }
+
+    /// Регрессия (аудит 2026-09-25): все определения шли одним блоком, и
+    /// при сотнях колсайтов сообщение превышало лимит xshm (65 535 байт) —
+    /// `MessageTooLarge` и шторм переподключений. Теперь блоки ≤ 60 КиБ.
+    #[test]
+    fn defs_are_split_into_blocks_that_fit_one_message() {
+        let names: Vec<&'static str> = (0..3000)
+            .map(|i| {
+                &*Box::leak(format!("callsite.with.a.fairly.long.name.{i:05}").into_boxed_str())
+            })
+            .collect();
+        let locations: Vec<Location> = names
+            .iter()
+            .map(|n| Location::new(n, "some/rather/long/path/to/a/source/file.rs", 42, "fn"))
+            .collect();
+        let t = Tables {
+            locations: locations.into(),
+            threads: Arc::from(Vec::new()),
+            plots: Arc::from(Vec::new()),
+        };
+        let blocks = defs_blocks(&t);
+        assert!(blocks.len() > 1, "3000 колсайтов — несколько блоков");
+        let mut defs = 0usize;
+        for b in &blocks {
+            assert!(b.len() <= MAX_BLOCK_BYTES, "блок {} байт", b.len());
+            assert!(b.len() <= proto::MAX_PAYLOAD);
+            let reader = BlockReader::new(b).expect("блок читается");
+            assert_eq!(reader.header().stream_id, 0, "системный поток");
+            defs += reader.filter(Result::is_ok).count();
+        }
+        assert_eq!(defs, 3000, "все определения на месте");
     }
 }

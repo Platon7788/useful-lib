@@ -35,8 +35,16 @@ use crate::location::{Location, LocationId};
 pub const STREAM_MAGIC: [u8; 8] = *b"PROFSTRM";
 /// Несовместимая версия формата.
 pub const FORMAT_MAJOR: u16 = 1;
-/// Совместимая версия (новые поля/виды).
-pub const FORMAT_MINOR: u16 = 0;
+/// Совместимая версия (новые поля/виды). 1 — записи блокировок
+/// `0x18–0x1B` и правило «неизвестный вид ядра начинается с `dt`»
+/// (SPEC §3.1): читатель minor 0 пропускает записи блокировок, не сдвигая
+/// время, — последующие времена блока у него смещены.
+///
+/// Флаг `LockRelease` «конец потерян» добавлен без смены minor: это
+/// необязательное поле в конце payload (правило §3.1), читатель 1.1 без
+/// его поддержки видит обычное «отпущена» в тот же момент — как и до
+/// появления флага; новых видов и сдвигов времени нет.
+pub const FORMAT_MINOR: u16 = 1;
 /// Потолок тела блока.
 pub const MAX_BLOCK_BYTES: usize = 60 * 1024;
 /// Максимум байт текста аргумента зоны (обрезается по границе символа).
@@ -63,6 +71,10 @@ pub mod frame_type {
 /// Виды записей (SPEC §3.4). Диапазоны: `0x01–0x3F` ядро, `0x40–0x5F`
 /// определения, `0x60–0x7F` служебные, `0x80–0x9F` `prof-alloc`,
 /// `0xA0–0xBF` `prof-sys`, `0xC0–0xDF` GPU, `0xE0–0xFE` расширения.
+///
+/// Все виды ядра, кроме приписок к открытой зоне (`0x04–0x06`),
+/// начинаются с `dt`; неизвестный читателю вид ядра он пропускает,
+/// прочитав `dt` ([`kind::is_timed_core`]), — цепочка времени не рвётся.
 pub mod kind {
     /// `dt, callsite`.
     pub const ZONE_BEGIN: u8 = 0x01;
@@ -91,13 +103,17 @@ pub mod kind {
     /// `dt, lock callsite, instance varint` — поток ждёт блокировку
     /// (`prof_core::sync`; пишется только при конкуренции).
     pub const LOCK_WAIT: u8 = 0x18;
-    /// `dt, lock callsite, instance varint, flags varint` — захвачена
-    /// (бит 0 — разделяемо, `RwLock::read`).
+    /// `dt, lock callsite, instance varint, [flags varint]` — захвачена
+    /// (бит 0 — разделяемо, `RwLock::read`; нет поля — исключительно).
     pub const LOCK_OBTAIN: u8 = 0x19;
-    /// `dt, lock callsite, instance varint` — отпущена.
+    /// `dt, lock callsite, instance varint, [flags varint]` — отпущена
+    /// (бит 0 — «конец потерян»: удержание закрыто последним известным
+    /// моментом потока, `LockHold::lost_end`; пишет только сохранение
+    /// истории, производитель — никогда; нет поля — настоящий конец).
     pub const LOCK_RELEASE: u8 = 0x1A;
     /// `dt, lock callsite, instance varint, site callsite` — место
-    /// захвата (при конкуренции).
+    /// захвата (при конкуренции). `site` = 0 — ожидание отменено: захват
+    /// не состоялся (паника `lock` внутри `std`), «захвачена» не будет.
     pub const LOCK_MARK: u8 = 0x1B;
     /// Async-задачи (резерв).
     pub const FIBER_ENTER: u8 = 0x20;
@@ -133,6 +149,46 @@ pub mod kind {
     pub const HEARTBEAT: u8 = 0x65;
     /// Резерв.
     pub const END_OF_STREAM: u8 = 0x66;
+
+    /// Вид ядра со временем: `0x01–0x3F`, кроме приписок к открытой зоне
+    /// (`ZoneText`, `ZoneValue`, `ZoneColor`). Правило SPEC §3.1 (minor 1):
+    /// любой такой вид — и будущий — начинается с `dt`.
+    #[must_use]
+    pub const fn is_timed_core(kind: u8) -> bool {
+        matches!(kind, 0x01..=0x3F) && !matches!(kind, ZONE_TEXT | ZONE_VALUE | ZONE_COLOR)
+    }
+}
+
+/// Событие блокировки для [`BlockWriter::lock`] (записи `0x18–0x1B`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LockOp {
+    /// `LockWait` — поток ждёт (только при конкуренции).
+    Wait,
+    /// `LockMark` — место захвата ждущего потока.
+    Mark {
+        /// Колсайт кода, который ждёт.
+        site: LocationId,
+    },
+    /// `LockObtain` — захвачена.
+    Obtain {
+        /// Разделяемо (`RwLock::read`).
+        shared: bool,
+    },
+    /// `LockRelease` — отпущена.
+    Release,
+}
+
+impl LockOp {
+    /// Вид записи формата.
+    #[must_use]
+    pub const fn kind(self) -> u8 {
+        match self {
+            Self::Wait => kind::LOCK_WAIT,
+            Self::Mark { .. } => kind::LOCK_MARK,
+            Self::Obtain { .. } => kind::LOCK_OBTAIN,
+            Self::Release => kind::LOCK_RELEASE,
+        }
+    }
 }
 
 /// Флаги `ZoneBeginEx`.
@@ -204,7 +260,8 @@ pub enum Role {
     Plot = 2,
     /// Сообщение.
     Message = 3,
-    /// Блокировка (резерв).
+    /// Блокировка `prof_core::sync` (колсайт создания; место захвата
+    /// ждущего — тоже с этой ролью).
     Lock = 4,
     /// Аннотация.
     Annotation = 5,
@@ -1325,27 +1382,30 @@ impl BlockWriter {
         });
     }
 
-    /// `LockWait` / `LockObtain` / `LockRelease` / `LockMark`: `op` —
-    /// вид записи (`kind::LOCK_*`), `site` — для `LockMark`, `shared` — для
-    /// `LockObtain`.
-    pub fn lock(
-        &mut self,
-        op: u8,
-        tick: u64,
-        lock: LocationId,
-        instance: u32,
-        shared: bool,
-        site: LocationId,
-    ) {
+    /// `LockWait` / `LockObtain` / `LockRelease` / `LockMark` экземпляра
+    /// `instance` блокировки `lock`.
+    pub fn lock(&mut self, op: LockOp, tick: u64, lock: LocationId, instance: u32) {
         self.dt(tick);
         put_varint(&mut self.scratch, u64::from(lock.raw()));
         put_varint(&mut self.scratch, u64::from(instance));
         match op {
-            kind::LOCK_OBTAIN if shared => put_varint(&mut self.scratch, 1),
-            kind::LOCK_MARK => put_varint(&mut self.scratch, u64::from(site.raw())),
-            _ => {}
+            LockOp::Obtain { shared: true } => put_varint(&mut self.scratch, 1),
+            LockOp::Mark { site } => put_varint(&mut self.scratch, u64::from(site.raw())),
+            LockOp::Wait | LockOp::Obtain { shared: false } | LockOp::Release => {}
         }
-        self.emit(op);
+        self.emit(op.kind());
+    }
+
+    /// `LockRelease` с флагом «конец потерян» (бит 0): удержание закрыто
+    /// не отпусканием, а потерей событий или выходом потока
+    /// (`LockHold::lost_end`). Для сохранения истории; читатель без
+    /// поддержки флага видит обычное «отпущена» в тот же момент.
+    pub fn lock_release_lost(&mut self, tick: u64, lock: LocationId, instance: u32) {
+        self.dt(tick);
+        put_varint(&mut self.scratch, u64::from(lock.raw()));
+        put_varint(&mut self.scratch, u64::from(instance));
+        put_varint(&mut self.scratch, 1);
+        self.emit(kind::LOCK_RELEASE);
     }
 
     /// `FrameMark`.
@@ -1602,6 +1662,9 @@ pub enum Record<'a> {
         lock: LocationId,
         /// Экземпляр.
         instance: u32,
+        /// Конец потерян (флаг бит 0): удержание закрыто последним
+        /// известным моментом потока, а не отпусканием.
+        lost_end: bool,
     },
     /// Место захвата (при конкуренции).
     LockMark {
@@ -1740,7 +1803,8 @@ pub enum Record<'a> {
         /// Поток.
         stream_id: u32,
     },
-    /// Неизвестный или зарезервированный вид — пропущен.
+    /// Неизвестный или зарезервированный вид — пропущен (вид ядра —
+    /// прочитав его `dt`, [`kind::is_timed_core`]).
     Unknown {
         /// Вид.
         kind: u8,
@@ -1895,6 +1959,7 @@ impl<'a> BlockReader<'a> {
                 tick: self.time(&mut c)?,
                 lock: id(c.varint()?),
                 instance: c.varint_u32()?,
+                lost_end: c.opt_varint()?.unwrap_or(0) & 1 != 0,
             },
             kind::LOCK_MARK => Record::LockMark {
                 tick: self.time(&mut c)?,
@@ -2033,7 +2098,16 @@ impl<'a> BlockReader<'a> {
             kind::THREAD_EXIT => Record::ThreadExit {
                 stream_id: c.varint_u32()?,
             },
-            _ => Record::Unknown { kind, payload },
+            _ => {
+                // Неизвестный вид ядра (SPEC §3.1): первое поле — `dt`,
+                // время цепочки сдвигается, остальное пропускается.
+                if kind::is_timed_core(kind)
+                    && let Ok(dt) = c.varint()
+                {
+                    self.tick = self.tick.wrapping_add(unzigzag(dt) as u64);
+                }
+                Record::Unknown { kind, payload }
+            }
         })
     }
 }
@@ -2750,7 +2824,13 @@ fn dump_record(out: &mut String, r: &Record<'_>) {
             tick,
             lock,
             instance,
-        } => write!(out, "{tick} lock_release lock={} #{instance}", lock.raw()),
+            lost_end,
+        } => write!(
+            out,
+            "{tick} lock_release lock={} #{instance}{}",
+            lock.raw(),
+            if *lost_end { " lost_end" } else { "" }
+        ),
         Record::LockMark {
             tick,
             lock,

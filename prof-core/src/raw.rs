@@ -27,7 +27,9 @@
 //! | `ZONE_COLOR` | глубина | `0xRRGGBB` | — |
 //! | `ANNOTATION` | — | колсайт | тик конца, цвет, длина, текст |
 
-use crate::format::{BlockMeta, BlockWriter, Level, MAX_BLOCK_BYTES, ZoneValue, color_of};
+use crate::format::{
+    BlockMeta, BlockWriter, Level, LockOp, MAX_BLOCK_BYTES, ZoneValue, color_of, kind as wire,
+};
 use std::collections::HashMap;
 
 use crate::control::ControlRecord;
@@ -164,6 +166,10 @@ pub trait BlockSink {
 /// пока не станет ясно, лист ли она и коротка ли; следующая запись
 /// (или выход потока) выпускает его — порядок записей не меняется.
 /// Время отброшенных листьев остаётся в собственном времени родителя.
+/// События блокировок внутри придержанной зоны её не выпускают (иначе
+/// каждая зона с `lock()` проходила бы фильтр): они придерживаются
+/// вместе с ней и пишутся следом за её началом или — если зона
+/// отброшена — сами по себе, в том же порядке.
 ///
 /// # Перепись колсайтов
 ///
@@ -182,6 +188,8 @@ pub struct Transcoder {
     /// Придержанное начало зоны (фильтр коротких зон).
     pending: Option<Pending>,
     pending_text: Vec<u8>,
+    /// События блокировок внутри придержанной зоны.
+    pending_locks: Vec<PendingLock>,
     /// Отброшенные фильтром зоны по колсайтам (индекс — сырой id).
     filtered: Accs,
     /// Всего отброшено фильтром за жизнь перекодировщика.
@@ -196,6 +204,34 @@ struct Pending {
     id: u32,
     depth: u16,
     text: bool,
+}
+
+/// Придержанное событие блокировки (сырая запись `LOCK`).
+#[derive(Copy, Clone, Debug)]
+struct PendingLock {
+    tick: u64,
+    aux: u16,
+    id: u32,
+    word: u64,
+}
+
+/// Предел придержанных событий блокировок: больше — зона выпускается.
+const MAX_PENDING_LOCKS: usize = 64;
+
+/// Событие блокировки из сырой записи: `aux` — вид записи и бит
+/// «разделяемо», `word` — экземпляр и место захвата.
+fn lock_op(aux: u16, word: u64) -> Option<LockOp> {
+    Some(match (aux & 0xFF) as u8 {
+        wire::LOCK_WAIT => LockOp::Wait,
+        wire::LOCK_MARK => LockOp::Mark {
+            site: LocationId::from_raw((word >> 32) as u32),
+        },
+        wire::LOCK_OBTAIN => LockOp::Obtain {
+            shared: aux & 0x100 != 0,
+        },
+        wire::LOCK_RELEASE => LockOp::Release,
+        _ => return None,
+    })
 }
 
 /// Число, сумма и максимум длительностей зон колсайта.
@@ -304,6 +340,7 @@ impl Transcoder {
             min_zone_ticks: 0,
             pending: None,
             pending_text: Vec::new(),
+            pending_locks: Vec::new(),
             filtered: Accs::default(),
             filtered_count: 0,
             census: None,
@@ -387,7 +424,7 @@ impl Transcoder {
         }
     }
 
-    /// Выпустить придержанное начало зоны.
+    /// Выпустить придержанное начало зоны (и события блокировок за ним).
     fn release_pending(&mut self, sink: &mut dyn BlockSink) {
         if let Some(p) = self.pending.take() {
             self.ensure(sink);
@@ -398,6 +435,24 @@ impl Transcoder {
             } else {
                 self.writer.zone_begin(p.tick, id);
             }
+            self.write_pending_locks(sink);
+        }
+    }
+
+    /// Записать придержанные события блокировок.
+    fn write_pending_locks(&mut self, sink: &mut dyn BlockSink) {
+        for i in 0..self.pending_locks.len() {
+            let l = self.pending_locks[i];
+            self.ensure(sink);
+            self.write_lock(l.tick, l.aux, l.id, l.word);
+        }
+        self.pending_locks.clear();
+    }
+
+    fn write_lock(&mut self, tick: u64, aux: u16, id: u32, word: u64) {
+        if let Some(op) = lock_op(aux, word) {
+            self.writer
+                .lock(op, tick, LocationId::from_raw(id), word as u32);
         }
     }
 
@@ -498,8 +553,33 @@ impl Transcoder {
                             self.pending = None;
                             self.filtered.add(p.id, ticks);
                             self.filtered_count += 1;
+                            // Блокировки отброшенной зоны — сами по себе.
+                            self.write_pending_locks(sink);
                             continue;
                         }
+                    }
+                    self.release_pending(sink);
+                }
+                LOCK if h.len >= 2 => {
+                    // Внутри придержанной зоны, которая ещё может
+                    // оказаться короткой, — придержать вместе с ней
+                    // только «захвачена»/«отпущена». «Ждёт» и место
+                    // захвата — никогда: поток может так и не дождаться
+                    // (взаимоблокировка), и придержанное ожидание вместе с
+                    // началом зоны не дошло бы до истории вовсе.
+                    let op = (h.aux & 0xFF) as u8;
+                    if let Some(p) = self.pending
+                        && (op == wire::LOCK_OBTAIN || op == wire::LOCK_RELEASE)
+                        && tick.saturating_sub(p.tick) < self.min_zone_ticks
+                        && self.pending_locks.len() < MAX_PENDING_LOCKS
+                    {
+                        self.pending_locks.push(PendingLock {
+                            tick,
+                            aux: h.aux,
+                            id: h.id,
+                            word: words.at(end - h.len + 1),
+                        });
+                        continue;
                     }
                     self.release_pending(sink);
                 }
@@ -520,14 +600,7 @@ impl Transcoder {
                 FRAME_END => self.writer.frame_end(tick, id),
                 LOCK if h.len >= 2 => {
                     let w = words.at(start + 2);
-                    self.writer.lock(
-                        (h.aux & 0xFF) as u8,
-                        tick,
-                        id,
-                        w as u32,
-                        h.aux & 0x100 != 0,
-                        LocationId::from_raw((w >> 32) as u32),
-                    );
+                    self.write_lock(tick, h.aux, h.id, w);
                 }
                 PLOT | COUNTER if h.len >= 2 => {
                     let value = f64::from_bits(words.at(start + 2));
@@ -763,6 +836,79 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn lock_events_do_not_defeat_the_short_zone_filter() {
+        let lock = |op: u8, tick: u64| {
+            [
+                header(LOCK, 2, u16::from(op), 9),
+                tick,
+                3, // экземпляр
+            ]
+        };
+        let mut words = Vec::new();
+        // Короткий лист с захватом и отпусканием внутри — выброшен.
+        words.extend([header(BEGIN, 1, 0, 1), 100]);
+        words.extend(lock(crate::format::kind::LOCK_OBTAIN, 101));
+        words.extend(lock(crate::format::kind::LOCK_RELEASE, 103));
+        words.extend([header(END, 1, 0, 0), 105]);
+        // Длинный лист с блокировкой — остаётся, событие после начала.
+        words.extend([header(BEGIN, 1, 0, 2), 200]);
+        words.extend(lock(crate::format::kind::LOCK_OBTAIN, 201));
+        words.extend([header(END, 1, 0, 0), 300]);
+        let mut t = Transcoder::new(1);
+        t.set_min_zone_ticks(10);
+        let mut out = Out(Vec::new());
+        t.transcode(&words[..], 0, words.len(), &mut out);
+        t.flush(&mut out);
+        let recs = records(&out);
+        let summary: Vec<String> = recs
+            .iter()
+            .filter_map(|r| match r {
+                Record::ZoneBegin { callsite, tick, .. } => {
+                    Some(format!("b{}@{tick}", callsite.raw()))
+                }
+                Record::ZoneEnd { tick, .. } => Some(format!("e@{tick}")),
+                Record::LockObtain { tick, instance, .. } => Some(format!("o{instance}@{tick}")),
+                Record::LockRelease { tick, .. } => Some(format!("r@{tick}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            ["o3@101", "r@103", "b2@200", "o3@201", "e@300"],
+            "короткая зона отброшена, блокировки — на месте"
+        );
+        assert_eq!(t.filtered_zones(), 1);
+    }
+
+    #[test]
+    fn lock_wait_inside_a_pending_zone_is_not_held_back() {
+        let lock = |op: u8, tick: u64, word: u64| [header(LOCK, 2, u16::from(op), 9), tick, word];
+        // Зона началась, поток ждёт блокировку и больше ничего не пишет
+        // (взаимоблокировка): начало зоны, «ждёт» и место — в потоке сразу.
+        let mut words = Vec::new();
+        words.extend([header(BEGIN, 1, 0, 1), 100]);
+        words.extend(lock(crate::format::kind::LOCK_WAIT, 101, 3));
+        words.extend(lock(crate::format::kind::LOCK_MARK, 101, 3 | (5 << 32)));
+        let mut t = Transcoder::new(1);
+        t.set_min_zone_ticks(1_000);
+        let mut out = Out(Vec::new());
+        t.transcode(&words[..], 0, words.len(), &mut out);
+        t.flush(&mut out);
+        let summary: Vec<String> = records(&out)
+            .iter()
+            .filter_map(|r| match r {
+                Record::ZoneBegin { callsite, tick, .. } => {
+                    Some(format!("b{}@{tick}", callsite.raw()))
+                }
+                Record::LockWait { tick, .. } => Some(format!("w@{tick}")),
+                Record::LockMark { site, .. } => Some(format!("m{}", site.raw())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(summary, ["b1@100", "w@101", "m5"]);
     }
 
     #[test]
