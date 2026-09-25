@@ -19,6 +19,7 @@
 //! | накладные расходы | [`overhead`] | `O(узлов дерева вызовов)` |
 //! | потери | [`data_loss`] | `O(потоков + Gap)` |
 //! | сравнение | [`compare`] | `O(зон)` обоих захватов |
+//! | память: сводка, колсайты, пулы, утечки, churn, рост | [`memory_report`] | `O(событий окна + живых)` |
 //!
 //! [`Capture`]: crate::Capture
 
@@ -27,6 +28,7 @@ mod compare;
 mod find;
 mod frames;
 mod locks;
+mod memory;
 mod overhead;
 mod perframe;
 mod quantile;
@@ -47,6 +49,11 @@ pub use frames::{
     frame_set_name, resolve_frame_set,
 };
 pub use locks::{LockSummary, lock_report, thread_lifetimes};
+pub use memory::{
+    CallsiteMemRow, ChurnSummary, DEFAULT_LEAK_FRAMES, FrameMem, Growth, LeakGroup, MemOrder,
+    MemSummary, MemoryQuery, MemoryReport, PoolMemRow, callstack_text, fmt_bytes, memory_report,
+    pool_name,
+};
 pub use overhead::{
     CallsiteOverhead, DataLoss, OverheadFlag, OverheadOptions, OverheadReport, PairSource,
     ThreadLoss, data_loss, overhead,

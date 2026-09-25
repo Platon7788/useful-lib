@@ -1,0 +1,26 @@
+memory.prof: 47000 zones, 3 threads, whole capture, sorted by self, calls/frame of 'frame'
+
+  name         count   total    self   self%     mean      p50      p95      p99      max  calls/frame
+  decode         400  801 ms  801 ms  27.7 %  2.00 ms  2.00 ms  2.06 ms  2.06 ms  2.10 ms          2.0
+  draw          4000  600 ms  600 ms  20.8 %   150 us   152 us   157 us   157 us   157 us         20.0
+  narrowphase    800  396 ms  396 ms  13.7 %   495 us   401 us   418 us   418 us  10.5 ms          4.0
+  ai             200  299 ms  299 ms  10.4 %  1.50 ms  1.47 ms  1.54 ms  1.54 ms  1.57 ms          1.0
+  … 8 more
+
+memory: 5200 allocations (50.7 MiB), 4999 frees (50.3 MiB), net 456 KiB; live 456 KiB at end, peak 456 KiB at 3.381 s; 2 pool(s), 2 leak group(s) (456 KiB)
+
+memory by zone (top 3 of 3 by bytes)
+  zone     allocs     bytes  frees      net     live  max/frame
+  decode      200  50.0 MiB    199  256 KiB  256 KiB          1
+  physics    4800   562 KiB   4800      0 B      0 B         24
+  ai          200   200 KiB      0  200 KiB  200 KiB          1
+
+live at end (top 2 of 2 groups)
+  bytes    blocks  zone    pool      stack
+  256 KiB       1  decode  textures  synth.exe+0x50300 ← synth.exe+0x60040 ← synth.exe+0x30100 ← … +1
+  200 KiB     200  ai      heap      synth.exe+0x12340 ← synth.exe+0x20010 ← synth.exe+0x30100 ← … +1
+
+pools
+  pool         live     peak  allocs  frees
+  textures  256 KiB  256 KiB     200    199
+  heap      200 KiB  200 KiB    5000   4800

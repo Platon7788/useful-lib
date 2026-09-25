@@ -483,16 +483,16 @@ fn insights_budgets_and_regressions() {
             .windows(2)
             .all(|w| w[0].severity >= w[1].severity)
     );
-    // Резерв: бюджет alloc задан — Info «не проверено».
-    let reserved = Budgets {
+    // Бюджет alloc задан, а записей памяти нет — Warn «нечего проверять»
+    // (не молча «в бюджете»).
+    let alloc = Budgets {
         alloc: Some(insights::AllocBudget::default()),
         ..Budgets::default()
     };
-    let r = insights::run(&c, &reserved, None);
-    assert_eq!(
-        r.of_kind(InsightKind::AllocChurn).next().unwrap().severity,
-        Severity::Info
-    );
+    let r = insights::run(&c, &alloc, None);
+    let none = r.of_kind(InsightKind::AllocChurn).next().unwrap();
+    assert_eq!(none.severity, Severity::Warn);
+    assert_eq!(none.key().subject, "alloc:none");
 }
 
 #[test]

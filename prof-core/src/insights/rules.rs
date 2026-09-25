@@ -6,7 +6,7 @@ use crate::analysis::{
     FindQuery, OverheadFlag, PairSource, Verdict, ZoneMatcher, busy_in, exact_percentiles,
     find_zones, fmt_ns,
 };
-use crate::capture::{Capture, TimeRange};
+use crate::capture::{Capture, FrameSet, TimeRange};
 use crate::location::LocationId;
 
 use super::{Evidence, Insight, InsightCtx, InsightKind, Rule, Severity, ms_to_ns};
@@ -26,7 +26,7 @@ pub fn builtin_rules() -> Vec<Box<dyn Rule>> {
         Box::new(IdleMainRule),
         Box::new(NoisyRule),
         Box::new(LockRule),
-        Box::new(ReservedRule),
+        Box::new(AllocRule),
     ]
 }
 
@@ -1157,32 +1157,334 @@ fn thread_name(capture: &Capture, thread: u32) -> String {
     )
 }
 
-// ── резерв ──────────────────────────────────────────────────────────────
+// ── alloc.churn / alloc.leak ────────────────────────────────────────────
 
-/// Зарезервированные виды (`alloc.*`): данных для них нет, но если
-/// бюджет задан — `Info`, что он не проверен (CI не должен молча считать
-/// его выполненным).
-#[derive(Copy, Clone, Debug, Default)]
-pub struct ReservedRule;
+/// Порог `alloc.churn` без бюджета: p95 выделений на кадр.
+const CHURN_P95_ALLOCS: u64 = 1_000;
+/// Рост без возврата без бюджета: не меньше 1 МиБ.
+const LEAK_MIN_BYTES: u64 = 1 << 20;
 
-impl Rule for ReservedRule {
-    fn id(&self) -> &'static str {
-        "reserved"
+/// `alloc.churn` и `alloc.leak` (учёт памяти, `prof-alloc`):
+///
+/// * `alloc.churn` — с бюджетом `[alloc] per_frame_max` /
+///   `bytes_per_frame_max`: кадр главного набора с выделениями (байтами)
+///   сверх предела — `Error` (худший кадр, горячие колсайты в нём); без
+///   бюджета — `Warn`, если p95 выделений на кадр ≥ 1000;
+/// * `alloc.leak` — «рост без возврата»: по последним `leak_frames`
+///   кадрам (120) «пол» занятой памяти (минимум кадра) вырос не меньше
+///   чем на `leak_min_bytes` (1 МиБ) и рос хотя бы в 1/8 кадров прогона
+///   (не одна ступенька загрузки) — `Warn`, с бюджетом — `Error`; живые на
+///   конец записи, если программа вышла (все потоки записи завершились),
+///   — `Warn`, с бюджетом `live_at_exit_max_bytes` — `Error` при
+///   превышении (выход не требуется). Доказательства — колсайт и стек
+///   самой тяжёлой группы, окно прогона, кадр.
+#[derive(Debug, Default)]
+pub struct AllocRule;
+
+impl AllocRule {
+    fn group_evidence(capture: &Capture, g: &crate::analysis::LeakGroup) -> Vec<Evidence> {
+        let mut out = Vec::new();
+        if !g.callsite.is_none() {
+            out.push(Evidence::callsite(capture, g.callsite));
+        }
+        if g.stack != 0 {
+            out.push(Evidence::Callstack {
+                id: g.stack,
+                text: crate::analysis::callstack_text(capture, g.stack, 6),
+            });
+        }
+        out
     }
 
-    fn evaluate(&self, _capture: &Capture, ctx: &InsightCtx<'_>) -> Vec<Insight> {
-        let mut out = Vec::new();
-        if ctx.budgets.alloc.is_some() {
-            out.push(
-                Insight::new(
-                    InsightKind::AllocChurn,
-                    Severity::Info,
-                    "[alloc] budget not evaluated: allocation tracking (prof-alloc) is not implemented yet",
-                )
-                .detail("reserved rule kinds alloc.churn / alloc.leak (SPEC §6, phase 6)")
-                .subject("alloc"),
+    fn groups_text(capture: &Capture, groups: &[crate::analysis::LeakGroup]) -> String {
+        let mut detail = String::new();
+        for g in groups.iter().take(5) {
+            let site = if g.callsite.is_none() {
+                "outside zones".to_owned()
+            } else {
+                name_of(capture, g.callsite)
+            };
+            let _ = write!(
+                detail,
+                "\n{} in {} ({}), pool {}",
+                crate::analysis::fmt_bytes(g.bytes as f64),
+                site,
+                if g.count == 1 {
+                    "1 block".to_owned()
+                } else {
+                    format!("{} blocks", g.count)
+                },
+                crate::analysis::pool_name(capture, g.pool)
             );
+            if g.stack != 0 {
+                let _ = write!(
+                    detail,
+                    "; stack #{}: {}",
+                    g.stack,
+                    crate::analysis::callstack_text(capture, g.stack, 6)
+                );
+            }
         }
+        detail
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn churn(
+        capture: &Capture,
+        budget: Option<&super::AllocBudget>,
+        report: &crate::analysis::MemoryReport,
+        out: &mut Vec<Insight>,
+    ) {
+        let set = capture.main_frames().map(FrameSet::location);
+        let frame_evidence_of = |f: &crate::analysis::FrameMem| {
+            let number = capture
+                .main_frames()
+                .map_or(f.index as u64, |s| s.frame_number(f.index));
+            frame_evidence(set.unwrap_or(LocationId::NONE), f.index, number, f.range)
+        };
+        let limits = [
+            (budget.and_then(|b| b.per_frame_max), false),
+            (budget.and_then(|b| b.bytes_per_frame_max), true),
+        ];
+        let budgeted = limits.iter().any(|l| l.0.is_some());
+        if report.frames.is_empty() {
+            if budgeted {
+                out.push(
+                    Insight::new(
+                        InsightKind::AllocChurn,
+                        Severity::Info,
+                        "[alloc] per-frame budget not evaluated: no frames in the capture",
+                    )
+                    .detail("mark frames with frame_mark!() to check allocations per frame")
+                    .subject("churn:no-frames"),
+                );
+            }
+            return;
+        }
+        let hot = |f: &crate::analysis::FrameMem| {
+            let r = crate::analysis::memory_report(
+                capture,
+                &crate::analysis::MemoryQuery {
+                    leak_frames: 0,
+                    ..crate::analysis::MemoryQuery::new(f.range)
+                },
+            );
+            r.top_callsites(crate::analysis::MemOrder::Count, 3)
+                .into_iter()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        for (limit, bytes) in limits {
+            let Some(limit) = limit else { continue };
+            let value =
+                |f: &crate::analysis::FrameMem| if bytes { f.alloc_bytes } else { f.allocs };
+            let over = report.frames.iter().filter(|f| value(f) > limit).count();
+            let Some(worst) = report
+                .frames
+                .iter()
+                .max_by_key(|f| (value(f), f.range.start_ns))
+            else {
+                continue;
+            };
+            if over == 0 {
+                continue;
+            }
+            let fmt = |v: u64| {
+                if bytes {
+                    crate::analysis::fmt_bytes(v as f64)
+                } else {
+                    format!("{v}")
+                }
+            };
+            let mut detail = format!(
+                "{over} of {} frames over the budget; worst frame {} allocations, {}",
+                report.frames.len(),
+                worst.allocs,
+                crate::analysis::fmt_bytes(worst.alloc_bytes as f64)
+            );
+            let rows = hot(worst);
+            for r in &rows {
+                let _ = write!(
+                    detail,
+                    "\n{}: {} allocations, {} in the frame",
+                    if r.callsite.is_none() {
+                        "outside zones".to_owned()
+                    } else {
+                        name_of(capture, r.callsite)
+                    },
+                    r.allocs,
+                    crate::analysis::fmt_bytes(r.alloc_bytes as f64)
+                );
+            }
+            let mut insight = Insight::new(
+                InsightKind::AllocChurn,
+                Severity::Error,
+                format!(
+                    "allocations per frame: {} {} > {}",
+                    fmt(value(worst)),
+                    if bytes { "allocated" } else { "allocations" },
+                    fmt(limit)
+                ),
+            )
+            .detail(detail)
+            .metric(value(worst) as f64, Some(limit as f64))
+            .subject(if bytes { "churn:bytes" } else { "churn:count" })
+            .with(frame_evidence_of(worst));
+            for r in rows.iter().filter(|r| !r.callsite.is_none()) {
+                insight = insight.with(Evidence::callsite(capture, r.callsite));
+            }
+            out.push(insight);
+        }
+        if !budgeted && report.churn.p95_allocs >= CHURN_P95_ALLOCS {
+            let c = report.churn;
+            let mut insight = Insight::new(
+                InsightKind::AllocChurn,
+                Severity::Warn,
+                format!(
+                    "allocation churn: p95 {} allocations per frame",
+                    c.p95_allocs
+                ),
+            )
+            .detail(format!(
+                "mean {:.0} allocations ({}) per frame over {} frames, max {} allocations",
+                c.mean_allocs,
+                crate::analysis::fmt_bytes(c.mean_bytes),
+                c.frames,
+                c.max_allocs
+            ))
+            .metric(c.p95_allocs as f64, Some(CHURN_P95_ALLOCS as f64))
+            .subject("churn:default");
+            if let Some(worst) = c.max_frame.and_then(|i| report.frames.get(i)) {
+                insight = insight.with(frame_evidence_of(worst));
+                for r in hot(worst).iter().filter(|r| !r.callsite.is_none()) {
+                    insight = insight.with(Evidence::callsite(capture, r.callsite));
+                }
+            }
+            out.push(insight);
+        }
+    }
+
+    fn leak(
+        capture: &Capture,
+        budget: Option<&super::AllocBudget>,
+        report: &crate::analysis::MemoryReport,
+        out: &mut Vec<Insight>,
+    ) {
+        if let Some(g) = &report.growth {
+            let (min_bytes, severity) = match budget.and_then(|b| b.leak_min_bytes) {
+                Some(v) => (v, Severity::Error),
+                None => (LEAK_MIN_BYTES, Severity::Warn),
+            };
+            let steady = (g.frames / 8).max(3);
+            if g.retained >= min_bytes && g.rising_frames >= steady {
+                let mut insight = Insight::new(
+                    InsightKind::AllocLeak,
+                    severity,
+                    format!(
+                        "memory grows without return: +{} over {} frames",
+                        crate::analysis::fmt_bytes(g.retained as f64),
+                        g.frames
+                    ),
+                )
+                .detail(format!(
+                    "the floor of live memory rose in {} of {} frames and never came back \
+                     (from {} to {}); still live from this span:{}",
+                    g.rising_frames,
+                    g.frames,
+                    crate::analysis::fmt_bytes(g.floor_min as f64),
+                    crate::analysis::fmt_bytes(g.floor_end as f64),
+                    Self::groups_text(capture, &g.groups)
+                ))
+                .metric(g.retained as f64, Some(min_bytes as f64))
+                .subject("growth")
+                .with(Evidence::range(g.range));
+                if let Some(top) = g.groups.first() {
+                    for e in Self::group_evidence(capture, top) {
+                        insight = insight.with(e);
+                    }
+                }
+                out.push(insight);
+            }
+        }
+        // Живые на конец записи.
+        let exited = capture.lanes().len() > 0 && capture.lanes().all(|l| l.is_exited());
+        let limit = budget.and_then(|b| b.live_at_exit_max_bytes);
+        let live: u64 = report.leaks.iter().map(|g| g.bytes).sum();
+        let (fire, severity) = match limit {
+            Some(max) => (live > max, Severity::Error),
+            None => (exited && live > 0, Severity::Warn),
+        };
+        if fire {
+            let count: u64 = report.leaks.iter().map(|g| g.count).sum();
+            let mut insight = Insight::new(
+                InsightKind::AllocLeak,
+                severity,
+                format!(
+                    "{} still live at the end of the recording ({count} blocks)",
+                    crate::analysis::fmt_bytes(live as f64)
+                ),
+            )
+            .detail(format!(
+                "{}grouped by allocation stack (or zone):{}",
+                if exited { "the program exited; " } else { "" },
+                Self::groups_text(capture, &report.leaks)
+            ))
+            .metric(live as f64, limit.map(|v| v as f64))
+            .subject("exit");
+            if let Some(top) = report.leaks.first() {
+                for e in Self::group_evidence(capture, top) {
+                    insight = insight.with(e);
+                }
+                insight = insight.with(Evidence::range(TimeRange::new(
+                    top.oldest_ns,
+                    capture.end_ns(),
+                )));
+            }
+            out.push(insight);
+        }
+    }
+}
+
+impl Rule for AllocRule {
+    fn id(&self) -> &'static str {
+        "alloc"
+    }
+
+    fn evaluate(&self, capture: &Capture, ctx: &InsightCtx<'_>) -> Vec<Insight> {
+        let budget = ctx.budgets.alloc.as_ref();
+        let mut out = Vec::new();
+        if capture.mem().is_empty() {
+            if budget.is_some() {
+                out.push(
+                    Insight::new(
+                        InsightKind::AllocChurn,
+                        Severity::Warn,
+                        "[alloc] budget: no memory records in the capture",
+                    )
+                    .detail(
+                        "install prof_alloc::ProfAlloc as #[global_allocator] (or record pools \
+                         with prof_core::mem::Pool) to check allocation budgets",
+                    )
+                    .subject("alloc:none"),
+                );
+            }
+            return out;
+        }
+        let frames = budget
+            .and_then(|b| b.leak_frames)
+            .map_or(crate::analysis::DEFAULT_LEAK_FRAMES, |n| {
+                usize::try_from(n).unwrap_or(usize::MAX)
+            });
+        let report = crate::analysis::memory_report(
+            capture,
+            &crate::analysis::MemoryQuery {
+                leak_frames: frames,
+                max_leak_groups: 16,
+                ..crate::analysis::MemoryQuery::new(capture.time_range())
+            },
+        );
+        Self::churn(capture, budget, &report, &mut out);
+        Self::leak(capture, budget, &report, &mut out);
         out
     }
 }

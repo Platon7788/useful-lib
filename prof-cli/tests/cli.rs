@@ -54,6 +54,14 @@ rel = 0.10
 min_abs_us = 50
 "#;
 
+/// Бюджет учёта памяти: churn синтетики (26 выделений на кадр) в
+/// пределах, рост без возврата (≈ 120 КиБ за 120 кадров) — нет.
+const BUDGETS_ALLOC: &str = r#"
+[alloc]
+per_frame_max = 100
+leak_min_bytes = 65536
+"#;
+
 const BUDGETS_TYPO: &str = r#"
 [frame.main]
 budjet_ms = 16
@@ -185,9 +193,18 @@ fn fixtures() -> &'static Path {
         write("junk.prof", b"definitely not a capture");
         write("restricted.prof", &restricted_capture());
         write("locks.prof", &locks_capture());
+        write(
+            "memory.prof",
+            &synth_stream(&SynthConfig {
+                frames: 200,
+                memory: true,
+                ..SynthConfig::default()
+            }),
+        );
         write("budgets_ok.toml", BUDGETS_OK.as_bytes());
         write("budgets_bad.toml", BUDGETS_BAD.as_bytes());
         write("budgets_typo.toml", BUDGETS_TYPO.as_bytes());
+        write("budgets_alloc.toml", BUDGETS_ALLOC.as_bytes());
         dir
     })
 }
@@ -255,6 +272,106 @@ fn info_text() {
     assert_eq!(v["recording"]["min_zone_ns"], 100);
     assert_eq!(v["recording"]["filtered_zones"]["count"], 3);
     assert_eq!(v["recording"]["restricted"][0]["state"], "off");
+}
+
+#[test]
+fn memory_in_info_stats_and_check() {
+    // Без записей памяти — ни строки, ни таблиц, ни ключа JSON.
+    assert!(!ok(&["info", "base.prof"]).contains("memory"));
+    let v: Value = serde_json::from_str(&ok(&["info", "base.prof", "--json"])).unwrap();
+    assert!(v.get("memory").is_none());
+
+    snapshot("info_memory", &ok(&["info", "memory.prof"]));
+    snapshot("stats_memory", &ok(&["stats", "memory.prof", "--top", "4"]));
+
+    let v: Value = serde_json::from_str(&ok(&["info", "memory.prof", "--json"])).unwrap();
+    let m = &v["memory"];
+    // 200 кадров: churn 24 в кадр, утечка 1 в кадр, текстура 1 в кадр.
+    assert_eq!(m["allocs"], 200 * 26);
+    assert_eq!(m["live_end_bytes"], 200 * 1024 + (256 << 10));
+    // Самая тяжёлая группа — живая текстура (256 КиБ), затем утечка `ai`.
+    assert_eq!(m["leaks"][0]["callsite"]["name"], "decode");
+    assert_eq!(m["leaks"][0]["pool"], "textures");
+    let ai = &m["leaks"][1];
+    assert_eq!(ai["callsite"]["name"], "ai");
+    assert_eq!(
+        (ai["bytes"].as_u64(), ai["blocks"].as_u64()),
+        (Some(200 * 1024), Some(200))
+    );
+    assert_eq!(
+        ai["where"],
+        "synth.exe+0x12340 ← synth.exe+0x20010 ← synth.exe+0x30100 ← ntdll.dll+0x51234"
+    );
+    assert_eq!(m["top_callsites"][0]["callsite"]["name"], "decode");
+    assert_eq!(m["churn"]["max_allocs"], 26);
+    assert!(m["growth"]["retained_bytes"].as_u64().unwrap() >= 100 * 1024);
+    let pools: Vec<&str> = m["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["pool"].as_str().unwrap())
+        .collect();
+    assert_eq!(pools, ["textures", "heap"]);
+
+    // Окно: только его события.
+    let v: Value = serde_json::from_str(&ok(&[
+        "stats",
+        "memory.prof",
+        "--range",
+        "0..100",
+        "--json",
+    ]))
+    .unwrap();
+    let allocs = v["memory"]["allocs"].as_u64().unwrap();
+    assert!(allocs > 0 && allocs < 200 * 26, "{allocs}");
+
+    // Без бюджета утечка 1 КиБ/кадр (≈ 120 КиБ за 120 кадров) ниже
+    // порога по умолчанию (1 МиБ): выводов alloc.* нет, код 0.
+    let r = prof(&["check", "memory.prof", "--format", "json"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    let kinds = |v: &Value| -> Vec<String> {
+        v["report"]["insights"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["kind"].as_str().unwrap().to_owned())
+            .filter(|k| k.starts_with("alloc."))
+            .collect()
+    };
+    assert!(kinds(&v).is_empty(), "{:?}", kinds(&v));
+    // С бюджетом `[alloc]`: рост без возврата — Error, churn в пределах.
+    let r = prof(&[
+        "check",
+        "memory.prof",
+        "--budgets",
+        "budgets_alloc.toml",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(kinds(&v), ["alloc.leak"]);
+    let leak = &v["report"]["insights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "alloc.leak")
+        .unwrap()
+        .clone();
+    assert_eq!(leak["severity"], "error");
+    assert!(
+        leak["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "callstack" && e["id"] == 1),
+        "{leak}"
+    );
+    snapshot(
+        "check_memory",
+        &prof(&["check", "memory.prof", "--budgets", "budgets_alloc.toml"]).stdout,
+    );
 }
 
 #[test]

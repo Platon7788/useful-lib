@@ -61,8 +61,9 @@ pub(crate) const MAX_CALLSITE_INDEX: usize = 1 << 20;
 /// плотные, с единицы; определения идут раньше зон).
 const CALLSITE_SLACK: usize = 1 << 16;
 
-/// Полуоткрытое окно `[start_ns, end_ns)` на оси захвата.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+/// Полуоткрытое окно `[start_ns, end_ns)` на оси захвата (по умолчанию —
+/// пустое `0..0`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TimeRange {
     /// Начало, включительно.
     pub start_ns: u64,

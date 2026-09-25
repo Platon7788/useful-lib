@@ -29,5 +29,5 @@ frame #193 48.5 ms (median 16.7 ms): narrowphase +37.8 ms self (39.4 ms vs typic
   <testcase classname="prof" name="thread.idle_main"/>
   <testcase classname="prof" name="zone.noisy"/>
   <testcase classname="prof" name="lock"/>
-  <testcase classname="prof" name="reserved"/>
+  <testcase classname="prof" name="alloc"/>
 </testsuite>

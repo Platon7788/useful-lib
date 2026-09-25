@@ -357,6 +357,8 @@ impl DispatchClientHandler for Handler {
     }
 
     fn on_message(&self, data: &[u8]) {
+        // Поток xshm: команды вьюера — не работа программы.
+        let _quiet = prof_core::mem::quiet();
         let Some((h, payload)) = Header::parse(data) else {
             return;
         };
@@ -556,6 +558,10 @@ enum Outcome {
 
 /// Цикл потока `prof-shm`.
 fn run(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>, lobby: &Beacon) {
+    // Поток транспорта — внутренний: его выделения (сообщения, история)
+    // не память программы, их учёт порождал бы новые события на каждой
+    // отправке (`prof_core::mem`).
+    prof_core::mem::quiet_thread();
     let mut backoff = Backoff::new();
     let mut skip_wait = false;
     loop {

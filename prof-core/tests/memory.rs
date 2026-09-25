@@ -462,3 +462,143 @@ proptest! {
         prop_assert_eq!(r.mem().live_len(), c.mem().live_len());
     }
 }
+
+// ── Правила alloc.* ─────────────────────────────────────────────────────
+
+/// `frames` кадров по 1 мс: в каждом `churn` коротких выделений в зоне 2 и
+/// утечка `leak` байт в зоне 3 со стеком 1; в конце поток выходит.
+fn leaky(frames: u64, churn: u64, leak: u64, exit: bool) -> Capture {
+    let id = LocationId::from_raw;
+    let mut c = Capture::new();
+    let mut w = BlockWriter::new();
+    w.begin(Vec::new(), 0, 0, 0);
+    w.def_callsite(
+        id(1),
+        &Location::new("frame", "src/main.rs", 1, "main").with_role(prof_core::Role::Frame),
+    );
+    w.def_callsite(id(2), &Location::new("churn", "src/a.rs", 2, "a"));
+    w.def_callsite(id(3), &Location::new("leaky", "src/b.rs", 3, "b"));
+    w.def_module(1, 0x7000_0000, 0x1_0000, r"C:\app\app.exe");
+    w.def_callstack(1, &[0x7000_1234, 0x7000_5678]);
+    c.ingest_block(&w.finish());
+    for f in 0..frames {
+        let t0 = f * 1_000_000;
+        w.begin(Vec::new(), 1, f, 0);
+        w.frame_mark(t0, id(1));
+        w.zone_begin(t0 + 1, id(2));
+        for k in 0..churn {
+            let p = 0x10_0000 + k * 64;
+            w.mem_alloc(t0 + 10 + k * 20, &alloc(p, 48));
+            w.mem_free(t0 + 20 + k * 20, p, 0, 0);
+        }
+        w.zone_end(t0 + 500_000, false);
+        w.zone_begin(t0 + 600_000, id(3));
+        w.mem_alloc(
+            t0 + 600_001,
+            &AllocRecord {
+                callstack: 1,
+                ..alloc(0x1000_0000 + f * 0x1_0000, leak)
+            },
+        );
+        w.zone_end(t0 + 700_000, false);
+        if f + 1 == frames {
+            w.frame_mark(t0 + 1_000_000, id(1));
+            if exit {
+                w.thread_exit(1);
+            }
+        }
+        c.ingest_block(&w.finish());
+    }
+    c
+}
+
+#[test]
+fn alloc_rules_find_churn_growth_and_exit_leaks_with_stacks() {
+    use prof_core::insights::{self, AllocBudget, Budgets, Evidence, InsightKind, Severity};
+    let c = leaky(150, 1_100, 16 << 10, true);
+    let report = insights::run(&c, &Budgets::default(), None);
+    let of = |k| report.of_kind(k).collect::<Vec<_>>();
+    let churn = of(InsightKind::AllocChurn);
+    assert_eq!(churn.len(), 1, "{churn:#?}");
+    assert_eq!(churn[0].severity, Severity::Warn);
+    assert!(
+        churn[0]
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Frame { .. }))
+    );
+    assert!(
+        churn[0]
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Callsite { name, .. } if name == "churn"))
+    );
+    let leaks = of(InsightKind::AllocLeak);
+    let growth = leaks
+        .iter()
+        .find(|i| i.key().subject == "growth")
+        .expect("рост");
+    assert_eq!(growth.severity, Severity::Warn);
+    assert!(growth.metric >= (100 * (16 << 10)) as f64);
+    let stack = growth
+        .evidence
+        .iter()
+        .find_map(|e| match e {
+            Evidence::Callstack { id, text } => Some((*id, text.clone())),
+            _ => None,
+        })
+        .expect("стек утечки");
+    assert_eq!(stack, (1, "app.exe+0x1234 ← app.exe+0x5678".to_owned()));
+    assert!(
+        growth
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Callsite { name, .. } if name == "leaky"))
+    );
+    let exit = leaks
+        .iter()
+        .find(|i| i.key().subject == "exit")
+        .expect("живые на выходе");
+    assert_eq!(exit.metric, (150 * (16 << 10)) as f64);
+
+    // С бюджетом — Error; ключи устойчивы.
+    let b = Budgets {
+        alloc: Some(AllocBudget {
+            per_frame_max: Some(100),
+            leak_min_bytes: Some(1 << 20),
+            live_at_exit_max_bytes: Some(0),
+            ..AllocBudget::default()
+        }),
+        ..Budgets::default()
+    };
+    let strict = insights::run(&c, &b, None);
+    assert!(strict.has_errors());
+    let keys: Vec<String> = strict
+        .insights
+        .iter()
+        .filter(|i| matches!(i.kind, InsightKind::AllocChurn | InsightKind::AllocLeak))
+        .map(|i| i.key().to_string())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "alloc.churn[churn:count]",
+            "alloc.leak[exit]",
+            "alloc.leak[growth]"
+        ],
+        "{keys:?}"
+    );
+
+    // Без утечки и churn — тихо.
+    let clean = insights::run(&leaky(150, 10, 0, true), &Budgets::default(), None);
+    assert_eq!(
+        clean
+            .insights
+            .iter()
+            .filter(|i| matches!(i.kind, InsightKind::AllocChurn | InsightKind::AllocLeak))
+            .count(),
+        0,
+        "{:#?}",
+        clean.insights
+    );
+}

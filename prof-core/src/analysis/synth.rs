@@ -11,13 +11,18 @@
 //! `cull`, `draw` × N, `submit`), рабочие потоки — `worker_job` →
 //! `decode` в каждом кадре. Фризы, замедление колсайта (регрессия) и
 //! потеря событий включаются настройками.
+//!
+//! Учёт памяти ([`SynthConfig::memory`]): в `physics` — короткоживущие
+//! выделения (churn), в `ai` — утечка 1 КиБ на кадр со своим стеком, в
+//! `decode` первого рабочего — текстура пула `textures`, освобождаемая в
+//! следующем кадре; модуль образа и стеки — в системном потоке.
 
 use std::borrow::Cow;
 
 use crate::capture::Capture;
 use crate::format::{
-    BlockWriter, ClockKind, Level, PlotDef, PlotFormat, Role, StreamInfo, put_block_frame,
-    put_index_and_footer,
+    AllocRecord, BlockWriter, ClockKind, Level, PlotDef, PlotFormat, Role, StreamInfo,
+    put_block_frame, put_index_and_footer,
 };
 use crate::location::{Location, LocationId};
 
@@ -53,6 +58,9 @@ pub struct SynthConfig {
     pub jitter: f64,
     /// Цена пары begin/end в заголовке, нс.
     pub zone_pair_ns: f64,
+    /// Писать учёт памяти (см. модуль); выключено — поток без записей
+    /// памяти, как до фазы 6.
+    pub memory: bool,
 }
 
 impl Default for SynthConfig {
@@ -74,6 +82,7 @@ impl Default for SynthConfig {
             drop_at_frame: None,
             jitter: 0.05,
             zone_pair_ns: 20.0,
+            memory: false,
         }
     }
 }
@@ -120,6 +129,47 @@ const NAMES: [(&str, &str, Role); 15] = [
 fn id(name: &str) -> LocationId {
     let i = NAMES.iter().position(|(n, ..)| *n == name).unwrap_or(0);
     LocationId::from_raw(u32::try_from(i + 1).unwrap_or(1))
+}
+
+/// Пул `textures` синтетики (колсайт после [`NAMES`]).
+fn pool_id() -> LocationId {
+    LocationId::from_raw(NAMES.len() as u32 + 1)
+}
+
+/// Адрес загрузки синтетического образа.
+const SYNTH_BASE: u64 = 0x7FF6_0000_0000;
+
+/// Стеки синтетики: 1 — утечка (`ai`), 2 — churn (`physics`), 3 — текстура.
+const SYNTH_STACKS: [[u64; 4]; 3] = [
+    [
+        SYNTH_BASE + 0x1_2340,
+        SYNTH_BASE + 0x2_0010,
+        SYNTH_BASE + 0x3_0100,
+        SYNTH_BASE + 0x100_0000 + 0x5_1234,
+    ],
+    [
+        SYNTH_BASE + 0x4_0200,
+        SYNTH_BASE + 0x2_0010,
+        SYNTH_BASE + 0x3_0100,
+        SYNTH_BASE + 0x100_0000 + 0x5_1234,
+    ],
+    [
+        SYNTH_BASE + 0x5_0300,
+        SYNTH_BASE + 0x6_0040,
+        SYNTH_BASE + 0x3_0100,
+        SYNTH_BASE + 0x100_0000 + 0x5_1234,
+    ],
+];
+
+fn synth_alloc(ptr: u64, size: u64, stack: u32, pool: u32) -> AllocRecord {
+    AllocRecord {
+        ptr,
+        size,
+        align: 16,
+        pool,
+        callstack: stack,
+        ..AllocRecord::default()
+    }
 }
 
 /// Поток одного потока ОС: блоки по ~32 КиБ.
@@ -214,6 +264,22 @@ pub fn synth_stream(cfg: &SynthConfig) -> Vec<u8> {
         sys.def_thread(2 + w, 2001 + u64::from(w), &format!("worker {w}"));
     }
     sys.def_plot(id("entities"), &PlotDef::new(PlotFormat::Number));
+    if cfg.memory {
+        sys.def_callsite(
+            pool_id(),
+            &Location::new("textures", "src/assets.rs", 5, "game::assets").with_role(Role::Pool),
+        );
+        sys.def_module(1, SYNTH_BASE, 0x40_0000, r"C:\games\synth.exe");
+        sys.def_module(
+            2,
+            SYNTH_BASE + 0x100_0000,
+            0x10_0000,
+            r"C:\Windows\System32\ntdll.dll",
+        );
+        for (stack, frames) in SYNTH_STACKS.iter().enumerate() {
+            sys.def_callstack(stack as u32 + 1, frames);
+        }
+    }
     put_block_frame(&mut out, &sys.finish());
 
     let mut g = Gen {
@@ -237,6 +303,16 @@ pub fn synth_stream(cfg: &SynthConfig) -> Vec<u8> {
         w.zone_begin(t, id("broadphase"));
         t += g.dur("broadphase", 800_000);
         w.zone_end(t, false);
+        if cfg.memory {
+            // Churn: короткоживущие выделения внутри `physics`.
+            for k in 0..24u64 {
+                let ptr = 0x10_0000 + k * 0x400;
+                let size = 32 << (k % 4);
+                w.mem_alloc(t + k * 20, &synth_alloc(ptr, size, 2, 0));
+                w.mem_free(t + k * 20 + 10, ptr, 0, 0);
+            }
+            t += 24 * 20;
+        }
         for _ in 0..4 {
             w.zone_begin(t, id("narrowphase"));
             let base = if hitch {
@@ -250,6 +326,13 @@ pub fn synth_stream(cfg: &SynthConfig) -> Vec<u8> {
         t += g.dur("physics", 100_000);
         w.zone_end(t, false); // physics
         w.zone_begin(t, id("ai"));
+        if cfg.memory {
+            // Утечка: 1 КиБ на кадр, никогда не освобождается.
+            w.mem_alloc(
+                t + 100,
+                &synth_alloc(0x4000_0000 + u64::from(f) * 0x1000, 1024, 1, 0),
+            );
+        }
         t += g.dur("ai", 1_500_000);
         w.zone_end(t, false);
         for _ in 0..cfg.tiny_per_frame {
@@ -310,6 +393,17 @@ pub fn synth_stream(cfg: &SynthConfig) -> Vec<u8> {
             w.zone_begin(start, id("worker_job"));
             let mut tt = start + g.dur("worker_job", 200_000);
             w.zone_begin(tt, id("decode"));
+            if cfg.memory && wi == 0 {
+                // Текстура пула: освобождается в следующем кадре.
+                let texture = |f: u32| 0x8000_0000 + u64::from(f % 2) * 0x10_0000;
+                if f > 0 {
+                    w.mem_free(tt + 50, texture(f - 1), 0, 0);
+                }
+                w.mem_alloc(
+                    tt + 100,
+                    &synth_alloc(texture(f), 256 << 10, 3, pool_id().raw()),
+                );
+            }
             tt += g.dur("decode", 2_000_000);
             w.zone_end(tt, false);
             tt += g.dur("worker_job", 300_000);

@@ -22,10 +22,10 @@
 //! ```
 //!
 //! Встроенные правила — [`builtin_rules`]; свои правила добавляются через
-//! [`run_rules`]. Виды `thread.starved` и `alloc.*` зарезервированы:
-//! данных для них нет до `prof-sys` / `prof-alloc` — правило только
-//! сообщает (`Info`), что заданный бюджет не проверен. `lock.*` —
-//! блокировки `prof_core::sync` ([`crate::sync`]).
+//! [`run_rules`]. Вид `thread.starved` зарезервирован: данных для него нет
+//! до `prof-sys`. `lock.*` — блокировки `prof_core::sync`
+//! ([`crate::sync`]); `alloc.*` — учёт памяти (`prof-alloc`,
+//! [`crate::mem`], [`crate::analysis::memory_report`]).
 
 mod budgets;
 mod rules;
@@ -44,8 +44,8 @@ pub use budgets::{
     RegressionBudget, ThreadBudget, ZoneBudget,
 };
 pub use rules::{
-    DataLossRule, FrameBudgetRule, FrameHitchRule, IdleMainRule, InstrumentationRule, LockRule,
-    NoisyRule, ProfilerRule, RegressionRule, ReservedRule, RestrictedRule, ZoneBudgetRule,
+    AllocRule, DataLossRule, FrameBudgetRule, FrameHitchRule, IdleMainRule, InstrumentationRule,
+    LockRule, NoisyRule, ProfilerRule, RegressionRule, RestrictedRule, ZoneBudgetRule,
     builtin_rules,
 };
 
@@ -109,9 +109,11 @@ pub enum InsightKind {
     /// `lock.long_hold` — долгое удержание блокировки, из-за которого
     /// ждали (или дольше бюджета).
     LockLongHold,
-    /// `alloc.churn` — резерв (`prof-alloc`).
+    /// `alloc.churn` — выделений (байт) на кадр больше бюджета или порога,
+    /// с горячими колсайтами.
     AllocChurn,
-    /// `alloc.leak` — резерв (`prof-alloc`).
+    /// `alloc.leak` — занятая память растёт без возврата за N кадров;
+    /// живые на выходе программы.
     AllocLeak,
 }
 
@@ -168,10 +170,7 @@ impl InsightKind {
     /// Зарезервирован: данных для правила ещё нет.
     #[must_use]
     pub const fn is_reserved(self) -> bool {
-        matches!(
-            self,
-            Self::ThreadStarved | Self::AllocChurn | Self::AllocLeak
-        )
+        matches!(self, Self::ThreadStarved)
     }
 }
 
@@ -229,6 +228,13 @@ pub enum Evidence {
         depth: u16,
         /// Начало, нс.
         start_ns: u64,
+    },
+    /// Стек вызовов (`DefCallstack`): адреса — `Capture::mem().callstack`.
+    Callstack {
+        /// Id стека.
+        id: u32,
+        /// Для людей: `модуль+0xсмещение ← …` (первые кадры).
+        text: String,
     },
 }
 
@@ -368,6 +374,7 @@ impl Insight {
                 .find_map(|e| match e {
                     Evidence::Callsite { id, .. } => Some(format!("callsite:{id}")),
                     Evidence::Thread { id, .. } => Some(format!("thread:{id}")),
+                    Evidence::Callstack { id, .. } => Some(format!("stack:{id}")),
                     _ => None,
                 })
                 .unwrap_or_else(|| self.title.clone())
@@ -625,7 +632,8 @@ mod tests {
             assert_eq!(InsightKind::from_id(k.id()), Some(k));
         }
         assert_eq!(InsightKind::from_id("nope"), None);
-        assert!(InsightKind::AllocLeak.is_reserved());
+        assert!(!InsightKind::AllocLeak.is_reserved());
+        assert!(InsightKind::ThreadStarved.is_reserved());
         assert!(!InsightKind::FrameHitch.is_reserved());
         assert!(Severity::Error > Severity::Warn && Severity::Warn > Severity::Info);
     }

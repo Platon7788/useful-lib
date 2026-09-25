@@ -40,8 +40,12 @@
 //! [hygiene]
 //! noisy_ratio = 4           # p99/p50 ≥ 4 — «шумный» колсайт (Info)
 //!
-//! [alloc]                   # резерв (prof-alloc, Фаза 6): читается, не проверяется
-//! per_frame_max = 200
+//! [alloc]                   # учёт памяти (prof-alloc): alloc.churn, alloc.leak
+//! per_frame_max = 200       # выделений на кадр главного набора — Error
+//! bytes_per_frame_max = 1048576   # байт выделений на кадр — Error
+//! leak_frames = 120         # «рост без возврата» — по последним N кадрам
+//! leak_min_bytes = 1048576  # рост не меньше — Error (без бюджета — Warn от 1 МиБ)
+//! live_at_exit_max_bytes = 0  # живых на конец записи больше — Error
 //! [lock."assets"]           # имя блокировки prof_core::sync (Mutex::named)
 //! wait_total_pct = 1        # поток ждёт ≥ 1 % своего времени жизни — Error
 //! max_hold_us = 2000        # удержание дольше 2 мс — Error
@@ -70,7 +74,7 @@ pub struct Budgets {
     pub thread: ThreadBudget,
     /// Пороги «гигиены» (только `Info`).
     pub hygiene: HygieneBudget,
-    /// Резерв: аллокации (`prof-alloc`, Фаза 6) — читается, не проверяется.
+    /// Учёт памяти (`alloc.churn`, `alloc.leak`).
     pub alloc: Option<AllocBudget>,
     /// Блокировки `prof_core::sync` по имени (`lock.hotspot`,
     /// `lock.long_hold`).
@@ -221,15 +225,23 @@ impl Default for HygieneBudget {
     }
 }
 
-/// Резерв: бюджет аллокаций (Фаза 6).
+/// Бюджет учёта памяти (правила `alloc.churn`, `alloc.leak`).
 #[derive(Clone, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct AllocBudget {
-    /// Аллокаций на кадр.
+    /// Предел выделений на кадр главного набора (любой кадр) — `Error`.
     pub per_frame_max: Option<u64>,
-    /// Байт на кадр.
+    /// Предел байт выделений на кадр — `Error`.
     pub bytes_per_frame_max: Option<u64>,
+    /// Кадров для «роста без возврата» (по умолчанию 120).
+    pub leak_frames: Option<u64>,
+    /// Рост без возврата не меньше — `Error` (без бюджета — `Warn` от
+    /// 1 МиБ).
+    pub leak_min_bytes: Option<u64>,
+    /// Живых байт на конец записи больше — `Error` (без бюджета — `Warn`,
+    /// если все потоки записи завершились: программа вышла).
+    pub live_at_exit_max_bytes: Option<u64>,
 }
 
 /// Бюджет блокировки (правила `lock.*`).

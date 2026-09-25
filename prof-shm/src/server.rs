@@ -434,6 +434,8 @@ impl DispatchHandler for Handler {
     }
 
     fn on_message(&self, client_id: u32, data: &[u8]) {
+        // Приём истории сессии — память вьюера-профайлера, не программы.
+        let _quiet = prof_core::mem::quiet();
         // xshm гарантирует: сообщения клиента — только после его
         // `on_client_connect`, так что сессия уже есть.
         let Some(s) = self.0.session(client_id) else {

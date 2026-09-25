@@ -42,6 +42,7 @@ fn evidence_text(c: &Capture, e: &Evidence) -> String {
             "zone on thread {thread_id}, depth {depth}, at {}",
             at(*start_ns, start)
         ),
+        Evidence::Callstack { id, text } => format!("stack #{id}: {text}"),
     }
 }
 

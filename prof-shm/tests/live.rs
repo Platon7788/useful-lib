@@ -155,6 +155,81 @@ fn producer_reconnects_to_a_new_viewer_with_history() {
     assert_eq!(producer.stats().failures, 0, "без ошибок и отступов");
 }
 
+/// Учёт памяти (фаза 6) идёт по транспорту обычными блоками: выделения,
+/// освобождения, пулы, стеки и модули (определения — из источника
+/// расширения, в том числе в истории до подключения вьюера).
+#[test]
+fn memory_records_reach_the_viewer_with_stacks_and_modules() {
+    use prof_core::format::AllocRecord;
+    use prof_core::mem::{DefSource, Definition};
+    struct Defs;
+    impl DefSource for Defs {
+        fn definitions(&self, from: u64, emit: &mut dyn FnMut(Definition<'_>)) -> u64 {
+            if from == 0 {
+                emit(Definition::Module {
+                    id: 1,
+                    base: 0x7000_0000,
+                    size: 0x1_0000,
+                    path: "shm.exe",
+                });
+                emit(Definition::Callstack {
+                    id: 1,
+                    frames: &[0x7000_1234, 0x7000_2000],
+                });
+            }
+            1
+        }
+    }
+    static DEFS: Defs = Defs;
+    prof_core::mem::register_definitions(&DEFS);
+    let lobby = lobby();
+    let p = profiler();
+    let zone = LocationSlot::new();
+    let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
+    {
+        let _z = p.zone(&zone, Location::new("shm.load", file!(), line!(), "shm"));
+        p.advance(10);
+        for i in 0..100u64 {
+            assert!(p.record_mem_alloc(&AllocRecord {
+                ptr: 0x10_0000 + i * 64,
+                size: 64,
+                align: 8,
+                callstack: 1,
+                ..AllocRecord::default()
+            }));
+            p.advance(10);
+        }
+        for i in 0..40u64 {
+            assert!(p.record_mem_free(0x10_0000 + i * 64, 0));
+            p.advance(10);
+        }
+    }
+    // Вьюер подключается после записи: память — из истории.
+    let server = ShmServer::start(&lobby).unwrap();
+    let session = first_session(&server);
+    until("память в истории вьюера", || {
+        session.live().read().mem().live_len() == 60
+    });
+    let cap = session.live().read();
+    let m = cap.mem();
+    assert_eq!(m.live_bytes(), 60 * 64);
+    assert_eq!(m.totals().allocs, 100);
+    assert_eq!(m.callstack(1), Some(&[0x7000_1234, 0x7000_2000][..]));
+    assert_eq!(
+        m.module_of(0x7000_1234).map(|(m, off)| (m.id, off)),
+        Some((1, 0x1234))
+    );
+    let zone_id = zone.get().unwrap();
+    assert_eq!(m.callsite(zone_id).map(|c| c.allocs), Some(100));
+    // Живые данные после подключения.
+    assert!(p.record_mem_free(0x10_0000 + 40 * 64, 0));
+    until("живое освобождение", || {
+        session.live().read().mem().live_len() == 59
+    });
+    assert_eq!(session.stats().lost_messages, 0);
+    producer.stop();
+}
+
 /// Регрессия (аудит 2026-09-25): все определения шли одним сообщением —
 /// при сотнях колсайтов `MessageTooLarge` и шторм переподключений.
 #[test]

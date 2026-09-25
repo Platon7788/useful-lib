@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use prof_core::analysis::{
     CompareMetric, CompareOptions, DiffRow, FindQuery, FrameAnalysis, FrameOptions, FrameTable,
-    GroupBy, GroupKey, LockSummary, OverheadOptions, PairSource, ZoneMatcher, analyze_frames,
-    compare, data_loss, find_zones, frame_set_name, lock_report, overhead, per_frame_stats,
+    GroupBy, GroupKey, LockSummary, MemOrder, MemoryQuery, MemoryReport, OverheadOptions,
+    PairSource, ZoneMatcher, analyze_frames, callstack_text, compare, data_loss, find_zones,
+    fmt_bytes, frame_set_name, lock_report, memory_report, overhead, per_frame_stats, pool_name,
     resolve_frame_set, thread_usage,
 };
 use prof_core::{Capture, LocationId, ScopeStats, StatsOrder, StatsQuery, StatsScratch, TimeRange};
@@ -219,6 +220,204 @@ fn locks_json(c: &Capture, o: &LockOverview, top: usize) -> Value {
     })
 }
 
+// ── память ──────────────────────────────────────────────────────────────
+
+/// Сколько строк памяти показывает `info` (колсайты, утечки).
+const INFO_TOP_MEMORY: usize = 5;
+
+/// Учёт памяти за окно (SPEC §5.6). `None` — записей памяти нет (тогда
+/// `info`/`stats` о ней молчат).
+fn memory_overview(c: &Capture, range: TimeRange) -> Option<MemoryReport> {
+    if c.mem().is_empty() {
+        return None;
+    }
+    Some(memory_report(
+        c,
+        &MemoryQuery {
+            max_leak_groups: 64,
+            ..MemoryQuery::new(range)
+        },
+    ))
+}
+
+fn mem_site(c: &Capture, id: LocationId) -> String {
+    if id.is_none() {
+        "(outside zones)".to_owned()
+    } else {
+        name_of(c, id)
+    }
+}
+
+/// Строка-итог: выделения, освобождения, живое, пик, пулы, утечки.
+fn memory_line(c: &Capture, r: &MemoryReport) -> String {
+    let s = &r.summary;
+    let est = if s.sampled { "~" } else { "" };
+    let mut line = format!(
+        "{} allocations ({est}{}), {} frees ({est}{}), net {est}{}; live {est}{} at end, \
+         peak {est}{}",
+        s.allocs,
+        fmt_bytes(s.alloc_bytes as f64),
+        s.frees,
+        fmt_bytes(s.free_bytes as f64),
+        fmt_bytes(s.net() as f64),
+        fmt_bytes(s.live_end as f64),
+        s.peak.map_or_else(
+            || "-".to_owned(),
+            |p| format!("{} at {}", fmt_bytes(p.0 as f64), at(p.1, c.start_ns()))
+        ),
+    );
+    let _ = write!(
+        line,
+        "; {} pool(s), {} leak group(s) ({est}{})",
+        r.pools.len(),
+        r.leaks.len(),
+        fmt_bytes(r.leaks.iter().map(|g| g.bytes).sum::<u64>() as f64)
+    );
+    if s.sampled {
+        let _ = write!(
+            line,
+            "; sampled every ~{}",
+            fmt_bytes(s.sample_bytes as f64)
+        );
+    }
+    if s.uncertain.0 > 0 {
+        let _ = write!(
+            line,
+            "; {} block(s) ({}) of unknown fate (restarted)",
+            s.uncertain.0,
+            fmt_bytes(s.uncertain.1 as f64)
+        );
+    }
+    if s.unknown_frees + s.missed_frees > 0 {
+        let _ = write!(
+            line,
+            "; {} free(s) of unknown blocks, {} lost free(s)",
+            s.unknown_frees, s.missed_frees
+        );
+    }
+    line
+}
+
+/// Таблицы: колсайты по байтам, утечки, пулы (если их больше одного).
+fn memory_tables(c: &Capture, r: &MemoryReport, top: usize, out: &mut String) {
+    let rows = r.top_callsites(MemOrder::Bytes, top);
+    if !rows.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nmemory by zone (top {} of {} by bytes)",
+            rows.len(),
+            r.callsites.len()
+        );
+        let mut t = Table::new(
+            &[
+                "zone",
+                "allocs",
+                "bytes",
+                "frees",
+                "net",
+                "live",
+                "max/frame",
+            ],
+            &[0],
+        );
+        for row in rows {
+            t.row(vec![
+                mem_site(c, row.callsite),
+                row.allocs.to_string(),
+                fmt_bytes(row.alloc_bytes as f64),
+                row.frees.to_string(),
+                fmt_bytes(row.net() as f64),
+                fmt_bytes(row.live_bytes as f64),
+                row.max_allocs_per_frame.to_string(),
+            ]);
+        }
+        t.render(out, 2);
+    }
+    if !r.leaks.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nlive at end (top {} of {} groups)",
+            top.min(r.leaks.len()),
+            r.leaks.len()
+        );
+        let mut t = Table::new(&["bytes", "blocks", "zone", "pool", "stack"], &[2, 3, 4]);
+        for g in r.leaks.iter().take(top) {
+            t.row(vec![
+                fmt_bytes(g.bytes as f64),
+                g.count.to_string(),
+                mem_site(c, g.callsite),
+                pool_name(c, g.pool),
+                if g.stack == 0 {
+                    "-".to_owned()
+                } else {
+                    callstack_text(c, g.stack, 3)
+                },
+            ]);
+        }
+        t.render(out, 2);
+    }
+    if r.pools.len() > 1 {
+        out.push_str("\npools\n");
+        let mut t = Table::new(&["pool", "live", "peak", "allocs", "frees"], &[0]);
+        for p in &r.pools {
+            t.row(vec![
+                pool_name(c, p.pool),
+                fmt_bytes(p.live_end as f64),
+                p.peak
+                    .map_or_else(|| "-".to_owned(), |x| fmt_bytes(x.0 as f64)),
+                p.allocs.to_string(),
+                p.frees.to_string(),
+            ]);
+        }
+        t.render(out, 2);
+    }
+}
+
+fn memory_json(c: &Capture, r: &MemoryReport, top: usize) -> Value {
+    let s = &r.summary;
+    let peak = |p: Option<(u64, u64)>| p.map(|(bytes, ns)| json!({ "bytes": bytes, "at_ns": ns }));
+    json!({
+        "allocs": s.allocs, "frees": s.frees, "reallocs": s.reallocs,
+        "alloc_bytes": s.alloc_bytes, "free_bytes": s.free_bytes, "net_bytes": s.net(),
+        "live_start_bytes": s.live_start, "live_end_bytes": s.live_end,
+        "peak": peak(s.peak), "peak_all": peak(s.peak_all),
+        "sampled": s.sampled, "sample_bytes": s.sample_bytes,
+        "uncertain": { "blocks": s.uncertain.0, "bytes": s.uncertain.1 },
+        "unknown_frees": s.unknown_frees, "missed_frees": s.missed_frees,
+        "churn": {
+            "frames": r.churn.frames, "mean_allocs": r.churn.mean_allocs,
+            "p95_allocs": r.churn.p95_allocs, "max_allocs": r.churn.max_allocs,
+            "mean_bytes": r.churn.mean_bytes, "max_bytes": r.churn.max_bytes,
+        },
+        "growth": r.growth.as_ref().map(|g| json!({
+            "frames": g.frames, "retained_bytes": g.retained, "rising_frames": g.rising_frames,
+            "floor_min_bytes": g.floor_min, "floor_end_bytes": g.floor_end,
+        })),
+        "top_callsites": r.top_callsites(MemOrder::Bytes, top).iter().map(|x| json!({
+            "callsite": callsite_json(c, x.callsite),
+            "allocs": x.allocs, "alloc_bytes": x.alloc_bytes,
+            "frees": x.frees, "free_bytes": x.free_bytes, "net_bytes": x.net(),
+            "live": x.live, "live_bytes": x.live_bytes,
+            "max_allocs_per_frame": x.max_allocs_per_frame,
+        })).collect::<Vec<_>>(),
+        "leaks": r.leaks.iter().take(top).map(|g| json!({
+            "bytes": g.bytes, "blocks": g.count, "callsite": callsite_json(c, g.callsite),
+            "pool": pool_name(c, g.pool), "stack": g.stack,
+            "frames": c.mem().callstack(g.stack).map(|f| f.iter().map(|a| format!("0x{a:X}")).collect::<Vec<_>>()),
+            "where": callstack_text(c, g.stack, 8),
+            "oldest_ns": g.oldest_ns, "newest_ns": g.newest_ns,
+        })).collect::<Vec<_>>(),
+        "pools": r.pools.iter().map(|p| json!({
+            "pool": pool_name(c, p.pool), "id": p.pool,
+            "live_start_bytes": p.live_start, "live_end_bytes": p.live_end,
+            "peak": peak(p.peak), "allocs": p.allocs, "frees": p.frees,
+        })).collect::<Vec<_>>(),
+        "sizes": r.sizes.buckets().map(|(lo, hi, n, bytes)| json!({
+            "from": lo, "to": hi, "allocs": n, "bytes": bytes,
+        })).collect::<Vec<_>>(),
+    })
+}
+
 // ── info ────────────────────────────────────────────────────────────────
 
 /// Строка `recording`: настройки записи и то, что намеренно не пишется
@@ -303,6 +502,7 @@ pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
     let messages: usize = c.lanes().map(|l| l.messages().len()).sum();
     let span = c.time_range();
     let locks = lock_overview(&c, TimeRange::all());
+    let memory = memory_overview(&c, TimeRange::all());
     if as_json {
         let mut v = json!({
             "file": path.display().to_string(),
@@ -360,6 +560,9 @@ pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
         });
         if let Some(o) = &locks {
             v["locks"] = locks_json(&c, o, INFO_TOP_LOCKS);
+        }
+        if let Some(r) = &memory {
+            v["memory"] = memory_json(&c, r, INFO_TOP_MEMORY);
         }
         return Ok(Output::ok(to_json(&v)));
     }
@@ -478,6 +681,9 @@ pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
     if let Some(o) = &locks {
         kv(&mut out, "locks", locks_line(o));
     }
+    if let Some(r) = &memory {
+        kv(&mut out, "memory", memory_line(&c, r));
+    }
     if !frames.is_empty() {
         out.push_str("\nframe sets\n");
         let mut t = Table::new(
@@ -527,6 +733,9 @@ pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
     t.render(&mut out, 2);
     if let Some(o) = &locks {
         locks_table(&c, o, INFO_TOP_LOCKS, &mut out);
+    }
+    if let Some(r) = &memory {
+        memory_tables(&c, r, INFO_TOP_MEMORY, &mut out);
     }
     Ok(Output::ok(out))
 }
@@ -687,6 +896,7 @@ pub(crate) fn stats(a: &StatsArgs) -> Result<Output, Fail> {
         "whole capture".to_owned()
     };
     let locks = lock_overview(&c, range);
+    let memory = memory_overview(&c, range);
     if a.json {
         let mut v = if a.thread {
             json!({
@@ -711,6 +921,9 @@ pub(crate) fn stats(a: &StatsArgs) -> Result<Output, Fail> {
         };
         if let Some(o) = &locks {
             v["locks"] = locks_json(&c, o, a.top);
+        }
+        if let Some(r) = &memory {
+            v["memory"] = memory_json(&c, r, a.top);
         }
         return Ok(Output::ok(to_json(&v)));
     }
@@ -748,6 +961,10 @@ pub(crate) fn stats(a: &StatsArgs) -> Result<Output, Fail> {
     if let Some(o) = &locks {
         let _ = writeln!(out, "\nlocks: {}", locks_line(o));
         locks_table(&c, o, a.top, &mut out);
+    }
+    if let Some(r) = &memory {
+        let _ = writeln!(out, "\nmemory: {}", memory_line(&c, r));
+        memory_tables(&c, r, a.top, &mut out);
     }
     Ok(Output::ok(out))
 }

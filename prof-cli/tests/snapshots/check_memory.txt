@@ -1,0 +1,22 @@
+prof check memory.prof with budgets budgets_alloc.toml: 1 error(s), 2 warning(s), 0 info
+
+ERROR alloc.leak               memory grows without return: +119 KiB over 120 frames
+      the floor of live memory rose in 119 of 120 frames and never came back (from 80.0 KiB to 199 KiB); still live from this span:
+      119 KiB in ai (119 blocks), pool heap; stack #1: synth.exe+0x12340 ← synth.exe+0x20010 ← synth.exe+0x30100 ← ntdll.dll+0x51234
+      -> range 1.334 s .. 3.395 s
+      -> callsite ai
+      -> stack #1: synth.exe+0x12340 ← synth.exe+0x20010 ← synth.exe+0x30100 ← ntdll.dll+0x51234
+
+WARN  frame.hitch              frame: 2 hitches in 200 frames (1.0 %), worst 48.4 ms (2.9x median)
+      median frame 16.7 ms, p99 16.7 ms, hitch = 2x rolling median (120 frames)
+      frame #193 48.4 ms (median 16.7 ms): narrowphase +39.1 ms self (40.7 ms vs typical 1.60 ms)
+      frame #96 46.6 ms (median 16.7 ms): narrowphase +37.5 ms self (39.1 ms vs typical 1.60 ms)
+      -> frame #193 at 3.247 s (48.4 ms)
+      -> frame #96 at 1.600 s (46.6 ms)
+      -> callsite narrowphase
+
+WARN  overhead.instrumentation tiny: instrumentation ~0.087 % of parent (40000 calls, mean 30 ns)
+      zone is barely longer than the instrumentation: 40000 calls x 20.0 ns/pair = 800 us; candidate for sampling or removal
+      -> callsite tiny
+
+result: FAIL
