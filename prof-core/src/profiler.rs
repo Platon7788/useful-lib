@@ -1876,6 +1876,9 @@ impl Profiler {
         // Выделения привязки полосы не пишутся: хук аллокатора иначе
         // вернулся бы сюда же (полоса ещё не привязана) под замками.
         let _quiet = crate::mem::quiet();
+        if crate::mem::quiet_internal_thread() {
+            return false;
+        }
         let id = self.id();
         let migrated = LOCAL
             .try_with(|local| {
@@ -2602,11 +2605,12 @@ impl Shared {
             c.def_cursors[i] = to;
         }
         // Учёт памяти перезапущен (после паузы или смены семплинга) —
-        // отметка, если записи памяти уже были.
+        // отметка, если записи памяти уже были (иначе перезапускать нечего)
+        // или включён семплинг (история узнаёт шаг).
         let epoch = *lock(&self.mem_epoch);
         if epoch.generation != c.mem_epoch_seen {
             c.mem_epoch_seen = epoch.generation;
-            if c.mem_seen {
+            if c.mem_seen || epoch.sample != 0 {
                 sys.writer(c, out).mem_sample_mark(epoch.tick, epoch.sample);
             }
         }
@@ -2792,6 +2796,13 @@ impl Shared {
                 roll(&mut w, &mut out, &mut open);
                 write_definition(&mut w, d);
             });
+        }
+        // Семплинг учёта памяти: поздний синк узнаёт шаг (выделений до его
+        // подключения у него нет — «перезапуск» ничего не делает неясным).
+        let epoch = *lock(&self.mem_epoch);
+        if epoch.on && epoch.sample != 0 {
+            roll(&mut w, &mut out, &mut open);
+            w.mem_sample_mark(epoch.tick, epoch.sample);
         }
         let tick = self.hot.clock.now();
         for (id, state) in control::callsite_states() {
@@ -3217,6 +3228,9 @@ impl Local {
     #[inline(never)]
     fn bind_slow(&mut self, profiler: &Profiler) -> Option<&mut Binding> {
         let _quiet = crate::mem::quiet();
+        if crate::mem::quiet_internal_thread() {
+            return None;
+        }
         let id = profiler.id();
         if let Some(index) = self.bindings.iter().position(|b| b.id == id) {
             self.bindings.swap(0, index);

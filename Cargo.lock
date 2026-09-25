@@ -452,6 +452,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "prof-alloc"
+version = "0.1.0"
+dependencies = [
+ "divan",
+ "loom",
+ "prof-core",
+]
+
+[[package]]
 name = "prof-cli"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,59 @@
+[package]
+name                   = "prof-alloc"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+description            = "Opt-in #[global_allocator] wrapper for prof-core memory accounting: allocation/free/realloc events, byte sampling, deduplicated call stacks (ntdll RtlCaptureStackBackTrace), modules. Minimal audited unsafe."
+
+# Учёт памяти prof-core (SPEC фаза 6): обёртка `#[global_allocator]` над
+# любым `GlobalAlloc`. Запись, пулы, семплинг, формат и анализ — в prof-core
+# (`prof_core::mem`, `forbid(unsafe_code)`); здесь — только то, что без
+# `unsafe` невозможно:
+#
+# * реализация `GlobalAlloc` (трейт `unsafe`);
+# * захват стека `RtlCaptureStackBackTrace`, границы функций
+#   `RtlLookupFunctionEntry` (калибровка), модули `RtlPcToFileHeader` /
+#   `RtlImageNtHeader` / `LdrGetDllFullName` под `LdrAddRefDll` — прямой
+#   линковкой с ntdll (Windows x86-64 и AArch64; на прочих целях стеков
+#   нет, честно: `callstacks_supported() == false`).
+#
+# Каждый блок `unsafe` несёт `// SAFETY:` (clippy
+# `undocumented_unsafe_blocks` = deny, одна операция на блок).
+
+[features]
+# Счётчик входов в медленный путь хука (после проверки слова) — только для
+# тестов «выключенный учёт = одна загрузка флага». Не API.
+test-counters = []
+
+[dependencies]
+prof-core = { path = "../prof-core", default-features = false }
+
+[dev-dependencies]
+divan     = "0.1.21"
+prof-core = { path = "../prof-core", features = ["fast", "tsc"] }
+
+# Модельная проверка таблицы стеков (`RUSTFLAGS="--cfg loom"`, tests/loom.rs).
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[[bench]]
+name    = "alloc"
+harness = false
+
+[[example]]
+name = "leak_and_churn"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs           = "warn"
+unexpected_cfgs        = { level = "warn", check-cfg = ["cfg(loom)"] }
+
+[lints.clippy]
+all                           = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks    = "deny"
+multiple_unsafe_ops_per_block = "deny"
+must_use_candidate            = "warn"
+missing_errors_doc            = "warn"
+missing_panics_doc            = "warn"

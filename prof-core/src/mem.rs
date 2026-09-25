@@ -181,6 +181,24 @@ pub fn quiet_thread() {
     std::mem::forget(quiet());
 }
 
+/// Имена внутренних потоков профайлера (prof-core, prof-shm).
+const INTERNAL_THREADS: [&str; 3] = ["prof-collector", "prof-ingest", "prof-shm"];
+
+/// Первая запись потока (привязка кольца): внутренний поток профайлера,
+/// ещё не ставший «тихим», — `std` выделяет память на старте потока (имя
+/// потока ОС) до первой строки его кода. Такой поток становится «тихим»
+/// сразу, и записи от него нет (иначе в истории появлялась бы дорожка
+/// внутреннего потока с одним выделением). Холодный путь.
+pub(crate) fn quiet_internal_thread() -> bool {
+    let internal = std::thread::current()
+        .name()
+        .is_some_and(|n| INTERNAL_THREADS.contains(&n));
+    if internal {
+        quiet_thread();
+    }
+    internal
+}
+
 /// Поток сейчас «тихий» ([`quiet`], [`quiet_thread`], внутри хука).
 #[must_use]
 pub fn is_quiet() -> bool {
