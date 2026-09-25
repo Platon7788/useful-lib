@@ -26,15 +26,16 @@
 //!
 //! # Снимок
 //!
-//! Живое множество — персистентная хеш-таблица ([`super::pmap`]), события
-//! и точки рядов — кусочные хранилища, агрегаты и ряды — ячейки «своё /
-//! общее»: снимок истории `O(1)`, как у остального [`super::Capture`].
+//! Живое множество — слоты в кусочном хранилище с индексом только для
+//! приёма ([`super::liveset`]), события и точки рядов — кусочные
+//! хранилища, агрегаты и ряды — ячейки «своё / общее»: снимок истории
+//! `O(1)`, как у остального [`super::Capture`].
 
 use std::sync::Arc;
 
 use super::chunked::{ChunkSlice, ChunkedVec};
 use super::cow::CowCell;
-use super::pmap::{PMap, key_hash};
+use super::liveset::LiveSet;
 use super::{FastMap, TimeRange};
 use crate::format::{AllocRecord, ReallocRecord};
 use crate::location::LocationId;
@@ -444,9 +445,19 @@ pub struct MemSeries {
     data: CowCell<SeriesData>,
 }
 
+/// Двоичный логарифм [`FAN`].
+const FAN_SHIFT: u32 = FAN.trailing_zeros();
+
+/// Сдвиг номера точки в номер блока уровня `level` (деление — сдвигом:
+/// на горячем пути приёма).
+#[inline]
+const fn block_shift(level: usize) -> u32 {
+    FAN_SHIFT * (level as u32 + 1)
+}
+
 #[inline]
 const fn block_size(level: usize) -> u64 {
-    FAN.pow(level as u32 + 1)
+    1 << block_shift(level)
 }
 
 impl SeriesData {
@@ -486,7 +497,7 @@ impl SeriesData {
     /// Учесть новую последнюю точку `abs` во всех уровнях.
     fn extend_levels(&mut self, abs: u64, a: Agg) {
         for k in 0..LEVELS {
-            let block = abs / block_size(k);
+            let block = abs >> block_shift(k);
             let level = &mut self.levels[k];
             if level.is_empty() {
                 self.level_first[k] = block;
@@ -510,7 +521,7 @@ impl SeriesData {
         let end = self.first_abs + self.points.len() as u64;
         for k in 0..LEVELS {
             let size = block_size(k);
-            let b0 = (abs / size).max(self.level_first[k]);
+            let b0 = (abs >> block_shift(k)).max(self.level_first[k]);
             let keep = usize::try_from(b0 - self.level_first[k]).unwrap_or(usize::MAX);
             self.levels[k].truncate(keep.min(self.levels[k].len()));
             if self.levels[k].is_empty() {
@@ -532,8 +543,8 @@ impl SeriesData {
                         }
                     }
                 } else {
-                    let sub = block_size(k - 1);
-                    for sb in lo / sub..=(hi - 1) / sub {
+                    let sub_shift = block_shift(k - 1);
+                    for sb in lo >> sub_shift..=(hi - 1) >> sub_shift {
                         let i = sb.saturating_sub(self.level_first[k - 1]);
                         if sb >= self.level_first[k - 1]
                             && let Some(&x) = self.levels[k - 1].get(i as usize)
@@ -574,14 +585,14 @@ impl SeriesData {
         loop {
             let next = unit * FAN;
             // Край слева до кратного `next` и справа — поштучно на этом уровне.
-            while a < b && a % next != 0 {
+            while a < b && a & (next - 1) != 0 {
                 let x = self.agg_at(level, a, unit, &point);
                 if let Some(x) = x {
                     take(x, &mut acc);
                 }
                 a += unit;
             }
-            while a < b && b % next != 0 {
+            while a < b && b & (next - 1) != 0 {
                 b -= unit;
                 if let Some(x) = self.agg_at(level, b, unit, &point) {
                     take(x, &mut acc);
@@ -619,7 +630,7 @@ impl SeriesData {
         match level {
             None => point(abs),
             Some(k) => {
-                let block = abs / unit;
+                let block = abs >> unit.trailing_zeros();
                 let i = block.checked_sub(self.level_first[k])?;
                 self.levels[k].get(i as usize).copied()
             }
@@ -647,7 +658,7 @@ impl SeriesData {
         self.points.drain_front(k);
         self.first_abs += k as u64;
         for lvl in 0..LEVELS {
-            let first_block = self.first_abs / block_size(lvl);
+            let first_block = self.first_abs >> block_shift(lvl);
             let drop = first_block.saturating_sub(self.level_first[lvl]) as usize;
             let drop = drop.min(self.levels[lvl].len());
             if drop > 0 {
@@ -901,7 +912,7 @@ pub struct MemTrack {
     /// События истории по времени.
     events: ChunkedVec<MemEvent>,
     /// Живое множество.
-    live: PMap<LiveAlloc>,
+    live: LiveSet,
     /// Пулы в порядке появления (общий — первым, когда он есть).
     pools: Vec<PoolTrack>,
     pool_of: FastMap<u32, usize>,
@@ -976,9 +987,7 @@ impl MemTrack {
     /// Живое выделение по адресу (последняя версия).
     #[must_use]
     pub fn live_at(&self, space: u32, ptr: u64) -> Option<&LiveAlloc> {
-        self.live.find_best(key_hash(space, ptr), |e| {
-            (e.space == space && e.ptr == ptr).then_some(e.time_ns)
-        })
+        self.live.find_best(space, ptr, |e| Some(e.time_ns))
     }
 
     /// Выделение до последнего перезапуска учёта: его освобождение могло
@@ -1020,10 +1029,14 @@ impl MemTrack {
         self.pool_of.get(&id).map(|&i| &self.pools[i])
     }
 
-    /// Ряд занятой памяти всех пулов.
+    /// Ряд занятой памяти всех пулов (с одним пулом — его ряд: второй не
+    /// ведётся).
     #[must_use]
-    pub const fn total(&self) -> &MemSeries {
-        &self.total
+    pub fn total(&self) -> &MemSeries {
+        match self.pools.as_slice() {
+            [only] => &only.series,
+            _ => &self.total,
+        }
     }
 
     /// Счётчики хранимой истории по колсайтам зон (`NONE` — вне зон), в
@@ -1316,6 +1329,11 @@ impl MemTrack {
         if let Some(&i) = self.pool_of.get(&id) {
             return i;
         }
+        // Второй пул: общий ряд начинается с ряда первого (пока пул один,
+        // общий ряд — его ряд, отдельно не ведётся).
+        if let [only] = self.pools.as_slice() {
+            self.total = only.series.clone();
+        }
         self.pools.push(PoolTrack {
             id,
             ..PoolTrack::default()
@@ -1361,7 +1379,9 @@ impl MemTrack {
         p.live_count = p.live_count.saturating_add_signed(count);
         p.live_bytes = p.live_bytes.saturating_add_signed(bytes);
         p.series.add(t, bytes);
-        self.total.add(t, bytes);
+        if self.pools.len() > 1 {
+            self.total.add(t, bytes);
+        }
     }
 
     fn apply_alloc(
@@ -1372,7 +1392,6 @@ impl MemTrack {
         free_ns: u64,
         snapshot: bool,
     ) {
-        let key = key_hash(a.space, a.ptr);
         let bytes = i64::try_from(a.weight).unwrap_or(i64::MAX);
         let kind = if realloc {
             MemEventKind::ReallocAlloc
@@ -1422,14 +1441,19 @@ impl MemTrack {
             );
             return;
         }
-        // Адрес уже жив: его освобождение потеряно — или ещё не пришло.
-        let dup = self
-            .live
-            .find_best(key, |e| {
-                (e.space == a.space && e.ptr == a.ptr && e.time_ns <= p.time_ns)
-                    .then_some(e.time_ns)
-            })
-            .is_some();
+        // Адрес уже жив (версия не новее этой): его освобождение потеряно —
+        // или ещё не пришло.
+        let dup = self.live.insert(LiveAlloc {
+            ptr: a.ptr,
+            space: a.space,
+            time_ns: p.time_ns,
+            size: a.size,
+            bytes: a.weight,
+            thread: p.thread,
+            callsite: p.callsite,
+            stack: a.callstack,
+            pool: a.pool,
+        });
         if dup {
             if self.bulk {
                 self.miss_older(a.space, a.ptr, p.time_ns);
@@ -1437,20 +1461,6 @@ impl MemTrack {
                 self.dups.push((a.space, a.ptr, p.time_ns));
             }
         }
-        self.live.insert(
-            key,
-            LiveAlloc {
-                ptr: a.ptr,
-                space: a.space,
-                time_ns: p.time_ns,
-                size: a.size,
-                bytes: a.weight,
-                thread: p.thread,
-                callsite: p.callsite,
-                stack: a.callstack,
-                pool: a.pool,
-            },
-        );
         if !snapshot {
             self.insert_event(event);
         }
@@ -1458,11 +1468,10 @@ impl MemTrack {
     }
 
     fn apply_free(&mut self, p: &Pending, ptr: u64, space: u32, realloc: bool) {
-        let key = key_hash(space, ptr);
         let t = p.time_ns;
-        let removed = self.live.remove_best(key, |e| {
-            (e.space == space && e.ptr == ptr && e.time_ns <= t).then_some(e.time_ns)
-        });
+        let removed = self
+            .live
+            .remove_best(space, ptr, |e| (e.time_ns <= t).then_some(e.time_ns));
         match removed {
             Some(a) => self.free_event(&a, t, p.thread, p.callsite, realloc, 0),
             None if self.bulk => self.integrity.unknown_frees += 1,
@@ -1516,6 +1525,9 @@ impl MemTrack {
 
     /// Самое раннее освобождение-сирота адреса не раньше `t`.
     fn take_orphan(&mut self, space: u32, ptr: u64, t: u64) -> Option<Orphan> {
+        if self.orphans.is_empty() {
+            return None;
+        }
         let list = self.orphans.get_mut(&(space, ptr))?;
         let (i, _) = list
             .iter()
@@ -1532,10 +1544,10 @@ impl MemTrack {
     /// Версии адреса старше `t` — освобождены в `t` (их освобождение
     /// потеряно).
     fn miss_older(&mut self, space: u32, ptr: u64, t: u64) {
-        let key = key_hash(space, ptr);
-        while let Some(a) = self.live.remove_best(key, |e| {
-            (e.space == space && e.ptr == ptr && e.time_ns < t).then_some(e.time_ns)
-        }) {
+        while let Some(a) = self
+            .live
+            .remove_best(space, ptr, |e| (e.time_ns < t).then_some(e.time_ns))
+        {
             self.integrity.missed_frees += 1;
             self.free_event(&a, t, a.thread, LocationId::NONE, false, mem_flags::MISSED);
         }
@@ -1633,7 +1645,9 @@ impl MemTrack {
         for p in &mut self.pools {
             p.series.retain_since(cut);
         }
-        self.total.retain_since(cut);
+        if self.pools.len() > 1 {
+            self.total.retain_since(cut);
+        }
         if self.epochs.len() > 1 && self.epochs[0].0 < cut {
             let keep = self.epochs.partition_point(|e| e.0 < cut).saturating_sub(1);
             if keep > 0 {
