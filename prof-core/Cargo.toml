@@ -39,6 +39,13 @@ tracing  = ["dep:tracing-core", "dep:tracing-subscriber"]
 # прямой `rdtsc`. Весь `unsafe` — в prof-fast, этот крейт остаётся
 # `forbid(unsafe_code)`. Поток и API те же — переключается одной фичей.
 fast     = []
+# Стеки вызовов зон, сообщений и ожиданий блокировок (SPEC фаза 5b):
+# колсайты со стеком (`profile_scope!("…", callstack)`, атрибут,
+# `set_callsite_stack`), сообщения от уровня и ожидания блокировок — по
+# настройке (`CallstackConfig`). Захват — крейт `prof-stack` (весь
+# `unsafe` там, таблица стеков процесса общая с `prof-alloc`). Без фичи
+# стеки не пишутся, колсайт со стеком стоит как обычный.
+callstack = ["dep:prof-stack"]
 # serde для `insights::Budgets` (Deserialize, TOML в prof-cli) и отчётов
 # `insights::Report` (Serialize, `prof check --json`).
 serde    = ["dep:serde"]
@@ -50,6 +57,7 @@ prof-core-macros   = { path = "../prof-core-macros", optional = true }
 # Всегда: асимметричный барьер событийного коллектора (`prof_fast::barrier`).
 # Полоса записи `prof-fast` — только с фичей `fast`.
 prof-fast          = { path = "../prof-fast" }
+prof-stack         = { path = "../prof-stack", optional = true }
 quanta             = { version = "0.12", optional = true, default-features = false }
 serde              = { workspace = true, optional = true }
 # Id потока ОС для `DefThread` (внутри — вызов ОС, наружу безопасный API).

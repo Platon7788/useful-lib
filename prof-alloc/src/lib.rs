@@ -2,11 +2,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
-mod atomics;
 mod stacks;
 mod sys;
-#[cfg(all(windows, target_arch = "x86_64"))]
-mod unwind;
 
 use std::alloc::{GlobalAlloc, Layout};
 
@@ -114,7 +111,7 @@ impl<A> ProfAlloc<A> {
     pub fn set_callstack_depth(&self, depth: u32) {
         let depth = depth.min(62);
         self.depth.store(depth, Ordering::Relaxed);
-        if depth > 0 && stacks::table_if_ready().is_none() {
+        if depth > 0 && prof_stack::table_if_ready().is_none() {
             // Таблица и калибровка — в пути записи (нужен включённый учёт).
             self.state.store(UNCONFIGURED, Ordering::Release);
         }
@@ -159,10 +156,10 @@ impl<A> ProfAlloc<A> {
             mem::set_sample_bytes(sample);
         }
         mem::set_thread_name_source(sys::thread_name);
-        if self.depth.load(Ordering::Relaxed) > 0 && sys::SUPPORTED {
-            let _ = stacks::table();
-            mem::register_definitions(&stacks::STACKS);
-            sys::watch_modules();
+        if self.depth.load(Ordering::Relaxed) > 0 && prof_stack::SUPPORTED {
+            // Таблица стеков процесса (общая с зонами prof-core), журнал
+            // определений у коллектора, уведомления загрузчика.
+            prof_core::callstack::register_definitions();
             // Калибровка; не вышла — повтор лениво при захвате стека
             // (`stacks::calibrate_lazily`, не больше нескольких попыток).
             let _ = stacks::calibrate_lazily();
@@ -179,7 +176,7 @@ impl<A> ProfAlloc<A> {
         if depth == 0 {
             return CallstackId::NONE;
         }
-        let Some(table) = stacks::table_if_ready() else {
+        let Some(table) = prof_stack::table_if_ready() else {
             return CallstackId::NONE;
         };
         if stacks::calibrated().is_none() {
@@ -187,7 +184,10 @@ impl<A> ProfAlloc<A> {
             let _ = stacks::calibrate_lazily();
         }
         let mut buf = [0u64; 64];
-        let n = sys::capture(stacks::skip(), &mut buf[..depth.min(sys::MAX_FRAMES)]);
+        let n = prof_stack::capture(
+            stacks::skip(),
+            &mut buf[..depth.min(prof_stack::MAX_FRAMES)],
+        );
         CallstackId(table.intern(&buf[..n]))
     }
 
@@ -203,7 +203,7 @@ impl<A> ProfAlloc<A> {
             // (тем же вызовом из этой функции, что и захват).
             if stacks::calibrating_here() {
                 let mut buf = [0u64; 64];
-                let n = sys::capture(0, &mut buf);
+                let n = prof_stack::capture(0, &mut buf);
                 stacks::store_calibration(&buf[..n]);
             }
             return;
@@ -325,20 +325,20 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for ProfAlloc<A> {
 #[must_use]
 #[inline(never)]
 pub fn callstack(depth: usize) -> CallstackId {
-    if !sys::SUPPORTED || depth == 0 {
+    if !prof_stack::SUPPORTED || depth == 0 {
         return CallstackId::NONE;
     }
     // Гард снимается после захвата: вызов `capture_here` не хвостовой, и
     // кадр `callstack` на стеке есть (его пропускает `capture_here`).
     let _quiet = quiet();
-    mem::register_definitions(&stacks::STACKS);
+    prof_core::callstack::register_definitions();
     stacks::capture_here(depth)
 }
 
 /// Захват стеков поддержан на этой цели (Windows x86-64 / AArch64).
 #[must_use]
 pub const fn callstacks_supported() -> bool {
-    sys::SUPPORTED
+    prof_stack::SUPPORTED
 }
 
 /// Начало функции, содержащей адрес кода `addr` (по таблицам раскрутки
@@ -346,7 +346,7 @@ pub const fn callstacks_supported() -> bool {
 /// `None` — адрес вне образа с таблицами или цель без стеков.
 #[must_use]
 pub fn function_start(addr: u64) -> Option<u64> {
-    sys::function_start(addr)
+    prof_stack::function_start(addr)
 }
 
 /// Счётчики `prof-alloc`.
@@ -376,77 +376,25 @@ pub struct AllocStats {
 /// Счётчики `prof-alloc`.
 #[must_use]
 pub fn stats() -> AllocStats {
-    let t = stacks::table_if_ready();
+    let s = prof_stack::stats();
     AllocStats {
-        stacks: t.map_or(0, stacks::StackTable::len),
-        stack_frames: t.map_or(0, stacks::StackTable::frames_used),
-        stacks_dropped: t.map_or(0, stacks::StackTable::dropped),
+        stacks: s.stacks,
+        stack_frames: s.frames,
+        stacks_dropped: s.dropped,
         calibration_skip: stacks::calibrated(),
         sample_table_full: mem::stats().sample_table_full,
         internal_table_full: mem::stats().internal_table_full,
-        stacks_abandoned: t.map_or(0, stacks::StackTable::abandoned),
-        module_changes: sys::module_generation(),
+        stacks_abandoned: s.abandoned,
+        module_changes: s.module_changes,
     }
 }
 
 /// Захват стека для сверки быстрой раскрутки с `RtlCaptureStackBackTrace`
-/// (тест `tests/unwind.rs`). Не API.
+/// (бенч `benches/alloc.rs`; сверка — тесты `prof-stack`) и имя потока ОС.
+/// Не API.
 #[doc(hidden)]
 pub mod __unwind {
-    /// Быстрая раскрутка: адреса возврата, первый — в функцию, вызвавшую
-    /// эту. `None` — первый кадр не раскрутился.
-    #[inline(never)]
-    #[must_use]
-    pub fn capture_fast(out: &mut [u64]) -> Option<usize> {
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        {
-            crate::unwind::capture(1, out)
-        }
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
-        {
-            let _ = out;
-            None
-        }
-    }
-
-    /// `RtlCaptureStackBackTrace`: то же начало.
-    #[inline(never)]
-    #[must_use]
-    pub fn capture_os(out: &mut [u64]) -> usize {
-        crate::sys::capture_os(1, out)
-    }
-
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    pub use crate::unwind::ImageCheck;
-
-    /// Сверить рецепты всех функций образа, содержащего адрес `addr`, с
-    /// `RtlVirtualUnwind` (тест `tests/unwind_images.rs`).
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    #[must_use]
-    pub fn check_image_of(addr: u64) -> Option<ImageCheck> {
-        let base = crate::sys::module_of(addr)?.base;
-        Some(crate::unwind::check_image(base))
-    }
-
-    /// Подписаться на загрузку и выгрузку модулей и вернуть поколение
-    /// модулей и поколение кэша рецептов текущего потока (после захвата).
-    #[must_use]
-    pub fn module_generations() -> (u64, u64) {
-        crate::sys::watch_modules();
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        {
-            let mut buf = [0u64; 4];
-            let _ = crate::unwind::capture(0, &mut buf);
-            (
-                crate::sys::module_generation(),
-                crate::unwind::cache_generation(),
-            )
-        }
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
-        {
-            (crate::sys::module_generation(), 0)
-        }
-    }
+    pub use prof_stack::__test::{capture_fast, capture_os, module_generations};
 
     /// Имя потока ОС (источник имени для пути хука).
     #[must_use]

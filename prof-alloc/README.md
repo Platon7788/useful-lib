@@ -11,10 +11,15 @@ insights) is in `prof-core` (`Capture::mem`, `analysis::memory_report`) and
 works the same for the in-process panel, `prof-shm` viewers, `.prof` files
 and `prof` CLI.
 
-Everything that needs `unsafe` lives here: the `GlobalAlloc` impl and the
-OS calls for stacks (Windows, linked directly against `ntdll`). Each
-`unsafe` block carries a `// SAFETY:` comment (clippy
-`undocumented_unsafe_blocks` = deny, one operation per block).
+Everything that needs `unsafe` for accounting lives here: the
+`GlobalAlloc` impl and the OS thread name on the hook path (Windows,
+linked directly against `ntdll`). Stack capture — the unwinder, the
+process-wide stack table and the module journal — lives in
+[`prof-stack`](../prof-stack) and is **shared with `prof-core`** (feature
+`callstack`: stacks of zones, messages and lock waits): one stack gets one
+id whether it came from an allocation or a zone. Each `unsafe` block
+carries a `// SAFETY:` comment (clippy `undocumented_unsafe_blocks` =
+deny, one operation per block).
 
 Requires **Rust 1.98+** (edition 2024).
 
@@ -104,8 +109,13 @@ disabled, on-demand mode without a viewer).
 ## Call stacks
 
 `callstack_depth > 0` captures up to 62 return addresses per recorded
-allocation and deduplicates them in a lock-free table (open addressing on a 64-bit hash, frames compared on a
-hash match; ≈ 20 MiB of virtual memory, touched as it fills).
+allocation and deduplicates them in the process-wide lock-free table of
+[`prof-stack`](../prof-stack) (open addressing on a 64-bit hash, frames
+compared on a hash match; ≈ 20 MiB of virtual memory, touched as it
+fills). The same table holds the stacks of zones, messages and lock waits
+recorded by `prof-core` with its `callstack` feature (which this crate
+enables): ids are shared, the collector publishes one journal of
+`DefCallstack` / `DefModule` records.
 
 On Windows x86-64 the stack is walked by a built-in unwinder over the
 images' unwind tables (`UNWIND_INFO`, chained entries, `RBP` frames) with
@@ -118,7 +128,7 @@ fast path cannot handle — machine frame, frame register other than `RBP`
 the only walker on AArch64. `tests/unwind.rs` checks the fast walker
 against it frame for frame, `tests/unwind_images.rs` checks the recipe of
 **every** function of `ntdll`, `kernelbase` and `kernel32` against
-`RtlVirtualUnwind` on a fake stack (unwind info versions 1 and 2; in
+`RtlVirtualUnwind` on a fake stack (both tests are in `prof-stack` now; unwind info versions 1 and 2; in
 version 2 an `UWOP_EPILOG` descriptor takes one slot). The recipe cache is
 reset when a module is loaded or unloaded (`LdrRegisterDllNotification`
 bumps a process-wide generation), and addresses outside loaded images
@@ -135,7 +145,8 @@ at the caller of `alloc::alloc::alloc` — the allocator machinery (hook,
 `GlobalAlloc`, `__rust_alloc`) is skipped by a calibration that
 allocates from a known function and locates it with
 `RtlLookupFunctionEntry` (retried lazily on later stack captures if the
-first attempt fails, at most 4 attempts). A journal entry whose publisher
+first attempt fails, at most 4 attempts; the calibration is the only
+stack logic left in this crate). A journal entry whose publisher
 died between taking an id and publishing (a killed thread) is skipped
 after 1 s instead of stalling the journal forever
 (`stats().stacks_abandoned`); modules are keyed by base **and** path — a

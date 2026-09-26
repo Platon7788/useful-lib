@@ -13,13 +13,13 @@ description            = "Opt-in #[global_allocator] wrapper for prof-core memor
 # `unsafe` невозможно:
 #
 # * реализация `GlobalAlloc` (трейт `unsafe`);
-# * захват стека: быстрая раскрутка x86-64 по таблицам раскрутки образов
-#   с кэшем рецептов на поток (`src/unwind.rs`), откат и AArch64 —
-#   `RtlCaptureStackBackTrace`; границы функций
-#   `RtlLookupFunctionEntry` (калибровка), модули `RtlPcToFileHeader` /
-#   `RtlImageNtHeader` / `LdrGetDllFullName` под `LdrAddRefDll` — прямой
-#   линковкой с ntdll (Windows x86-64 и AArch64; на прочих целях стеков
-#   нет, честно: `callstacks_supported() == false`).
+# * имя потока ОС в пути хука (`NtQueryInformationThread`, прямой
+#   линковкой с ntdll).
+#
+# Захват стеков (раскрутка, таблица стеков процесса, модули) — в
+# `prof-stack` (общий с зонами prof-core, фича `callstack`); здесь —
+# калибровка пропуска кадров аллокатора (на прочих целях стеков нет,
+# честно: `callstacks_supported() == false`).
 #
 # Каждый блок `unsafe` несёт `// SAFETY:` (clippy
 # `undocumented_unsafe_blocks` = deny, одна операция на блок).
@@ -30,15 +30,14 @@ description            = "Opt-in #[global_allocator] wrapper for prof-core memor
 test-counters = []
 
 [dependencies]
-prof-core = { path = "../prof-core", default-features = false }
+# Фича `callstack`: журнал стеков процесса (общий с зонами) у коллектора.
+prof-core  = { path = "../prof-core", default-features = false, features = ["callstack"] }
+# Раскрутка, таблица стеков процесса, модули (весь `unsafe` стеков).
+prof-stack = { path = "../prof-stack" }
 
 [dev-dependencies]
 divan     = "0.1.21"
-prof-core = { path = "../prof-core", features = ["fast", "tsc"] }
-
-# Модельная проверка таблицы стеков (`RUSTFLAGS="--cfg loom"`, tests/loom.rs).
-[target.'cfg(loom)'.dependencies]
-loom = "0.7"
+prof-core = { path = "../prof-core", features = ["fast", "tsc", "callstack"] }
 
 [[bench]]
 name    = "alloc"
@@ -50,7 +49,6 @@ name = "leak_and_churn"
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs           = "warn"
-unexpected_cfgs        = { level = "warn", check-cfg = ["cfg(loom)"] }
 
 [lints.clippy]
 all                           = { level = "warn", priority = -1 }

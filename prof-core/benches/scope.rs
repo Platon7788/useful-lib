@@ -23,6 +23,8 @@
 //! | `scope_enabled_text` (≤ 32 байт) | ≤ 45 нс | — | 31–32 / 39–43 нс |
 //! | `plot`, `frame_mark` | ≤ 15 нс | — | 8,6–9,8 и 7,1–7,6 / 8,6–9,8 и 7,5–8,6 нс |
 //! | `transcode_1m_records` | ≥ 50 млн записей/с | — | — |
+//! | `scope_stack` (фича `callstack`, глубина 12 / 32) | ≤ 300 нс (12) | — | см. SPEC §14 «Фаза 5b — ход» |
+//! | `message_stack` / `message` (фича `callstack`) | — | — | см. SPEC §14 «Фаза 5b — ход» |
 //! | `capture_window_query` (10 млн зон) | ≤ 1 мс | 3,8 мкс | — |
 //!
 //! Пол пары зон на этой машине (i7-11700) — два `rdtsc`, 11,1–12,3 нс
@@ -174,6 +176,76 @@ fn zone_value(b: Bencher) {
         z.value(42u32);
     });
     report_drops("zone_value");
+}
+
+// ── Стеки (фаза 5b, фича `callstack`) ──────────────────────────────────
+
+/// Вызвать `f` на глубине `n` собственных кадров: стек заведомо глубже
+/// захватываемого.
+#[inline(never)]
+fn nest(n: u32, f: &mut dyn FnMut()) {
+    if n == 0 {
+        f();
+    } else {
+        nest(black_box(n - 1), f);
+    }
+    black_box(n);
+}
+
+/// Пара зон колсайта со стеком (установившийся режим: стек уже в таблице
+/// — захват своей раскруткой и поиск). Без фичи `callstack` — обычная
+/// зона (колсайт со «стеком» не запоминается).
+#[divan::bench(args = [12, 32], sample_size = 2000)]
+fn scope_stack(b: Bencher, depth: usize) {
+    global().set_enabled(true);
+    let mut b = Some(b);
+    nest(40, &mut || {
+        let Some(b) = b.take() else { return };
+        if depth == 12 {
+            b.bench_local(|| {
+                let _z = profile_scope!("stack12", callstack = 12);
+                black_box(());
+            });
+        } else {
+            b.bench_local(|| {
+                let _z = profile_scope!("stack32", callstack = 32);
+                black_box(());
+            });
+        }
+    });
+    report_drops("scope_stack");
+}
+
+/// Сообщение без стека (уровень ниже порога стеков).
+#[divan::bench(sample_size = 2000)]
+fn message(b: Bencher) {
+    global().set_enabled(true);
+    global().set_callstacks(prof_core::CallstackConfig {
+        messages: Some(prof_core::Level::Warn),
+        ..prof_core::CallstackConfig::DEFAULT
+    });
+    let mut b = Some(b);
+    nest(40, &mut || {
+        let Some(b) = b.take() else { return };
+        b.bench_local(|| prof_core::profile_message!(info: "info {}", 7));
+    });
+    report_drops("message");
+}
+
+/// Сообщение со стеком глубины 12 (уровень `Warn` от порога).
+#[divan::bench(sample_size = 2000)]
+fn message_stack(b: Bencher) {
+    global().set_enabled(true);
+    global().set_callstacks(prof_core::CallstackConfig {
+        messages: Some(prof_core::Level::Warn),
+        ..prof_core::CallstackConfig::DEFAULT
+    });
+    let mut b = Some(b);
+    nest(40, &mut || {
+        let Some(b) = b.take() else { return };
+        b.bench_local(|| prof_core::profile_message!(warn: "warn {}", 7));
+    });
+    report_drops("message_stack");
 }
 
 #[divan::bench]

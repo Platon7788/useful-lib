@@ -15,6 +15,12 @@ description            = "Live transport of prof-core captures over xshm shared 
 prof-core = { path = "../prof-core" }
 xshm      = { path = "../../xshm" }
 
+# Тесты стеков зон через транспорт (`tests/callstacks.rs`): фича
+# `callstack` prof-core (крейт сам от неё не зависит — стеки идут теми же
+# блоками `DATA` и определениями `DEFS`).
+[target.'cfg(windows)'.dev-dependencies]
+prof-core = { path = "../prof-core", features = ["callstack"] }
+
 [lints.rust]
 unsafe_code  = "forbid"
 missing_docs = "warn"

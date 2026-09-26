@@ -1,0 +1,29 @@
+header v1.2 clock=tsc tps=2000000000 epoch=1000 invariant_tsc=true zone_pair_ns=12.5
+  pid=4242 cores=8 wall=1700000000000000000 app="golden" version="1.0.0" info="phase=1"
+  exe="golden.exe" cmdline="golden.exe --record" host="host" os="windows-x86_64" cpu="Test CPU"
+block @158 stream=0 seq=0 base=0 dropped_before=0 bytes=257
+  def_callsite id=1 role=zone name="load" fn="app::load" file="src/load.rs":7 color=- cat=""
+  def_callsite id=2 role=zone name="parse" fn="app::parse" file="src/parse.rs":9 color=- cat=""
+  def_callsite id=3 role=message name="message" fn="app::load" file="src/load.rs":12 color=- cat=""
+  def_callsite id=4 role=lock name="assets" fn="assets" file="src/assets.rs":5 color=- cat=""
+  def_thread stream=1 os_tid=777 name="main" group="" sort=0 fiber=false
+  def_module id=1 base=0x7FF610000000 size=262144 path="C:\\golden\\golden.exe"
+  def_callstack id=1 frames=[0x7FF610001234, 0x7FF610002345]
+  def_callstack id=2 frames=[0x7FF610003456, 0x7FF610001234, 0x7FF610002345]
+block @420 stream=1 seq=0 base=2000 dropped_before=0 bytes=106
+  2000 zone_begin cs=1 text=None value=- color=- callstack=1
+  2010 zone_begin cs=2 text=Some("chunk 3") value=U64(42) color=#8040C0 callstack=2
+  unknown kind=0x3E len=3
+  2020 message WARN color=- cs=3 callstack=2 "slow chunk"
+  2030 lock_wait lock=4 #1 callstack=1
+  2030 lock_mark lock=4 #1 site=2
+  2060 lock_obtain lock=4 #1 shared=false
+  2070 lock_release lock=4 #1
+  2075 lock_wait lock=4 #1
+  2080 lock_obtain lock=4 #1 shared=false
+  2085 lock_release lock=4 #1
+  2090 zone_end unterminated=false
+  2100 zone_end unterminated=false
+footer index@531 len=23 flags=0
+  idx block stream=0 @158 ticks=0..0 records=8
+  idx block stream=1 @420 ticks=2000..2100 records=13

@@ -489,6 +489,8 @@ enum Ev {
     Annotation(usize),
     /// Событие блокировки: событие, блокировка, экземпляр.
     Lock(LockOp, LocationId, u32),
+    /// «Ждёт» со стеком места ожидания: блокировка, экземпляр, стек.
+    LockWait(LocationId, u32, u32),
     /// «Отпущена» с флагом «конец потерян» (`LockHold::lost_end`).
     LockLost(LocationId, u32),
     /// Событие памяти (номер в `Capture::mem().events()`).
@@ -599,7 +601,10 @@ pub fn save_capture_with(
         // покажет их идущими.
         for wspan in track.waits().iter().chain(track.ongoing_waits()) {
             let list = events.entry(wspan.thread_id).or_default();
-            list.push((wspan.start_ns, lock(LockOp::Wait)));
+            list.push((
+                wspan.start_ns,
+                Ev::LockWait(key.lock, key.instance, wspan.callstack.raw()),
+            ));
             if let Some(site) = wspan.site {
                 list.push((wspan.start_ns, lock(LockOp::Mark { site })));
             }
@@ -837,12 +842,13 @@ fn emit_event<W: Write>(
             if let Some(lane) = lane
                 && let Some(m) = lane.messages().get(i)
             {
-                blocks.writer(w, rec).message(
+                blocks.writer(w, rec).message_stacked(
                     tick,
                     m.level,
                     m.color,
                     m.location,
                     lane.message_text(m),
+                    m.callstack.raw(),
                 );
             }
         }
@@ -867,6 +873,9 @@ fn emit_event<W: Write>(
         }
         Ev::Lock(op, lock, instance) => {
             blocks.writer(w, rec).lock(op, tick, lock, instance);
+        }
+        Ev::LockWait(lock, instance, stack) => {
+            blocks.writer(w, rec).lock_wait(tick, lock, instance, stack);
         }
         Ev::LockLost(lock, instance) => {
             blocks
@@ -996,12 +1005,13 @@ fn encode_lane<W: Write>(
         if let Some(zone) = candidate {
             emit_until(zone.start_ns, w, rec, blocks);
             let tick = info.ns_to_ticks(zone.start_ns);
-            blocks.writer(w, rec).zone_begin_ex(
+            blocks.writer(w, rec).zone_begin_stacked(
                 tick,
                 zone.location,
                 lane.arg(zone),
                 lane.zone_value(zone),
                 lane.zone_color(zone),
+                lane.zone_callstack(zone).map_or(0, |s| s.raw()),
             );
             ptr[d] += 1;
             stack.push(*zone);

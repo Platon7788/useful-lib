@@ -1,0 +1,54 @@
+[package]
+name                   = "prof-stack"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+description            = "Call stack capture for the prof suite: cached x86-64 unwinder over image unwind tables (ntdll fallback), lock-free process-wide stack table with dedup, module journal. Leaf crate, minimal audited unsafe."
+
+# Захват стеков вызовов для профайлера (SPEC фаза 5b): общий для учёта
+# памяти (`prof-alloc`) и стеков зон, сообщений и ожиданий блокировок
+# (`prof-core`, фича `callstack`). Крейт-лист (как `prof-fast`): не зависит
+# от prof-core — prof-core сам остаётся `forbid(unsafe_code)` и подключает
+# этот крейт фичей `callstack`. Здесь — весь `unsafe` стеков:
+#
+# * быстрая раскрутка x86-64 по таблицам раскрутки образов с кэшем
+#   рецептов на поток (`src/unwind.rs`), откат и AArch64 —
+#   `RtlCaptureStackBackTrace`;
+# * границы функций (`RtlLookupFunctionEntry`), модули (`RtlPcToFileHeader`
+#   / `RtlImageNtHeader` / `LdrGetDllFullName` под `LdrAddRefDll`),
+#   уведомления загрузчика (`LdrRegisterDllNotification`) — прямой
+#   линковкой с ntdll (Windows x86-64 и AArch64; на прочих целях стеков
+#   нет, честно: `SUPPORTED == false`).
+#
+# Таблица стеков одна на процесс (общий дедуп у памяти и зон), журнал
+# определений (`DefModule` / `DefCallstack`) отдаётся коллектору prof-core.
+# Каждый блок `unsafe` несёт `// SAFETY:` (clippy
+# `undocumented_unsafe_blocks` = deny, одна операция на блок).
+
+[dependencies]
+
+[dev-dependencies]
+divan = "0.1.21"
+
+# Модельная проверка таблицы стеков (`RUSTFLAGS="--cfg loom"`).
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[[bench]]
+name    = "capture"
+harness = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs           = "warn"
+unexpected_cfgs        = { level = "warn", check-cfg = ["cfg(loom)"] }
+
+[lints.clippy]
+all                           = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks    = "deny"
+multiple_unsafe_ops_per_block = "deny"
+must_use_candidate            = "warn"
+missing_errors_doc            = "warn"
+missing_panics_doc            = "warn"

@@ -197,7 +197,7 @@ proptest! {
         prop_assert_eq!(decoded.len(), list.len());
         for (((_, r), d), &t) in list.iter().zip(&decoded).zip(&ticks) {
             match (r, d) {
-                (Rec::Begin(c, txt, v, col), Record::ZoneBegin { tick, callsite, text, value, color }) => {
+                (Rec::Begin(c, txt, v, col), Record::ZoneBegin { tick, callsite, text, value, color, .. }) => {
                     prop_assert_eq!(*tick, t);
                     prop_assert_eq!(callsite.raw(), *c);
                     prop_assert_eq!(text.map(str::to_owned), txt.clone());

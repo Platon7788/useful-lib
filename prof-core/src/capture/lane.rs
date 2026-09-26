@@ -10,6 +10,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::callstack::CallstackId;
 use crate::format::{Level, ZoneValue};
 use crate::location::LocationId;
 
@@ -256,12 +257,16 @@ impl TextArena {
     }
 }
 
-/// Текст, число и цвет зоны (`ZoneBeginEx`, `ZoneText/Value/Color`).
+/// Текст, число, цвет и стек зоны (`ZoneBeginEx`, `ZoneText/Value/Color`)
+/// — разреженная приписка: заводится только у зон, где что-то из этого
+/// есть (индекс — в `Zone::meta`), зона остаётся 32 байта.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub(crate) struct ZoneExtra {
     pub text: Option<TextSpan>,
     pub value: Option<ZoneValue>,
     pub color: Option<u32>,
+    /// Стек вызовов (`ZoneBeginEx` с флагом `callstack`; фаза 5b).
+    pub callstack: CallstackId,
 }
 
 /// Сообщение потока.
@@ -275,6 +280,8 @@ pub struct MessageEvent {
     pub level: Level,
     /// Цвет `0xRRGGBB`; `None` — по уровню.
     pub color: Option<u32>,
+    /// Стек вызовов места сообщения ([`CallstackId::NONE`] — без стека).
+    pub callstack: CallstackId,
     pub(crate) text: TextSpan,
 }
 
@@ -701,6 +708,14 @@ impl Lane {
     #[must_use]
     pub fn zone_color(&self, zone: &Zone) -> Option<u32> {
         self.extra(zone)?.color
+    }
+
+    /// Стек вызовов зоны (`ZoneBeginEx` с флагом `callstack`, фаза 5b):
+    /// `None` — зона без стека. Адреса — [`crate::Capture::callstack`].
+    #[must_use]
+    pub fn zone_callstack(&self, zone: &Zone) -> Option<CallstackId> {
+        let id = self.extra(zone)?.callstack;
+        (id != CallstackId::NONE).then_some(id)
     }
 
     /// Текст сообщения этой дорожки.

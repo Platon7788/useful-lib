@@ -46,7 +46,7 @@ ureq           = { version = "3.4.2", optional = true }
 backtrace  = "0.3.76"
 divan      = "0.1.21"
 prof-alloc = { path = "../prof-alloc" }
-prof-core  = { path = "../prof-core", features = ["fast", "tsc"] }
+prof-core  = { path = "../prof-core", features = ["fast", "tsc", "callstack"] }
 
 [[bench]]
 name    = "symbolize"

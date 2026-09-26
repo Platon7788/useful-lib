@@ -9,7 +9,17 @@
 //!
 //! #[prof_core::profile]                                  // зона на каждый poll
 //! async fn load() {}
+//!
+//! #[prof_core::profile(callstack)]                       // со стеком вызовов
+//! fn upload() {}
+//!
+//! #[prof_core::profile(name = "decode", callstack = 24)] // своей глубины
+//! fn decode() {}
 //! ```
+//!
+//! `callstack` — зоны колсайта пишутся со стеком вызовов (фича
+//! `callstack` prof-core; глубина — профайлера или заданная), первый кадр
+//! — сама функция.
 //!
 //! Синхронная функция получает `let _zone = profile_scope!(…)` первой
 //! строкой тела. Асинхронная — обёртку future, открывающую зону на каждом
@@ -26,6 +36,8 @@ struct Args {
     name: Option<LitStr>,
     category: Option<LitStr>,
     color: Option<Expr>,
+    /// `callstack` (`Some(None)`) или `callstack = N` (`Some(Some(N))`).
+    callstack: Option<Option<Expr>>,
 }
 
 impl Parse for Args {
@@ -34,9 +46,23 @@ impl Parse for Args {
             name: None,
             category: None,
             color: None,
+            callstack: None,
         };
-        let pairs = Punctuated::<syn::MetaNameValue, Token![,]>::parse_terminated(input)?;
-        for pair in pairs {
+        let metas = Punctuated::<syn::Meta, Token![,]>::parse_terminated(input)?;
+        for meta in metas {
+            let pair = match meta {
+                syn::Meta::NameValue(pair) => pair,
+                syn::Meta::Path(path) if path.is_ident("callstack") => {
+                    args.callstack = Some(None);
+                    continue;
+                }
+                other => {
+                    return Err(syn::Error::new_spanned(
+                        other,
+                        "ожидается `ключ = значение` или `callstack`",
+                    ));
+                }
+            };
             let key = pair
                 .path
                 .get_ident()
@@ -56,10 +82,11 @@ impl Parse for Args {
                 "name" => args.name = Some(lit(&pair.value)?),
                 "category" => args.category = Some(lit(&pair.value)?),
                 "color" => args.color = Some(pair.value.clone()),
+                "callstack" => args.callstack = Some(Some(pair.value.clone())),
                 _ => {
                     return Err(syn::Error::new_spanned(
                         pair.path,
-                        "известные ключи: name, category, color",
+                        "известные ключи: name, category, color, callstack",
                     ));
                 }
             }
@@ -75,20 +102,32 @@ pub fn profile(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut func = parse_macro_input!(item as ItemFn);
     let location = location(&args);
     let block = &func.block;
+    let stack = args.callstack.as_ref().map(|depth| match depth {
+        None => quote!(::prof_core::CallsiteStack::Default),
+        Some(d) => quote!(::prof_core::CallsiteStack::depth((#d) as u32)),
+    });
     let body: TokenStream2 = if func.sig.asyncness.is_some() {
+        let stack = stack.unwrap_or_else(|| quote!(::prof_core::CallsiteStack::Off));
         quote! {{
             static __PROF_SLOT: ::prof_core::LocationSlot = ::prof_core::LocationSlot::new();
-            ::prof_core::__private::instrument(
+            ::prof_core::__private::instrument_stack(
                 &__PROF_SLOT,
                 || #location,
+                #stack,
                 async move #block,
             ).await
         }}
     } else {
+        let open = match stack {
+            Some(stack) => {
+                quote!(::prof_core::__private::scope_stack(&__PROF_SLOT, || #location, #stack))
+            }
+            None => quote!(::prof_core::__private::scope(&__PROF_SLOT, || #location)),
+        };
         quote! {{
             static __PROF_SLOT: ::prof_core::LocationSlot = ::prof_core::LocationSlot::new();
             let _prof_zone = if ::prof_core::is_armed() {
-                ::prof_core::__private::scope(&__PROF_SLOT, || #location)
+                #open
             } else {
                 ::prof_core::Guard::disabled()
             };

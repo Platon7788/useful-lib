@@ -174,6 +174,54 @@ by, the last reader for a writer), `analysis::lock_report` the summary,
 insights `lock.hotspot` (share of the waiting thread's lifetime) /
 `lock.long_hold` (budgets `[lock."name"] wait_total_pct / max_hold_us`).
 
+## Call stacks
+
+With the feature `callstack` (off by default) zones, messages and lock
+waits can carry call stacks — only where asked, so everything else keeps
+its cost:
+
+```rust
+# use prof_core::{profile_scope, CallstackConfig, Level, Profiler};
+fn load() {
+    let _z = profile_scope!("load", callstack);        // profiler depth (12)
+    let _p = profile_scope!("parse", callstack = 24);  // own depth
+}
+fn upload() {
+    let _z = prof_core::profile_function!(callstack);  // or #[prof_core::profile(callstack)]
+}
+
+let profiler = Profiler::builder()
+    .callstacks(CallstackConfig {
+        messages: Some(Level::Warn),                    // warn/error messages with stacks
+        lock_waits: true,                               // `sync` waits with the waiting site's stack
+        ..CallstackConfig::DEFAULT
+    })
+    .build();
+// At run time (viewer, CLI): any callsite by id or by name mask.
+prof_core::set_callsite_stack_by_name("render::*", prof_core::CallsiteStack::Depth(16));
+# load(); upload(); drop(profiler);
+```
+
+The request lives in the same per-callsite word as its on/off/sampled
+state, so a zone without a stack still costs one load and a compare; a
+callsite with a stack takes a cold branch that captures the stack (the
+`prof-stack` crate: cached x86-64 unwinder, ≈ 6 ns per frame) and dedups it
+in the process-wide stack table shared with `prof-alloc`. The first frame
+is the function containing the macro (attribute, `profile_message!`,
+`lock()`), in debug and in release builds. Reading:
+`Capture::zone_callstack(zone_ref)`, `Lane::zone_callstack(&zone)`,
+`MessageEvent::callstack`, `LockWaitSpan::callstack`, frames by
+`Capture::callstack(id)`, module and offset by `Capture::module_of`;
+`analysis::{zone_stacks, message_stacks, lock_wait_stacks}` group events by
+stack ("hot stacks": count, total and max time, threads). Stacks go into
+the stream as `ZoneBeginEx` flag 3, `Message` and `LockWait` fields plus
+`DefCallstack` / `DefModule` definitions — no format version change (old
+readers skip the fields), through files and `prof-shm` alike.
+`callstack::capture(depth)` captures the caller's stack for custom
+records. Without the feature, or on targets without stack capture
+(anything but Windows x86-64 / AArch64), nothing is captured and a stack
+request is not even stored.
+
 ## Memory
 
 Memory accounting (phase 6) is recorded by the opt-in crate
@@ -372,6 +420,7 @@ chain, so older readers skip them without shifting times).
 | `tracing`  | no      | `tracing::ProfLayer`: spans → zones, fields → zone text, events → messages |
 | `serde`    | no      | `Deserialize` for `insights::Budgets` (TOML in `prof-cli`), `Serialize` for `insights::Report` |
 | `fast`     | no      | The installed profiler records through `prof-fast` (thread-local lane without `RefCell`, unchecked ring stores, raw `rdtsc`; all `unsafe` lives there). Same macros, API and stream |
+| `callstack` | no     | Call stacks of zones (per callsite), messages (from a level) and lock waits (see *Call stacks*); capture in `prof-stack` (all `unsafe` lives there), stack table shared with `prof-alloc` |
 
 ## Verification
 
@@ -387,8 +436,9 @@ cargo test -p prof-cli                              # the `prof` CLI: golden out
 
 ## Not here
 
-The global allocator hook and call stacks need `unsafe` and OS APIs:
-they are the opt-in crate `prof-alloc` (records `0x80–0x83` here, in
-`prof_core::mem`). CPU sampling and context switches (ETW) are planned as
+The global allocator hook and stack capture need `unsafe` and OS APIs:
+they are the opt-in crates `prof-alloc` (records `0x80–0x83` here, in
+`prof_core::mem`) and `prof-stack` (feature `callstack`; also used by
+`prof-alloc`). CPU sampling and context switches (ETW) are planned as
 `prof-sys` (kinds `0xA0–0xBF`). Locks are here (`prof_core::sync`); the
 `unsafe` TLS front-end is `prof-fast` (feature `fast`).

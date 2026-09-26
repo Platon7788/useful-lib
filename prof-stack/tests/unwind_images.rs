@@ -7,14 +7,13 @@
 //!
 //! Плюс сброс кэша рецептов по поколению модулей
 //! (`LdrRegisterDllNotification`): загрузка и выгрузка DLL поднимают
-//! поколение, следующий захват потока работает с чистым кэшем; имя потока
-//! ОС для пути хука.
+//! поколение, следующий захват потока работает с чистым кэшем.
 
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 use core::ffi::c_void;
 
-use prof_alloc::__unwind::{check_image_of, module_generations, os_thread_name};
+use prof_stack::__test::{check_image_of, module_generations};
 
 #[repr(C)]
 struct UnicodeString {
@@ -107,15 +106,4 @@ fn module_load_and_unload_reset_the_recipe_cache() {
     let (g2, c2) = module_generations();
     assert!(g2 > g1, "выгрузка подняла поколение: {g1} → {g2}");
     assert_eq!(c2, g2);
-}
-
-#[test]
-fn os_thread_name_is_available_without_std() {
-    let name = std::thread::Builder::new()
-        .name("имя-потока-ос".into())
-        .spawn(os_thread_name)
-        .unwrap()
-        .join()
-        .unwrap();
-    assert_eq!(name, "имя-потока-ос");
 }

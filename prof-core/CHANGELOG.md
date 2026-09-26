@@ -2,6 +2,78 @@
 
 ## Не выпущено
 
+### Фаза 5b, этап B — стеки зон, сообщений и ожиданий блокировок (фича `callstack`)
+
+- **Фича `callstack`** (по умолчанию выключена) → зависимость от нового
+  крейта-листа `prof-stack` (раскрутчик и таблица стеков, весь `unsafe`
+  там; крейт остаётся `forbid(unsafe_code)`). Таблица стеков одна на
+  процесс, общая с `prof-alloc`: один стек — один id и одно
+  `DefCallstack`, журнал определений — источник `DefSource` prof-core.
+- **Запрос стека — гранулярно, без цены на горячем пути.** Колсайт:
+  `profile_scope!("…", callstack)` / `callstack = N` (после `category` /
+  `color`), `profile_function!(callstack)`, атрибут
+  `#[profile(callstack)]` / `#[profile(callstack = N)]` (и на `async fn`),
+  во время работы — `set_callsite_stack(id, CallsiteStack)` /
+  `set_callsite_stack_by_name(маска, …)` (правила — и для будущих
+  колсайтов; `callsite_stack`, `callsite_stacks`). Запрос живёт в том же
+  слове таблицы колсайтов, что и состояние §4.6 (слово стало `u32`: биты
+  16–23 — стек): колсайт без стека — прежняя одна загрузка и сравнение с
+  нулём. Настройки профайлера — `CallstackConfig` (`enabled`, `depth` —
+  по умолчанию 12, до 62; `messages: Option<Level>` — сообщения от
+  уровня со стеком; `lock_waits` — ожидания блокировок `sync` со стеком
+  места ожидания), `ProfilerConfig::callstacks`,
+  `ProfilerBuilder::callstacks`, `Profiler::callstacks` /
+  `set_callstacks` (на ходу).
+- **Первый кадр — место вызова** в debug и в release (fat LTO):
+  `Profiler::begin`, `begin_arg`, `zone_id`, `zone`, `zone_arg`,
+  `zone_id_arg`, `message`, `message_colored`, `__private::message`,
+  `sync::Mutex::lock`, `RwLock::read` / `write` — `#[inline(always)]`,
+  холодная функция (`begin_controlled`, `begin_arg_controlled`,
+  `fast_open_controlled`, `message_dyn`, `Tracer::contended`) захватывает
+  стек прямо из себя (`callstack::capture_caller`, пропуск двух кадров).
+  Выборка у колсайта со стеком решается после захвата.
+- **Запись:** сырая `raw::BEGIN_STACK` (тик, id стека, `[длина, текст]`)
+  — и быстрым путём (`LaneRef::write`, горячий код `prof-fast` не
+  тронут), id стека сообщения — в старшей половине слова цвета
+  `MESSAGE`, ожидания — в старшей половине слова экземпляра `LOCK`.
+  Перекодировщик: `ZoneBeginEx` с флагом 3 (и через фильтр коротких зон),
+  `Message` с `callstack_id`, `LockWait` с `[callstack_id]`.
+- **Формат** (SPEC §3.4; `FORMAT_MINOR` остаётся 2 — только
+  необязательные поля в конце, проверено читателем фазы 6 на новом
+  образце): `BlockWriter::zone_begin_stacked`, `message_stacked`,
+  `lock_wait`; `Record::ZoneBegin::callstack`, `Record::LockWait::callstack`
+  (новые поля — несовместимо для сопоставлений без `..`); `dump` печатает
+  `callstack=` только у записей со стеком (дампы образцов прежние).
+  Golden `v1_2_callstacks`.
+- **Приём и чтение:** стек зоны — в разреженной приписке `ZoneExtra`
+  (зона остаётся 32 байта; снимок и удержание — как у текста зоны),
+  `Lane::zone_callstack`, `Capture::zone_callstack(ZoneRef)`;
+  `MessageEvent::callstack`, `LockWaitSpan::callstack`;
+  `Capture::callstack(id)` (адреса), `Capture::module_of(addr)`.
+  Сохранение истории пишет стеки зон, сообщений и ожиданий.
+- **Анализ «горячие стеки»:** `analysis::zone_stacks(capture, колсайт,
+  окно)`, `message_stacks(capture, окно, уровень, колсайт)`,
+  `lock_wait_stacks(capture, экземпляр, окно)` → `HotStacks` (`rows:
+  Vec<HotStack>` — стек, число, сумма и максимум времени, потоки; всего,
+  без стека, `coverage`).
+- `callstack::{capture, register_definitions, supported, function_start,
+  stats, FEATURE, MAX_DEPTH, DEFAULT_DEPTH}`; реэкспорт `CallstackId`,
+  `CallstackConfig`, `CallsiteStack` в корне.
+- Тесты: `tests/callstack.rs` (первый кадр — функция с макросом: маркер
+  той же функции, `fn as usize`, модуль и смещение; глубины; дедупликация;
+  безопасный и быстрый путь; текстовая зона по правилу имени; атрибут;
+  сообщения; ожидания блокировок; выключено — ноль захватов;
+  сохранение и загрузка; горячие стеки) — debug и release, с `fast` и без;
+  golden `v1_2_callstacks` и эмуляция разбора читателя до 5b; модульные
+  тесты слова колсайта.
+- Бенчи `scope`: `scope_stack` (глубины 12 и 32), `message`,
+  `message_stack`.
+- Исправлен флак модульных тестов `mem` (`nested_and_quiet_allocations…`,
+  `first_align_two…`, `table_keeps_kinds…`, `full_bucket…`): таблица
+  блоков и её поколение общие на процесс, а другие тесты бинаря
+  перезапускают учёт — проверки теперь по прогону без смены поколения
+  (флак воспроизводился и до фазы 5b, ≈ 1 из 5 прогонов).
+
 ### Освобождения без выделения: до начала учёта и аномалии
 
 - `MemIntegrity::pre_start_frees` (и `MemSummary::pre_start_frees`):

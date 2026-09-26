@@ -23,6 +23,7 @@
 //! | то же досчётом при живой записи | [`MemoryReportCache::report`] | `O(новых событий + колсайтов + кадров + живых)` |
 //! | дерево стеков выделений (top-down, bottom-up) | [`StackTree::build`] | `O(стеков × глубина)` |
 //! | список выделений окна | [`alloc_list`] | `O(событий от начала окна)` |
+//! | горячие стеки зоны, сообщений, ожиданий блокировок | [`zone_stacks`], [`message_stacks`], [`lock_wait_stacks`] | `O(событий окна)` |
 //!
 //! [`Capture`]: crate::Capture
 
@@ -35,6 +36,7 @@ mod memory;
 mod overhead;
 mod perframe;
 mod quantile;
+mod stacks;
 pub mod synth;
 
 pub(crate) use breakdown::busy_in;
@@ -65,6 +67,7 @@ pub use overhead::{
 };
 pub use perframe::{FrameCell, FrameTable, PerFrameStats, per_frame_stats};
 pub use quantile::{exact_percentiles, quantile_exact, quantiles_exact};
+pub use stacks::{HotStack, HotStacks, lock_wait_stacks, message_stacks, zone_stacks};
 
 /// SplitMix64 — маленький детерминированный генератор (bootstrap,
 /// синтетические захваты): одинаковое зерно — одинаковый результат на

@@ -2,6 +2,15 @@
 
 ## Не выпущено
 
+### Фаза 5b, этап B — стеки зон и сообщений
+
+- Тест `tests/zone_stacks.rs`: стеки зон и сообщений (фича `callstack`
+  prof-core, те же `DefModule` / `DefCallstack`, что у выделений)
+  символизируются `CaptureSymbols` / `resolve_callstack` после
+  сохранения и загрузки `.prof` — первый кадр — функция с макросом
+  (имя, файл, строка), и в `--profile release-pdb`. Код крейта не
+  менялся; dev-зависимость prof-core — с фичей `callstack`.
+
 ### Фаза 5b, этап A — символизация стеков (26.09.2026)
 
 - Новый крейт (`forbid(unsafe_code)`): `Symbolizer` — адрес модуля →

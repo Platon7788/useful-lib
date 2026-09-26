@@ -7,10 +7,13 @@
 //! [`CallsiteState`] хранится в таблице процесса, индексированной id
 //! колсайта (как интернер — одна на процесс, общая для всех профайлеров):
 //! горячий путь после [`crate::is_armed`] и id колсайта делает ещё **одну**
-//! `Relaxed`-загрузку `u16`. Ноль — «вкл» (по умолчанию), и запись идёт
-//! прежним путём; иначе — холодная ветка: «выкл» не пишет ничего, «выборка
-//! 1/N» пишет зону с вероятностью ≈ 1/N (генератор потока, без общего
-//! счётчика). Выборка действует на зоны; графики, сообщения и отметки
+//! `Relaxed`-загрузку слова `u32`. Ноль — «вкл» без стека (по умолчанию),
+//! и запись идёт прежним путём; иначе — холодная ветка: «выкл» не пишет
+//! ничего, «выборка 1/N» пишет зону с вероятностью ≈ 1/N (генератор
+//! потока, без общего счётчика), запрос стека ([`CallsiteStack`], фаза
+//! 5b) — зону со стеком вызовов. Слово: младшие 16 бит — код состояния,
+//! биты 16–23 — стек (0 — без стека, [`STACK_DEFAULT`] — глубина
+//! профайлера, иначе — глубина в кадрах). Выборка действует на зоны; графики, сообщения и отметки
 //! кадров при «выборке» пишутся всегда (прирост счётчика и границы кадров
 //! нельзя прореживать), при «выкл» — не пишутся.
 //!
@@ -18,7 +21,7 @@
 //! состояние задаётся по id и по маске имени, а ячейка колсайта может
 //! быть не `static` (`Profiler::zone(&slot, …)`), поэтому ссылку на неё
 //! нельзя сохранить. Таблица по id — та же одна загрузка, обычно из L1.
-//! Первые 65 536 id — в статическом массиве (128 КиБ в `.bss`, страницы
+//! Первые 65 536 id — в статическом массиве (256 КиБ в `.bss`, страницы
 //! выделяются только при записи), остальные — в холодной карте.
 //!
 //! # Поток
@@ -33,7 +36,7 @@
 //! эти записи как `Record::Unknown` и могут пропустить).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -188,25 +191,49 @@ pub struct MutedCallsite {
 /// Id в статической таблице.
 const TABLE_LEN: usize = 1 << 16;
 
-/// Состояния колсайтов `0..TABLE_LEN` (id 0 — «нет колсайта», не
-/// используется). Ноль — «вкл».
-static TABLE: [AtomicU16; TABLE_LEN] = [const { AtomicU16::new(0) }; TABLE_LEN];
+/// Слова колсайтов `0..TABLE_LEN` (id 0 — «нет колсайта», не
+/// используется): состояние и стек (см. модуль). Ноль — «вкл», без стека.
+static TABLE: [AtomicU32; TABLE_LEN] = [const { AtomicU32::new(0) }; TABLE_LEN];
 /// Есть ли записи в холодной карте (id ≥ 65 536).
 static OVERFLOW_USED: AtomicBool = AtomicBool::new(false);
-static OVERFLOW: Mutex<Option<HashMap<u32, u16>>> = Mutex::new(None);
+static OVERFLOW: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
 
-/// Код состояния колсайта для горячего пути: одна `Relaxed`-загрузка.
+/// Стек колсайта в слове таблицы: глубина профайлера
+/// ([`crate::CallstackConfig::depth`]).
+pub const STACK_DEFAULT: u8 = 0xFF;
+
+/// Слово колсайта для горячего пути: одна `Relaxed`-загрузка. Ноль —
+/// «вкл» без стека (прежний путь записи), иначе — холодная ветка.
 #[inline(always)]
-pub(crate) fn raw_state(id: LocationId) -> u16 {
+pub(crate) fn hot_word(id: LocationId) -> u32 {
     match TABLE.get(id.raw() as usize) {
         Some(cell) => cell.load(Ordering::Relaxed),
-        None => overflow_state(id),
+        None => overflow_word(id),
     }
+}
+
+/// Код состояния колсайта (младшие 16 бит слова).
+#[inline(always)]
+pub(crate) fn raw_state(id: LocationId) -> u16 {
+    word_state(hot_word(id))
+}
+
+/// Код состояния из слова колсайта.
+#[inline(always)]
+pub(crate) const fn word_state(word: u32) -> u16 {
+    word as u16
+}
+
+/// Стек из слова колсайта: 0 — без стека, [`STACK_DEFAULT`] — глубина
+/// профайлера, иначе — глубина.
+#[inline(always)]
+pub(crate) const fn word_stack(word: u32) -> u8 {
+    (word >> 16) as u8
 }
 
 #[cold]
 #[inline(never)]
-fn overflow_state(id: LocationId) -> u16 {
+fn overflow_word(id: LocationId) -> u32 {
     if !OVERFLOW_USED.load(Ordering::Relaxed) {
         return 0;
     }
@@ -216,20 +243,33 @@ fn overflow_state(id: LocationId) -> u16 {
         .unwrap_or(0)
 }
 
-fn store_raw(id: LocationId, raw: u16) {
+/// Изменить слово колсайта (под блокировкой [`CONTROL`]: писатели
+/// слов идут по очереди, горячий путь только читает).
+fn update_word(id: LocationId, f: impl FnOnce(u32) -> u32) {
     match TABLE.get(id.raw() as usize) {
-        Some(cell) => cell.store(raw, Ordering::Relaxed),
+        Some(cell) => cell.store(f(cell.load(Ordering::Relaxed)), Ordering::Relaxed),
         None => {
             let mut map = lock(&OVERFLOW);
             let map = map.get_or_insert_with(HashMap::new);
-            if raw == 0 {
+            let word = f(map.get(&id.raw()).copied().unwrap_or(0));
+            if word == 0 {
                 map.remove(&id.raw());
             } else {
-                map.insert(id.raw(), raw);
+                map.insert(id.raw(), word);
                 OVERFLOW_USED.store(true, Ordering::Relaxed);
             }
         }
     }
+}
+
+/// Задать код состояния, сохранив стек.
+fn store_raw(id: LocationId, raw: u16) {
+    update_word(id, |w| (w & !0xFFFF) | u32::from(raw));
+}
+
+/// Задать стек, сохранив состояние.
+fn store_stack(id: LocationId, stack: u8) {
+    update_word(id, |w| (w & !0x00FF_0000) | (u32::from(stack) << 16));
 }
 
 // ── Правила, журнал ─────────────────────────────────────────────────────
@@ -250,6 +290,11 @@ const LOG_LIMIT: usize = 4096;
 
 struct Control {
     rules: Vec<(String, CallsiteState)>,
+    /// Правила стеков по маске имени (более позднее перекрывает).
+    stack_rules: Vec<(String, CallsiteStack)>,
+    /// Колсайты с явно заданным стеком (API, правило): объявление в
+    /// макросе их не перекрывает.
+    stack_pinned: std::collections::BTreeSet<u32>,
     /// Колсайты с явным состоянием: авто-приглушение их не трогает.
     pinned: std::collections::BTreeSet<u32>,
     muted: Vec<MutedCallsite>,
@@ -260,6 +305,8 @@ struct Control {
 
 static CONTROL: Mutex<Control> = Mutex::new(Control {
     rules: Vec::new(),
+    stack_rules: Vec::new(),
+    stack_pinned: std::collections::BTreeSet::new(),
     pinned: std::collections::BTreeSet::new(),
     muted: Vec::new(),
     log: Vec::new(),
@@ -345,10 +392,12 @@ pub fn set_callsite_state_by_name(pattern: &str, state: CallsiteState) -> usize 
     matched
 }
 
-/// Забыть правила по имени (уже применённые состояния остаются).
+/// Забыть правила по имени — состояний и стеков (уже применённые
+/// остаются).
 pub fn clear_callsite_rules() {
     let mut c = lock(&CONTROL);
     c.rules.clear();
+    c.stack_rules.clear();
     HAS_RULES.store(false, Ordering::Release);
 }
 
@@ -418,6 +467,132 @@ pub(crate) fn on_intern(id: LocationId, loc: &Location) {
             reason: StateReason::Rule,
             stats: None,
         });
+    }
+    let stack = c
+        .stack_rules
+        .iter()
+        .rev()
+        .find(|(p, _)| glob_match(p, &loc.name))
+        .map(|(_, s)| *s);
+    if let Some(stack) = stack {
+        c.stack_pinned.insert(id.raw());
+        store_stack(id, stack.to_raw());
+    }
+}
+
+// ── Стеки колсайтов (фаза 5b) ───────────────────────────────────────────
+
+/// Стек вызовов зон колсайта (SPEC §3.4 `ZoneBeginEx`, фича `callstack`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CallsiteStack {
+    /// Без стека (по умолчанию).
+    #[default]
+    Off,
+    /// Со стеком глубины профайлера ([`crate::CallstackConfig::depth`]).
+    Default,
+    /// Со стеком этой глубины, кадров (1..=62; 0 — то же, что
+    /// [`CallsiteStack::Off`], больше 62 — 62).
+    Depth(u8),
+}
+
+impl CallsiteStack {
+    /// Код слова таблицы: 0 — без стека, [`STACK_DEFAULT`] — глубина
+    /// профайлера, иначе — глубина.
+    #[must_use]
+    pub const fn to_raw(self) -> u8 {
+        match self {
+            Self::Off | Self::Depth(0) => 0,
+            Self::Default => STACK_DEFAULT,
+            Self::Depth(n) if n > crate::callstack::MAX_DEPTH => crate::callstack::MAX_DEPTH,
+            Self::Depth(n) => n,
+        }
+    }
+
+    /// Из кода слова таблицы.
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::Off,
+            STACK_DEFAULT => Self::Default,
+            n => Self::Depth(n),
+        }
+    }
+
+    /// Глубина из выражения макроса (`callstack = N`): `u8` с насыщением.
+    #[must_use]
+    pub const fn depth(n: u32) -> Self {
+        Self::Depth(if n > u8::MAX as u32 { u8::MAX } else { n as u8 })
+    }
+}
+
+/// Задать стек колсайта `id` (вызов API: вьюер, CLI, тесты). Действует на
+/// все профайлеры процесса; перекрывает объявление в макросе
+/// (`profile_scope!("…", callstack)`). Без фичи `callstack` или на цели
+/// без стеков ([`crate::callstack::supported`]) не запоминается:
+/// колсайт со «стеком» стоил бы холодной ветки без пользы.
+pub fn set_callsite_stack(id: LocationId, stack: CallsiteStack) {
+    if id.is_none() || !crate::callstack::supported() {
+        return;
+    }
+    let mut c = lock(&CONTROL);
+    c.stack_pinned.insert(id.raw());
+    store_stack(id, stack.to_raw());
+}
+
+/// Задать стек всем колсайтам, чьё имя подходит под маску `pattern` (как
+/// у [`set_callsite_state_by_name`]), и запомнить правило для колсайтов,
+/// которые появятся позже. Возвращает, сколько уже известных колсайтов
+/// подошло (без фичи `callstack` — 0, правило не запоминается).
+#[allow(clippy::must_use_candidate)]
+pub fn set_callsite_stack_by_name(pattern: &str, stack: CallsiteStack) -> usize {
+    if !crate::callstack::supported() {
+        return 0;
+    }
+    let locations = location::locations();
+    let mut c = lock(&CONTROL);
+    c.stack_rules.retain(|(p, _)| p != pattern);
+    c.stack_rules.push((pattern.to_owned(), stack));
+    HAS_RULES.store(true, Ordering::Release);
+    let mut matched = 0;
+    for (index, loc) in locations.iter().enumerate() {
+        if glob_match(pattern, &loc.name) {
+            matched += 1;
+            let id = LocationId::from_raw(u32::try_from(index + 1).unwrap_or(u32::MAX));
+            c.stack_pinned.insert(id.raw());
+            store_stack(id, stack.to_raw());
+        }
+    }
+    matched
+}
+
+/// Стек колсайта `id`.
+#[must_use]
+pub fn callsite_stack(id: LocationId) -> CallsiteStack {
+    CallsiteStack::from_raw(word_stack(hot_word(id)))
+}
+
+/// Колсайты со стеком (по возрастанию id).
+#[must_use]
+pub fn callsite_stacks() -> Vec<(LocationId, CallsiteStack)> {
+    let count = location::location_count();
+    (1..=count)
+        .filter_map(|raw| {
+            let id = LocationId::from_raw(u32::try_from(raw).ok()?);
+            let stack = word_stack(hot_word(id));
+            (stack != 0).then(|| (id, CallsiteStack::from_raw(stack)))
+        })
+        .collect()
+}
+
+/// Объявление стека в макросе или атрибуте (первое выполнение колсайта):
+/// не перекрывает стек, заданный API или правилом по имени.
+pub(crate) fn declare_callsite_stack(id: LocationId, stack: CallsiteStack) {
+    if id.is_none() || !crate::callstack::supported() {
+        return;
+    }
+    let c = lock(&CONTROL);
+    if !c.stack_pinned.contains(&id.raw()) {
+        store_stack(id, stack.to_raw());
     }
 }
 
@@ -731,6 +906,46 @@ mod tests {
         }
         assert_eq!(ControlRecord::decode(0x7F, &[]), None);
         assert_eq!(ControlRecord::decode(kind::FILTERED_ZONES, &[1]), None);
+    }
+
+    #[test]
+    fn stack_and_state_share_the_word_without_clobbering() {
+        let id = LocationId::from_raw(TABLE_LEN as u32 - 7);
+        store_raw(id, 1);
+        store_stack(id, 12);
+        assert_eq!(callsite_state(id), CallsiteState::Off);
+        assert_eq!(word_stack(hot_word(id)), 12);
+        store_raw(id, 0);
+        assert_eq!(word_stack(hot_word(id)), 12, "состояние не трогает стек");
+        assert_ne!(hot_word(id), 0, "стек уводит в холодную ветку");
+        store_stack(id, 0);
+        assert_eq!(hot_word(id), 0, "вкл без стека — снова ноль");
+        let big = LocationId::from_raw(TABLE_LEN as u32 + 99);
+        store_stack(big, STACK_DEFAULT);
+        store_raw(big, 5);
+        assert_eq!(
+            CallsiteStack::from_raw(word_stack(hot_word(big))),
+            CallsiteStack::Default
+        );
+        assert_eq!(callsite_state(big), CallsiteState::Sampled(5));
+        store_stack(big, 0);
+        store_raw(big, 0);
+        assert_eq!(hot_word(big), 0);
+    }
+
+    #[test]
+    fn callsite_stack_codes_round_trip() {
+        for s in [
+            CallsiteStack::Off,
+            CallsiteStack::Default,
+            CallsiteStack::Depth(1),
+            CallsiteStack::Depth(62),
+        ] {
+            assert_eq!(CallsiteStack::from_raw(s.to_raw()), s);
+        }
+        assert_eq!(CallsiteStack::Depth(0).to_raw(), 0);
+        assert_eq!(CallsiteStack::Depth(200).to_raw(), 62);
+        assert_eq!(CallsiteStack::depth(1000), CallsiteStack::Depth(255));
     }
 
     #[test]

@@ -193,10 +193,21 @@ impl Tracer {
         self.profiler.lock_event(op, self.lock, self.instance);
     }
 
-    /// Конкуренция: «ждёт» и место захвата.
+    /// Конкуренция: «ждёт» (со стеком места ожидания, если он включён —
+    /// `CallstackConfig::lock_waits`) и место захвата. Место вызова
+    /// (`lock` / `read` / `write` и `acquire` встраиваются всегда) зовёт
+    /// эту функцию напрямую — стек начинается в нём.
     #[cold]
+    #[inline(never)]
     fn contended(self, caller: &'static Caller<'static>) {
-        self.event(LockOp::Wait);
+        let depth = self.profiler.lock_wait_stack_depth();
+        let stack = if depth > 0 {
+            // Прямо из этой функции: кадр 0 стека — место ожидания.
+            crate::callstack::capture_caller(depth)
+        } else {
+            crate::CallstackId::NONE
+        };
+        self.profiler.lock_wait(self.lock, self.instance, stack);
         self.event(LockOp::Mark {
             site: site("lock", caller),
         });
@@ -244,8 +255,9 @@ impl Drop for CancelWait {
 }
 
 /// Захват с записью: `try_lock`, при занятости — «ждёт», место и
-/// блокирующий захват; затем «захвачена».
-#[inline]
+/// блокирующий захват; затем «захвачена». Встраивается всегда (см.
+/// [`Tracer::contended`]).
+#[inline(always)]
 fn acquire<G>(
     tracer: Tracer,
     shared: bool,
@@ -364,6 +376,7 @@ impl<T: ?Sized> Mutex<T> {
     ///
     /// Отравлена паникой владельца (гард — внутри ошибки, как в `std`).
     #[track_caller]
+    #[inline(always)]
     pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
         let Some(tracer) = self.ident.tracer() else {
             return map_lock(self.inner.lock(), |g| Self::guard(g, None));
@@ -626,6 +639,7 @@ impl<T: ?Sized> RwLock<T> {
     ///
     /// Отравлена паникой владельца.
     #[track_caller]
+    #[inline(always)]
     pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
         let Some(tracer) = self.ident.tracer() else {
             return map_lock(self.inner.read(), |g| Self::read_guard(g, None));
@@ -646,6 +660,7 @@ impl<T: ?Sized> RwLock<T> {
     ///
     /// Отравлена паникой владельца.
     #[track_caller]
+    #[inline(always)]
     pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
         let Some(tracer) = self.ident.tracer() else {
             return map_lock(self.inner.write(), |g| Self::write_guard(g, None));

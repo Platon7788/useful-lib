@@ -2,6 +2,26 @@
 
 ## Не выпущено
 
+### Фаза 5b, этап B — общая таблица стеков с зонами
+
+- Раскрутчик (`unwind.rs`), таблица стеков с журналом определений и
+  вызовы ОС стеков вынесены в новый крейт `prof-stack`; здесь остались
+  калибровка пропуска кадров аллокатора (`stacks.rs`) и имя потока ОС
+  (`sys.rs`). Таблица стеков одна на процесс — общая со стеками зон,
+  сообщений и ожиданий блокировок `prof-core` (фича `callstack`, крейт её
+  включает): один стек — один id. Журнал регистрирует
+  `prof_core::callstack::register_definitions()` (вместо своего
+  источника `DefSource`).
+- Публичное API без изменений: `callstack`, `callstacks_supported`,
+  `function_start`, `stats` (счётчики — таблицы процесса,
+  `prof_stack::stats`), `__unwind` (бенч) — переадресованы в
+  `prof-stack`. Тесты раскрутки (`tests/unwind.rs`,
+  `tests/unwind_images.rs`) переехали в `prof-stack`, тест имени потока
+  ОС — `tests/thread_name.rs`; loom-модель таблицы — в `prof-stack`.
+- Тест `tests/shared_stacks.rs`: `prof_alloc::callstack` и
+  `prof_core::callstack::capture` из одного места дают один id; стек
+  зоны и стек её выделения — в одной истории, модули общие.
+
 ### Освобождения без выделения
 
 - Тесты `quiet_frees.rs`, `sampling.rs` считают оба вида сирот

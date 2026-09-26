@@ -60,6 +60,16 @@ pub const FORMAT_MAJOR: u16 = 1;
 /// писателя 1.x). Поэтому читатель этой версии в потоке minor < 2 читает
 /// `0x80–0x83` как [`Record::Unknown`] ([`BlockReader::with_minor`]) — как
 /// читатель 1.1: пропуск по `len`, цепочку не трогает.
+///
+/// Стеки зон, сообщений и ожиданий блокировок (фаза 5b) — без смены
+/// minor: только необязательные поля по правилу §3.1, которые читатель
+/// 1.2 уже пропускает верно. `ZoneBeginEx` с флагом `callstack` (бит 3,
+/// поле `callstack_id` — последним) читатель 1.2 читает как зону без
+/// стека (флаги он разбирает по битам, лишние байты — пропускает);
+/// поле `callstack_id` сообщения известно с 1.0; `[callstack_id]` в конце
+/// `LockWait` — лишние байты для читателя 1.2. Новых видов, сдвигов
+/// времени и смены смысла прежних полей нет; `DefCallstack` /
+/// `DefModule` — те же, что у памяти (minor 2).
 pub const FORMAT_MINOR: u16 = 2;
 /// Потолок тела блока.
 pub const MAX_BLOCK_BYTES: usize = 60 * 1024;
@@ -116,8 +126,10 @@ pub mod kind {
     pub const PLOT: u8 = 0x10;
     /// `dt, level u8, color u32 LE, text, [callstack_id], [callsite]`.
     pub const MESSAGE: u8 = 0x11;
-    /// `dt, lock callsite, instance varint` — поток ждёт блокировку
-    /// (`prof_core::sync`; пишется только при конкуренции).
+    /// `dt, lock callsite, instance varint, [callstack_id varint]` — поток
+    /// ждёт блокировку (`prof_core::sync`; пишется только при
+    /// конкуренции); `callstack_id` — стек места ожидания (0 или нет поля
+    /// — без стека).
     pub const LOCK_WAIT: u8 = 0x18;
     /// `dt, lock callsite, instance varint, [flags varint]` — захвачена
     /// (бит 0 — разделяемо, `RwLock::read`; нет поля — исключительно).
@@ -1454,7 +1466,22 @@ impl BlockWriter {
         value: Option<ZoneValue>,
         color: Option<u32>,
     ) {
-        if text.is_none() && value.is_none() && color.is_none() {
+        self.zone_begin_stacked(tick, callsite, text, value, color, 0);
+    }
+
+    /// `ZoneBeginEx` со стеком вызовов (`callstack` — id `DefCallstack`,
+    /// 0 — без стека; флаг бит 3, поле — последним). Без всего — обычный
+    /// `ZoneBegin`.
+    pub fn zone_begin_stacked(
+        &mut self,
+        tick: u64,
+        callsite: LocationId,
+        text: Option<&str>,
+        value: Option<ZoneValue>,
+        color: Option<u32>,
+        callstack: u32,
+    ) {
+        if text.is_none() && value.is_none() && color.is_none() && callstack == 0 {
             self.zone_begin(tick, callsite);
             return;
         }
@@ -1470,6 +1497,11 @@ impl BlockWriter {
                 zone_flags::COLOR
             } else {
                 0
+            }
+            | if callstack != 0 {
+                zone_flags::CALLSTACK
+            } else {
+                0
             };
         put_varint(&mut self.scratch, flags);
         if let Some(text) = text {
@@ -1481,6 +1513,9 @@ impl BlockWriter {
         if color.is_some() {
             self.scratch
                 .extend_from_slice(&wire_color(color).to_le_bytes());
+        }
+        if callstack != 0 {
+            put_varint(&mut self.scratch, u64::from(callstack));
         }
         self.emit(kind::ZONE_BEGIN_EX);
     }
@@ -1539,6 +1574,18 @@ impl BlockWriter {
         self.emit(op.kind());
     }
 
+    /// `LockWait` со стеком места ожидания (`callstack` — id
+    /// `DefCallstack`; 0 — без стека, поле не пишется).
+    pub fn lock_wait(&mut self, tick: u64, lock: LocationId, instance: u32, callstack: u32) {
+        self.dt(tick);
+        put_varint(&mut self.scratch, u64::from(lock.raw()));
+        put_varint(&mut self.scratch, u64::from(instance));
+        if callstack != 0 {
+            put_varint(&mut self.scratch, u64::from(callstack));
+        }
+        self.emit(kind::LOCK_WAIT);
+    }
+
     /// `LockRelease` с флагом «конец потерян» (бит 0): удержание закрыто
     /// не отпусканием, а потерей событий или выходом потока
     /// (`LockHold::lost_end`). Для сохранения истории; читатель без
@@ -1587,12 +1634,26 @@ impl BlockWriter {
         callsite: LocationId,
         text: &str,
     ) {
+        self.message_stacked(tick, level, color, callsite, text, 0);
+    }
+
+    /// `Message` со стеком вызовов (`callstack` — id `DefCallstack`, 0 —
+    /// без стека).
+    pub fn message_stacked(
+        &mut self,
+        tick: u64,
+        level: Level,
+        color: Option<u32>,
+        callsite: LocationId,
+        text: &str,
+        callstack: u32,
+    ) {
         self.dt(tick);
         self.scratch.push(level as u8);
         self.scratch
             .extend_from_slice(&wire_color(color).to_le_bytes());
         put_str(&mut self.scratch, text);
-        put_varint(&mut self.scratch, 0); // callstack_id: нет
+        put_varint(&mut self.scratch, u64::from(callstack));
         put_varint(&mut self.scratch, u64::from(callsite.raw()));
         self.emit(kind::MESSAGE);
     }
@@ -1882,6 +1943,8 @@ pub enum Record<'a> {
         value: Option<ZoneValue>,
         /// Цвет `0xRRGGBB`.
         color: Option<u32>,
+        /// Id стека вызовов (`DefCallstack`; 0 — без стека).
+        callstack: u32,
     },
     /// Конец зоны.
     ZoneEnd {
@@ -1920,6 +1983,8 @@ pub enum Record<'a> {
         lock: LocationId,
         /// Экземпляр.
         instance: u32,
+        /// Id стека места ожидания (`DefCallstack`; 0 — без стека).
+        callstack: u32,
     },
     /// Блокировка захвачена.
     LockObtain {
@@ -2263,6 +2328,7 @@ impl<'a> BlockReader<'a> {
                 text: None,
                 value: None,
                 color: None,
+                callstack: 0,
             },
             kind::ZONE_BEGIN_EX => {
                 let tick = self.time(&mut c)?;
@@ -2283,12 +2349,22 @@ impl<'a> BlockReader<'a> {
                 } else {
                     None
                 };
+                // Стек — последним полем: испорченный (усечённый) id — зона
+                // без стека, а не потеря записи.
+                let callstack = if flags & zone_flags::CALLSTACK != 0 {
+                    c.opt_varint()?
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 Record::ZoneBegin {
                     tick,
                     callsite,
                     text,
                     value,
                     color,
+                    callstack,
                 }
             }
             kind::ZONE_END => {
@@ -2318,6 +2394,10 @@ impl<'a> BlockReader<'a> {
                 tick: self.time(&mut c)?,
                 lock: id(c.varint()?),
                 instance: c.varint_u32()?,
+                callstack: c
+                    .opt_varint()?
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
             },
             kind::LOCK_OBTAIN => Record::LockObtain {
                 tick: self.time(&mut c)?,
@@ -3249,13 +3329,22 @@ fn dump_record(out: &mut String, r: &Record<'_>) {
             text,
             value,
             color,
-        } => write!(
-            out,
-            "{tick} zone_begin cs={} text={text:?} value={} color={}",
-            callsite.raw(),
-            value.map_or_else(|| "-".to_owned(), |v| format!("{v:?}")),
-            hex(*color)
-        ),
+            callstack,
+        } => {
+            let _ = write!(
+                out,
+                "{tick} zone_begin cs={} text={text:?} value={} color={}",
+                callsite.raw(),
+                value.map_or_else(|| "-".to_owned(), |v| format!("{v:?}")),
+                hex(*color)
+            );
+            // Стек — только если есть: дампы golden прежних версий те же.
+            if *callstack != 0 {
+                write!(out, " callstack={callstack}")
+            } else {
+                Ok(())
+            }
+        }
         Record::ZoneEnd { tick, unterminated } => {
             write!(out, "{tick} zone_end unterminated={unterminated}")
         }
@@ -3272,7 +3361,15 @@ fn dump_record(out: &mut String, r: &Record<'_>) {
             tick,
             lock,
             instance,
-        } => write!(out, "{tick} lock_wait lock={} #{instance}", lock.raw()),
+            callstack,
+        } => {
+            let _ = write!(out, "{tick} lock_wait lock={} #{instance}", lock.raw());
+            if *callstack != 0 {
+                write!(out, " callstack={callstack}")
+            } else {
+                Ok(())
+            }
+        }
         Record::LockObtain {
             tick,
             lock,
@@ -3611,6 +3708,7 @@ mod tests {
                 text: Some("row 4"),
                 value: Some(ZoneValue::I64(-7)),
                 color: Some(0x123456),
+                callstack: 0,
             }
         );
         assert_eq!(recs[3], Record::ZoneText { text: "more" });
@@ -3820,6 +3918,7 @@ mod tests {
                 text: None,
                 value: None,
                 color: None,
+                callstack: 0,
             }]
         );
     }

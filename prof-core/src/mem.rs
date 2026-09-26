@@ -1404,55 +1404,104 @@ mod tests {
         assert!(enter().is_some());
     }
 
+    /// Прогон `body`, за время которого поколение таблицы блоков не
+    /// менялось: таблица и поколение — общие на процесс, а другие тесты
+    /// того же бинаря перезапускают учёт (профайлеры включают запись,
+    /// `new_generation`) — адреса, поставленные до смены поколения,
+    /// законно «не находятся». Проверки — по результату прогона.
+    fn stable_generation<R>(mut body: impl FnMut() -> R) -> R {
+        loop {
+            let g = GENERATION.load(Ordering::Acquire);
+            let r = body();
+            if GENERATION.load(Ordering::Acquire) == g {
+                return r;
+            }
+        }
+    }
+
     #[test]
     fn nested_and_quiet_allocations_become_internal_blocks() {
         // Поток теста уже «видел» хук (буфер имени std — не про него).
         THREAD.with(|t| t.seen.set(true));
         let t = table();
-        {
-            let _e = enter().expect("вход");
-            assert!(alloc_hook(0x7000_0010, 8).is_none(), "вложенное");
-        }
-        {
-            let _q = quiet();
-            assert!(alloc_hook(0x7000_0020, 8).is_none(), "тихий участок");
-        }
-        assert_eq!(t.remove(0x7000_0010), Found::Internal);
-        assert_eq!(t.remove(0x7000_0020), Found::Internal);
-        assert_eq!(t.remove(0x7000_0020), Found::None, "снят");
-        let e = alloc_hook(0x7000_0030, 8).expect("поток программы");
-        drop(e);
-        assert_eq!(t.remove(0x7000_0030), Found::None, "блок программы");
+        let got = stable_generation(|| {
+            let nested = {
+                let _e = enter().expect("вход");
+                alloc_hook(0x7000_0010, 8).is_none()
+            };
+            let quiet_ = {
+                let _q = quiet();
+                alloc_hook(0x7000_0020, 8).is_none()
+            };
+            let removed = [
+                t.remove(0x7000_0010),
+                t.remove(0x7000_0020),
+                t.remove(0x7000_0020),
+            ];
+            let program = alloc_hook(0x7000_0030, 8).is_some();
+            (nested, quiet_, removed, program, t.remove(0x7000_0030))
+        });
+        let (nested, quiet_, removed, program, program_removed) = got;
+        assert!(nested, "вложенное");
+        assert!(quiet_, "тихий участок");
+        assert_eq!(
+            removed,
+            [Found::Internal, Found::Internal, Found::None],
+            "снят"
+        );
+        assert!(program, "поток программы");
+        assert_eq!(program_removed, Found::None, "блок программы");
     }
 
     #[test]
     fn first_align_two_allocation_of_a_thread_is_std_name_buffer() {
-        std::thread::spawn(|| {
-            // Первое выделение потока с выравниванием 2 — внутреннее
-            // (буфер имени `std`), дальше — как у всех.
-            assert!(alloc_hook(0x7100_0002, 2).is_none());
-            assert_eq!(table().remove(0x7100_0002), Found::Internal);
-            assert!(alloc_hook(0x7100_0004, 2).is_some());
-        })
-        .join()
-        .unwrap();
+        let (first, removed, second) = stable_generation(|| {
+            std::thread::spawn(|| {
+                // Первое выделение потока с выравниванием 2 — внутреннее
+                // (буфер имени `std`), дальше — как у всех.
+                let first = alloc_hook(0x7100_0002, 2).is_none();
+                let removed = table().remove(0x7100_0002);
+                (first, removed, alloc_hook(0x7100_0004, 2).is_some())
+            })
+            .join()
+            .unwrap()
+        });
+        assert!(first);
+        assert_eq!(removed, Found::Internal);
+        assert!(second);
     }
 
     #[test]
     fn table_keeps_kinds_and_forgets_old_generations() {
         let t = table();
-        assert!(t.insert(0x5000, true));
-        assert!(t.insert(0x5040, false));
-        assert_eq!(t.remove(0x5040), Found::Sampled);
-        assert_eq!(t.remove(0x5000), Found::Internal);
-        assert_eq!(t.remove(0x5000), Found::None, "уже снят");
-        assert!(!t.insert(1 << 50, true), "адрес вне 48 бит");
+        let got = stable_generation(|| {
+            (
+                t.insert(0x5000, true),
+                t.insert(0x5040, false),
+                t.remove(0x5040),
+                t.remove(0x5000),
+                t.remove(0x5000),
+                t.insert(1 << 50, true),
+            )
+        });
+        assert_eq!(
+            got,
+            (
+                true,
+                true,
+                Found::Sampled,
+                Found::Internal,
+                Found::None,
+                false
+            ),
+            "виды; уже снят; адрес вне 48 бит"
+        );
         // Устаревшее поколение: не находится, место занимает новый.
         assert!(t.insert(0x6000, true));
         new_generation();
         assert_eq!(t.remove(0x6000), Found::None);
-        assert!(t.insert(0x6000, true));
-        assert_eq!(t.remove(0x6000), Found::Internal);
+        let again = stable_generation(|| (t.insert(0x6000, true), t.remove(0x6000)));
+        assert_eq!(again, (true, Found::Internal));
     }
 
     #[test]
@@ -1466,13 +1515,18 @@ mod tests {
             .filter(|&p| bucket(p) == bucket(base))
             .take(WAYS + 1)
             .collect();
-        for &p in &same[..WAYS] {
-            assert!(t.insert(p, true));
-        }
-        assert!(!t.insert(same[WAYS], true), "корзина полна");
-        for &p in &same[..WAYS] {
-            assert_eq!(t.remove(p), Found::Internal);
-        }
+        let (inserted, overflow, removed) = stable_generation(|| {
+            let inserted: Vec<bool> = same[..WAYS].iter().map(|&p| t.insert(p, true)).collect();
+            let overflow = t.insert(same[WAYS], true);
+            let removed: Vec<Found> = same[..WAYS].iter().map(|&p| t.remove(p)).collect();
+            // Смена поколения посреди прогона — корзину очистить от
+            // устаревших слотов для повтора.
+            let _ = t.remove(same[WAYS]);
+            (inserted, overflow, removed)
+        });
+        assert!(inserted.iter().all(|&b| b));
+        assert!(!overflow, "корзина полна");
+        assert!(removed.iter().all(|&f| f == Found::Internal));
     }
 
     /// Дефект аудита фазы 6 (п. 1): отсчёт не засевался до первого

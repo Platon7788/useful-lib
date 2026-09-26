@@ -4,6 +4,7 @@
 
 pub mod analysis;
 mod atomics;
+pub mod callstack;
 mod capture;
 mod clock;
 mod collector;
@@ -25,6 +26,7 @@ pub mod sync;
 #[cfg(feature = "tracing")]
 pub mod tracing;
 
+pub use callstack::{CallstackConfig, CallstackId};
 pub use capture::{
     Annotation, CallNode, CallTree, CallsiteControl, CallsiteMem, Capture, ChunkCursor, ChunkIter,
     ChunkSlice, DEFAULT_SETTLE_NS, FilteredZones, FrameSet, GapEvent, Histogram, Integrity, Lane,
@@ -38,7 +40,8 @@ pub use capture::{
 pub use clock::{ClockSource, invariant_tsc};
 pub use collector::{Collector, CollectorStats};
 pub use control::{
-    AutoMute, CallsiteState, MutedCallsite, callsite_state, clear_callsite_rules, muted_callsites,
+    AutoMute, CallsiteStack, CallsiteState, MutedCallsite, callsite_stack, callsite_state,
+    clear_callsite_rules, muted_callsites, set_callsite_stack, set_callsite_stack_by_name,
     set_callsite_state, set_callsite_state_by_name,
 };
 pub use format::{
@@ -86,7 +89,8 @@ pub mod __private {
     use std::task::{Context, Poll};
 
     use crate::{
-        FrameGuard, Guard, Level, Location, LocationSlot, PlotDef, ZoneValue, installed, is_armed,
+        CallsiteStack, FrameGuard, Guard, Level, Location, LocationSlot, PlotDef, ZoneValue,
+        installed, is_armed,
     };
 
     /// Зона на установленном профайлере (после `is_armed`).
@@ -98,6 +102,33 @@ pub mod __private {
         let id = slot.get_or_intern(make);
         // Фича `fast`: состояние колсайта и полоса `prof-fast` без
         // разыменования профайлера.
+        if crate::profiler::fast_route_installed() {
+            return crate::profiler::fast_scope(id);
+        }
+        match installed() {
+            Some(profiler) => profiler.begin(id),
+            None => Guard::disabled(),
+        }
+    }
+
+    /// Зона колсайта со стеком (`profile_scope!("…", callstack)`,
+    /// `#[profile(callstack)]`): первое выполнение объявляет стек колсайта
+    /// (не перекрывая заданный API или правилом), дальше — как
+    /// [`scope`]: запрос стека живёт в слове колсайта.
+    #[inline(always)]
+    pub fn scope_stack(
+        slot: &'static LocationSlot,
+        make: impl FnOnce() -> Location,
+        stack: CallsiteStack,
+    ) -> Guard<'static> {
+        if !cfg!(feature = "enabled") {
+            return Guard::disabled();
+        }
+        let fresh = !slot.is_ready();
+        let id = slot.get_or_intern(make);
+        if fresh {
+            crate::control::declare_callsite_stack(id, stack);
+        }
         if crate::profiler::fast_route_installed() {
             return crate::profiler::fast_scope(id);
         }
@@ -127,6 +158,7 @@ pub mod __private {
         inner: Pin<Box<F>>,
         slot: &'static LocationSlot,
         make: M,
+        stack: CallsiteStack,
     }
 
     /// Обернуть future.
@@ -135,10 +167,22 @@ pub mod __private {
         make: M,
         future: F,
     ) -> Instrumented<F, M> {
+        instrument_stack(slot, make, CallsiteStack::Off, future)
+    }
+
+    /// Обернуть future; зона каждого `poll` — со стеком колсайта `stack`
+    /// (`#[profile(callstack)]` на `async fn`).
+    pub fn instrument_stack<F: Future, M: Fn() -> Location + Unpin>(
+        slot: &'static LocationSlot,
+        make: M,
+        stack: CallsiteStack,
+        future: F,
+    ) -> Instrumented<F, M> {
         Instrumented {
             inner: Box::pin(future),
             slot,
             make,
+            stack,
         }
     }
 
@@ -147,10 +191,12 @@ pub mod __private {
 
         fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
             let this = self.get_mut();
-            let _zone = if is_armed() {
+            let _zone = if !is_armed() {
+                Guard::disabled()
+            } else if this.stack == CallsiteStack::Off {
                 scope(this.slot, || (this.make)())
             } else {
-                Guard::disabled()
+                scope_stack(this.slot, || (this.make)(), this.stack)
             };
             this.inner.as_mut().poll(cx)
         }
@@ -226,8 +272,9 @@ pub mod __private {
         }
     }
 
-    /// Сообщение.
-    #[inline]
+    /// Сообщение (встраивается всегда: стек сообщения начинается в месте
+    /// вызова, см. `crate::callstack`).
+    #[inline(always)]
     pub fn message(
         slot: &'static LocationSlot,
         make: impl FnOnce() -> Location,
@@ -290,6 +337,18 @@ macro_rules! __prof_location {
     };
 }
 
+/// Стек колсайта из `callstack` / `callstack = N` (внутреннее).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __prof_stack {
+    () => {
+        $crate::CallsiteStack::Default
+    };
+    ($depth:expr) => {
+        $crate::CallsiteStack::depth(($depth) as u32)
+    };
+}
+
 /// Уровень сообщения по имени (внутреннее).
 #[doc(hidden)]
 #[macro_export]
@@ -331,6 +390,22 @@ macro_rules! __prof_level {
 /// Выключено (не установлен профайлер или запись выключена) — одна
 /// `Relaxed`-загрузка и ветка: часы не читаются, аргументы не
 /// вычисляются. Без фичи `enabled` макрос раскрывается в пустой гард.
+///
+/// **Стек вызовов** (фича `callstack`, [`callstack`](crate::callstack)):
+/// `profile_scope!("load", callstack)` — зоны колсайта пишутся со стеком
+/// глубины профайлера ([`CallstackConfig::depth`]),
+/// `profile_scope!("load", callstack = 24)` — своей глубины (после
+/// `category` / `color`, если они есть). Первый кадр стека — функция, где
+/// стоит макрос. Без фичи — обычная зона.
+///
+/// ```
+/// # use prof_core::profile_scope;
+/// fn load() {
+///     let _zone = profile_scope!("load", callstack);
+///     let _deep = profile_scope!("parse", category = "io", callstack = 24);
+/// }
+/// # load();
+/// ```
 #[cfg(feature = "enabled")]
 #[macro_export]
 macro_rules! profile_scope {
@@ -340,6 +415,18 @@ macro_rules! profile_scope {
             $crate::__private::scope(&__PROF_SLOT, || {
                 $crate::__prof_location!($name $(, category = $cat)? $(, color = $color)?)
             })
+        } else {
+            $crate::Guard::disabled()
+        }
+    }};
+    ($name:literal $(, category = $cat:expr)? $(, color = $color:expr)?, callstack $(= $depth:expr)? $(,)?) => {{
+        static __PROF_SLOT: $crate::LocationSlot = $crate::LocationSlot::new();
+        if $crate::is_armed() {
+            $crate::__private::scope_stack(
+                &__PROF_SLOT,
+                || $crate::__prof_location!($name $(, category = $cat)? $(, color = $color)?),
+                $crate::__prof_stack!($($depth)?),
+            )
         } else {
             $crate::Guard::disabled()
         }
@@ -373,6 +460,9 @@ macro_rules! profile_scope {
     ($name:literal $(, category = $cat:expr)? $(, color = $color:expr)? $(,)?) => {
         $crate::Guard::disabled()
     };
+    ($name:literal $(, category = $cat:expr)? $(, color = $color:expr)?, callstack $(= $depth:expr)? $(,)?) => {
+        $crate::Guard::disabled()
+    };
     ($name:literal, $fmt:literal, $($arg:expr),+ $(,)?) => {{
         if false {
             let _ = ::core::format_args!($fmt, $($arg),+);
@@ -389,10 +479,27 @@ macro_rules! profile_scope {
 
 /// Зона с именем объемлющей функции (`module::function`).
 ///
-/// `profile_function!(arg)` добавляет текстовый аргумент.
+/// `profile_function!(arg)` добавляет текстовый аргумент,
+/// `profile_function!(callstack)` / `profile_function!(callstack = N)` —
+/// стек вызовов (как у [`profile_scope!`]).
 #[cfg(feature = "enabled")]
 #[macro_export]
 macro_rules! profile_function {
+    (callstack $(= $depth:expr)? $(,)?) => {{
+        static __PROF_SLOT: $crate::LocationSlot = $crate::LocationSlot::new();
+        if $crate::is_armed() {
+            $crate::__private::scope_stack(
+                &__PROF_SLOT,
+                || {
+                    let name = $crate::function_name!();
+                    $crate::Location::new(name, ::core::file!(), ::core::line!(), name)
+                },
+                $crate::__prof_stack!($($depth)?),
+            )
+        } else {
+            $crate::Guard::disabled()
+        }
+    }};
     () => {{
         static __PROF_SLOT: $crate::LocationSlot = $crate::LocationSlot::new();
         if $crate::is_armed() {
@@ -425,6 +532,9 @@ macro_rules! profile_function {
 #[cfg(not(feature = "enabled"))]
 #[macro_export]
 macro_rules! profile_function {
+    (callstack $(= $depth:expr)? $(,)?) => {
+        $crate::Guard::disabled()
+    };
     () => {
         $crate::Guard::disabled()
     };

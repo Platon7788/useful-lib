@@ -50,6 +50,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::callstack::{CallstackConfig, CallstackId};
 use crate::clock::{Clock, ClockSource};
 use crate::control::{self, AutoMute, CallsiteState, ControlRecord, MutedCallsite, StateReason};
 use crate::format::{
@@ -158,6 +159,10 @@ pub struct ProfilerConfig {
     /// с фичей `fast`; по умолчанию да). `false` — безопасным путём даже с
     /// фичей (сравнение, отладка).
     pub fast_path: bool,
+    /// Стеки вызовов зон, сообщений и ожиданий блокировок (фича
+    /// `callstack`, [`crate::callstack`]): общий выключатель, глубина по
+    /// умолчанию, сообщения от уровня, ожидания блокировок.
+    pub callstacks: CallstackConfig,
 }
 
 impl Default for ProfilerConfig {
@@ -177,6 +182,7 @@ impl Default for ProfilerConfig {
             auto_mute: None,
             on_demand: false,
             fast_path: true,
+            callstacks: CallstackConfig::DEFAULT,
         }
     }
 }
@@ -290,6 +296,12 @@ impl ProfilerBuilder {
     /// ([`ProfilerConfig::fast_path`]).
     pub fn fast_path(mut self, on: bool) -> Self {
         self.config.fast_path = on;
+        self
+    }
+
+    /// Стеки вызовов ([`ProfilerConfig::callstacks`]).
+    pub fn callstacks(mut self, config: CallstackConfig) -> Self {
+        self.config.callstacks = config;
         self
     }
 
@@ -452,6 +464,29 @@ struct Shared {
     next_waker: AtomicU64,
     /// Состояние учёта памяти для отметки перезапуска (`MemSampleMark`).
     mem_epoch: Mutex<MemEpoch>,
+    /// Настройки стеков ([`CallstackConfig`]), упакованные в слово
+    /// ([`pack_stacks`]): холодные ветки читают одной загрузкой.
+    stacks: AtomicU32,
+}
+
+/// Упаковать настройки стеков: бит 0 — включены, биты 8–15 — глубина,
+/// 16–23 — уровень сообщений + 1 (0 — без стеков), бит 24 — ожидания
+/// блокировок.
+fn pack_stacks(c: &CallstackConfig) -> u32 {
+    u32::from(c.enabled)
+        | (u32::from(c.clamped_depth()) << 8)
+        | (c.messages.map_or(0, |l| u32::from(l as u8) + 1) << 16)
+        | (u32::from(c.lock_waits) << 24)
+}
+
+fn unpack_stacks(w: u32) -> CallstackConfig {
+    let level = ((w >> 16) & 0xFF) as u8;
+    CallstackConfig {
+        enabled: w & 1 != 0,
+        depth: ((w >> 8) & 0xFF) as u8,
+        messages: level.checked_sub(1).map(Level::from_u8),
+        lock_waits: (w >> 24) & 1 != 0,
+    }
 }
 
 /// Учёт памяти: пишется ли он и с каким шагом семплинга; поколение
@@ -690,6 +725,7 @@ impl Profiler {
                 waker_ignore: AtomicU32::new(0),
                 next_waker: AtomicU64::new(1),
                 mem_epoch: Mutex::new(MemEpoch::default()),
+                stacks: AtomicU32::new(pack_stacks(&config.callstacks)),
             }),
         };
         profiler.shared.note_mem_state();
@@ -917,7 +953,7 @@ impl Profiler {
     // ── Зоны ────────────────────────────────────────────────────────────
 
     /// Открыть зону колсайта `id`. Гард закрывает её при `drop`.
-    #[inline]
+    #[inline(always)]
     pub fn zone_id(&self, id: LocationId) -> Guard<'_> {
         if !self.is_enabled() {
             return Guard::disabled();
@@ -929,7 +965,7 @@ impl Profiler {
     ///
     /// Первый вызов интернирует `callsite` в `slot`; дальше `callsite`
     /// игнорируется.
-    #[inline]
+    #[inline(always)]
     pub fn zone(&self, slot: &LocationSlot, callsite: Location) -> Guard<'_> {
         if !self.is_enabled() {
             return Guard::disabled();
@@ -939,7 +975,7 @@ impl Profiler {
 
     /// [`Profiler::zone`] с текстовым аргументом. `arg` форматируется
     /// только при включённой записи, прямо в кольцо потока, без `String`.
-    #[inline]
+    #[inline(always)]
     pub fn zone_arg(
         &self,
         slot: &LocationSlot,
@@ -953,7 +989,7 @@ impl Profiler {
     }
 
     /// [`Profiler::zone_id`] с текстовым аргументом.
-    #[inline]
+    #[inline(always)]
     pub fn zone_id_arg(&self, id: LocationId, arg: impl Display) -> Guard<'_> {
         if !self.is_enabled() {
             return Guard::disabled();
@@ -996,26 +1032,168 @@ impl Profiler {
     }
 
     /// Начало зоны без проверки `enabled` (макросы уже проверили
-    /// [`is_armed`]). Учитывает состояние колсайта (§4.6).
+    /// [`is_armed`]). Учитывает состояние и стек колсайта (§4.6, фаза 5b):
+    /// одна загрузка слова колсайта, ненулевое — холодная ветка.
+    /// Встраивается всегда: холодную ветку место вызова зовёт напрямую —
+    /// первый кадр стека зоны указывает в него ([`crate::callstack`]).
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn begin(&self, id: LocationId) -> Guard<'_> {
-        let state = control::raw_state(id);
-        if state != 0 {
-            return self.begin_controlled(id, state);
+        let word = control::hot_word(id);
+        if word != 0 {
+            return self.begin_controlled(id, word);
         }
         self.begin_sampled(id, 0)
     }
 
-    /// Колсайт не во «вкл»: выключен — ничего, выборка — 1 из N.
+    /// Колсайт не «вкл без стека»: выключен — ничего, выборка — 1 из N,
+    /// стек — зона со стеком вызовов.
     #[cold]
     #[inline(never)]
-    fn begin_controlled(&self, id: LocationId, state: u16) -> Guard<'_> {
-        match CallsiteState::from_raw(state) {
-            CallsiteState::Off => Guard::disabled(),
-            CallsiteState::On => self.begin_sampled(id, 0),
-            CallsiteState::Sampled(n) => self.begin_sampled(id, n),
+    fn begin_controlled(&self, id: LocationId, word: u32) -> Guard<'_> {
+        let sample = match CallsiteState::from_raw(control::word_state(word)) {
+            CallsiteState::Off => return Guard::disabled(),
+            CallsiteState::On => 0,
+            CallsiteState::Sampled(n) => n,
+        };
+        let depth = self.zone_stack_depth(control::word_stack(word));
+        if depth > 0 {
+            // Прямо из этой функции: кадр 0 стека — место вызова.
+            let stack = crate::callstack::capture_caller(depth);
+            if stack != CallstackId::NONE {
+                return self.begin_stacked(id, sample, stack, None);
+            }
         }
+        self.begin_sampled(id, sample)
+    }
+
+    /// Зона со стеком вызовов `stack` (сырая запись `BEGIN_STACK`, `arg` —
+    /// текст зоны): гард того пути, которым записана.
+    fn begin_stacked(
+        &self,
+        id: LocationId,
+        sample: u16,
+        stack: CallstackId,
+        arg: Option<&dyn Display>,
+    ) -> Guard<'_> {
+        let fast = self.fast_route();
+        match self.open_stacked(id, sample, stack, arg) {
+            Some(depth) if fast => Guard::fast(depth),
+            Some(depth) => Guard::safe(self, depth),
+            None => Guard::disabled(),
+        }
+    }
+
+    /// Записать начало зоны со стеком; глубина или `None` (выборка,
+    /// потеря).
+    #[inline(never)]
+    fn open_stacked(
+        &self,
+        id: LocationId,
+        sample: u16,
+        stack: CallstackId,
+        arg: Option<&dyn Display>,
+    ) -> Option<u16> {
+        let clock = &self.shared.hot.clock;
+        let depth = with_lane!(self, |b| {
+            let depth = b.depth();
+            if depth == u16::MAX || !b.sample(sample) {
+                return None;
+            }
+            let time = clock.now();
+            let stack = u64::from(stack.raw());
+            let written = match arg {
+                None => push_words(
+                    b,
+                    &[
+                        raw::header(raw::BEGIN_STACK, 2, depth, id.raw()),
+                        time,
+                        stack,
+                    ],
+                    time,
+                ),
+                Some(arg) => push_text(
+                    b,
+                    raw::BEGIN_STACK,
+                    depth,
+                    id.raw(),
+                    time,
+                    &[stack],
+                    MAX_ARG_BYTES,
+                    format_args!("{arg}"),
+                ),
+            };
+            if !written {
+                // Начало потеряно — конец тоже не пишем, пара цела.
+                return None;
+            }
+            b.set_depth(depth + 1);
+            Some(depth)
+        });
+        if depth.is_some() {
+            self.shared.after_write();
+        }
+        depth
+    }
+
+    // ── Стеки (фаза 5b) ─────────────────────────────────────────────────
+
+    /// Настройки стеков ([`ProfilerConfig::callstacks`]).
+    #[must_use]
+    pub fn callstacks(&self) -> CallstackConfig {
+        unpack_stacks(self.shared.stacks.load(Ordering::Relaxed))
+    }
+
+    /// Задать настройки стеков на ходу (вьюер, CLI): действуют со
+    /// следующего события.
+    pub fn set_callstacks(&self, config: CallstackConfig) {
+        self.shared
+            .stacks
+            .store(pack_stacks(&config), Ordering::Relaxed);
+    }
+
+    /// Глубина стека зоны колсайта с кодом стека `code` (0 — без стека).
+    #[inline]
+    fn zone_stack_depth(&self, code: u8) -> usize {
+        if !crate::callstack::supported() || code == 0 {
+            return 0;
+        }
+        let w = self.shared.stacks.load(Ordering::Relaxed);
+        if w & 1 == 0 {
+            return 0;
+        }
+        let depth = match code {
+            control::STACK_DEFAULT => ((w >> 8) & 0xFF) as u8,
+            n => n,
+        };
+        usize::from(depth.min(crate::callstack::MAX_DEPTH))
+    }
+
+    /// Глубина стека сообщения уровня `level` (0 — без стека).
+    #[inline]
+    fn message_stack_depth(&self, level: Level) -> usize {
+        if !crate::callstack::supported() {
+            return 0;
+        }
+        let w = self.shared.stacks.load(Ordering::Relaxed);
+        let min = ((w >> 16) & 0xFF) as u8;
+        if w & 1 == 0 || min == 0 || (level as u8) + 1 < min {
+            return 0;
+        }
+        usize::from(((w >> 8) & 0xFF) as u8)
+    }
+
+    /// Глубина стека места ожидания блокировки (0 — без стека).
+    #[inline]
+    pub(crate) fn lock_wait_stack_depth(&self) -> usize {
+        if !crate::callstack::supported() {
+            return 0;
+        }
+        let w = self.shared.stacks.load(Ordering::Relaxed);
+        if w & 1 == 0 || (w >> 24) & 1 == 0 {
+            return 0;
+        }
+        usize::from(((w >> 8) & 0xFF) as u8)
     }
 
     #[inline(always)]
@@ -1047,14 +1225,43 @@ impl Profiler {
         }
     }
 
-    #[inline]
+    /// Начало зоны с текстом (макросы уже проверили [`is_armed`]).
+    /// Встраивается всегда, как [`Profiler::begin`].
+    #[inline(always)]
     #[doc(hidden)]
     pub fn begin_arg(&self, id: LocationId, arg: &dyn Display) -> Guard<'_> {
-        let sample = match CallsiteState::from_raw(control::raw_state(id)) {
+        let word = control::hot_word(id);
+        if word != 0 {
+            return self.begin_arg_controlled(id, arg, word);
+        }
+        self.begin_arg_sampled(id, arg, 0)
+    }
+
+    /// [`Profiler::begin_controlled`] для зоны с текстом.
+    #[cold]
+    #[inline(never)]
+    fn begin_arg_controlled(&self, id: LocationId, arg: &dyn Display, word: u32) -> Guard<'_> {
+        let sample = match CallsiteState::from_raw(control::word_state(word)) {
             CallsiteState::Off => return Guard::disabled(),
             CallsiteState::On => 0,
             CallsiteState::Sampled(n) => n,
         };
+        let depth = self.zone_stack_depth(control::word_stack(word));
+        if depth > 0 {
+            // Прямо из этой функции: кадр 0 стека — место вызова.
+            let stack = crate::callstack::capture_caller(depth);
+            if stack != CallstackId::NONE {
+                return self.begin_stacked(id, sample, stack, Some(arg));
+            }
+        }
+        self.begin_arg_sampled(id, arg, sample)
+    }
+
+    /// Тело зоны с текстом — отдельной функцией: форматирование и две
+    /// полосы записи, встроенные в каждое место вызова, стоили дороже
+    /// вызова (замер фазы 5b).
+    #[inline(never)]
+    fn begin_arg_sampled(&self, id: LocationId, arg: &dyn Display, sample: u16) -> Guard<'_> {
         let clock = &self.shared.hot.clock;
         let fast = self.fast_route();
         let depth = with_lane!(self, |b| {
@@ -1323,6 +1530,31 @@ impl Profiler {
         self.shared.after_write();
     }
 
+    /// «Ждёт» блокировку со стеком места ожидания (`stack`; `NONE` — без
+    /// стека) — как [`Profiler::lock_event`] с `LockOp::Wait`.
+    pub(crate) fn lock_wait(&self, lock: LocationId, instance: u32, stack: CallstackId) {
+        let aux = u16::from(crate::format::kind::LOCK_WAIT);
+        let packed = u64::from(instance) | (u64::from(stack.raw()) << 32);
+        let clock = &self.shared.hot.clock;
+        #[cfg(all(feature = "fast", not(loom)))]
+        if self.fast_route() {
+            let time = clock.now();
+            let words = [raw::header(raw::LOCK, 2, aux, lock.raw()), time, packed];
+            self.fast_write(&words, time);
+            return;
+        }
+        with_binding(self, |b| {
+            let time = clock.now();
+            push_words(
+                b,
+                &[raw::header(raw::LOCK, 2, aux, lock.raw()), time, packed],
+                time,
+            )
+            .then_some(())
+        });
+        self.shared.after_write();
+    }
+
     /// Отсчёт графика — на текущем потоке ОС.
     pub fn plot(&self, id: LocationId, value: f64) {
         self.value(raw::PLOT, id, value);
@@ -1364,11 +1596,17 @@ impl Profiler {
 
     /// Текстовое сообщение. Форматируется только при включённой записи,
     /// прямо в кольцо потока; длиннее [`MAX_MESSAGE_BYTES`] — обрезается.
+    /// Уровень не ниже [`CallstackConfig::messages`] — со стеком вызовов
+    /// (первый кадр — место вызова).
+    #[inline(always)]
     pub fn message(&self, id: LocationId, level: Level, text: impl Display) {
-        self.message_colored(id, level, None, text);
+        if self.is_enabled() {
+            self.message_dyn(id, level, None, &text);
+        }
     }
 
     /// Сообщение с цветом `0xRRGGBB`.
+    #[inline(always)]
     pub fn message_colored(
         &self,
         id: LocationId,
@@ -1376,9 +1614,27 @@ impl Profiler {
         color: Option<u32>,
         text: impl Display,
     ) {
-        if !self.is_enabled() || control::raw_state(id) == 1 {
+        if self.is_enabled() {
+            self.message_dyn(id, level, color, &text);
+        }
+    }
+
+    /// Запись сообщения: место вызова зовёт её напрямую (обёртки
+    /// встраиваются всегда) — стек сообщения начинается в нём.
+    #[inline(never)]
+    fn message_dyn(&self, id: LocationId, level: Level, color: Option<u32>, text: &dyn Display) {
+        if control::raw_state(id) == 1 {
             return;
         }
+        let depth = self.message_stack_depth(level);
+        let stack = if depth > 0 {
+            // Прямо из этой функции: кадр 0 стека — место вызова.
+            crate::callstack::capture_caller(depth)
+        } else {
+            CallstackId::NONE
+        };
+        // Цвет — младшая половина слова, стек — старшая.
+        let packed = u64::from(wire_color(color)) | (u64::from(stack.raw()) << 32);
         let clock = &self.shared.hot.clock;
         with_lane!(self, |b| {
             let time = clock.now();
@@ -1388,7 +1644,7 @@ impl Profiler {
                 level as u16,
                 id.raw(),
                 time,
-                &[u64::from(wire_color(color))],
+                &[packed],
                 MAX_MESSAGE_BYTES,
                 format_args!("{text}"),
             )
@@ -2050,24 +2306,43 @@ pub(crate) fn fast_route_installed() -> bool {
 #[cfg(all(feature = "fast", not(loom)))]
 #[inline(always)]
 pub(crate) fn fast_scope(id: LocationId) -> Guard<'static> {
-    let state = control::raw_state(id);
-    let depth = if state == 0 {
+    let word = control::hot_word(id);
+    let depth = if word == 0 {
         fast_open(None, id, 0)
     } else {
-        fast_open_controlled(id, state)
+        fast_open_controlled(id, word)
     };
     fast_guard(depth)
 }
 
+/// Колсайт не «вкл без стека» на быстром пути: выключен, выборка, стек
+/// (зона со стеком пишется через полосу `prof-fast` той же записью
+/// `BEGIN_STACK`, что у безопасного пути). Место вызова зовёт её напрямую
+/// — стек начинается в нём.
 #[cfg(all(feature = "fast", not(loom)))]
 #[cold]
 #[inline(never)]
-fn fast_open_controlled(id: LocationId, state: u16) -> Option<u16> {
-    match CallsiteState::from_raw(state) {
-        CallsiteState::Off => None,
-        CallsiteState::On => fast_open(None, id, 0),
-        CallsiteState::Sampled(n) => fast_open(None, id, n),
+fn fast_open_controlled(id: LocationId, word: u32) -> Option<u16> {
+    let sample = match CallsiteState::from_raw(control::word_state(word)) {
+        CallsiteState::Off => return None,
+        CallsiteState::On => 0,
+        CallsiteState::Sampled(n) => n,
+    };
+    let code = control::word_stack(word);
+    if code != 0
+        && let Some(p) = installed()
+        && p.fast_route()
+    {
+        let depth = p.zone_stack_depth(code);
+        if depth > 0 {
+            // Прямо из этой функции: кадр 0 стека — место вызова.
+            let stack = crate::callstack::capture_caller(depth);
+            if stack != CallstackId::NONE {
+                return p.open_stacked(id, sample, stack, None);
+            }
+        }
     }
+    fast_open(None, id, sample)
 }
 
 /// Без фичи `fast` быстрого пути нет ([`fast_route_installed`] — `false`).

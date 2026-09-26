@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use foldhash::fast::FixedState;
 
+use crate::callstack::CallstackId;
 use crate::control::CallsiteState;
 use crate::format::{
     BlockReader, FileIndex, FormatError, FrameEvent, PlotDef, Record, STREAM_MAGIC, StreamInfo,
@@ -744,6 +745,30 @@ impl Capture {
         Some((lane, z))
     }
 
+    /// Стек вызовов зоны по устойчивой ссылке (`ZoneBeginEx` с флагом
+    /// `callstack`, фаза 5b). `None` — зоны нет или она без стека. Адреса
+    /// стека — [`Capture::callstack`], модули — [`Capture::module_of`].
+    #[must_use]
+    pub fn zone_callstack(&self, zone: ZoneRef) -> Option<CallstackId> {
+        let (lane, z) = self.find(zone)?;
+        lane.zone_callstack(z)
+    }
+
+    /// Адреса стека вызовов `id` (`DefCallstack`): от места события
+    /// наружу. Один журнал на процесс — у зон, сообщений, ожиданий
+    /// блокировок и выделений памяти общие id. `None` — стек не определён
+    /// (ещё не пришёл или `id` мусорный).
+    #[must_use]
+    pub fn callstack(&self, id: CallstackId) -> Option<&[u64]> {
+        self.mem.callstack(id.raw()).filter(|f| !f.is_empty())
+    }
+
+    /// Модуль, содержащий адрес `addr`, и смещение в нём (`DefModule`).
+    #[must_use]
+    pub fn module_of(&self, addr: u64) -> Option<(&Module, u64)> {
+        self.mem.module_of(addr)
+    }
+
     /// Открытые зоны всех потоков: `(поток, глубина, зона)`.
     pub fn open_zones(&self) -> impl Iterator<Item = (&Lane, usize, &Zone)> {
         self.lanes()
@@ -1199,9 +1224,10 @@ impl Capture {
                         text: None,
                         value: None,
                         color: None,
+                        callstack: 0,
                     } => {
                         let t = self.stamp(lane, info.ticks_to_ns(tick));
-                        self.begin(lane, t, callsite, None, None, None);
+                        self.begin(lane, t, callsite, None, None, None, CallstackId::NONE);
                         continue;
                     }
                     Record::ZoneEnd { tick, unterminated } if self.lanes[lane].open > 0 => {
@@ -1241,10 +1267,12 @@ impl Capture {
                 text,
                 value,
                 color,
+                callstack,
             } => {
                 if let Some(lane) = lane {
                     let t = self.stamp(lane, info.ticks_to_ns(tick));
-                    self.begin(lane, t, callsite, text, value, color);
+                    let stack = CallstackId(callstack);
+                    self.begin(lane, t, callsite, text, value, color, stack);
                 }
             }
             Record::ZoneEnd { tick, unterminated } => {
@@ -1318,7 +1346,7 @@ impl Capture {
                 color,
                 text,
                 callsite,
-                ..
+                callstack,
             } => {
                 if let Some(lane) = lane {
                     let t = self.stamp(lane, info.ticks_to_ns(tick));
@@ -1329,6 +1357,8 @@ impl Capture {
                         location: callsite,
                         level,
                         color,
+                        // Испорченный id (больше `u32`) — без стека.
+                        callstack: CallstackId(u32::try_from(callstack).unwrap_or(0)),
                         text: span,
                     });
                 }
@@ -1453,9 +1483,15 @@ impl Capture {
                 tick,
                 lock,
                 instance,
+                callstack,
             } => {
                 let t = self.stamp_opt(lane, info.ticks_to_ns(tick));
-                self.locks.wait(thread, LockKey { lock, instance }, t);
+                self.locks.wait_stacked(
+                    thread,
+                    LockKey { lock, instance },
+                    t,
+                    CallstackId(callstack),
+                );
             }
             Record::LockMark {
                 lock,
@@ -1616,6 +1652,7 @@ impl Capture {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn begin(
         &mut self,
         lane: usize,
@@ -1624,6 +1661,7 @@ impl Capture {
         text: Option<&str>,
         value: Option<ZoneValue>,
         color: Option<u32>,
+        callstack: CallstackId,
     ) {
         let l = self.lanes[lane].get_mut();
         let depth = l.open;
@@ -1642,12 +1680,13 @@ impl Capture {
         let node = self.tree.child(parent, location, depth);
         l.depths[depth].push(zone);
         l.nodes[depth].push(node);
-        if text.is_some() || value.is_some() || color.is_some() {
+        if text.is_some() || value.is_some() || color.is_some() || callstack != CallstackId::NONE {
             let span = text.map(|t| l.push_text(t));
             if let Some(extra) = l.extra_mut(depth) {
                 extra.text = span;
                 extra.value = value;
                 extra.color = color;
+                extra.callstack = callstack;
             }
         }
         l.open += 1;

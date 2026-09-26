@@ -16,17 +16,18 @@
 //! |---|---|---|---|
 //! | `BEGIN` | глубина | колсайт | — |
 //! | `BEGIN_TEXT` | глубина | колсайт | длина, текст |
+//! | `BEGIN_STACK` | глубина | колсайт | стек, `[длина, текст]` |
 //! | `END` | глубина | флаги (`END_UNTERMINATED`) | — |
 //! | `FRAME` / `FRAME_START` / `FRAME_END` | — | набор | — |
 //! | `PLOT` / `COUNTER` | — | ряд | `f64` |
-//! | `MESSAGE` | уровень | колсайт | цвет, длина, текст |
+//! | `MESSAGE` | уровень | колсайт | цвет \| стек << 32, длина, текст |
 //! | `GAP` | открытых зон | — | событий, тик первой потери |
 //! | `EXT` | wire-вид | бит 0 — «со временем» | длина, байты |
 //! | `ZONE_TEXT` | глубина | — | длина, текст |
 //! | `ZONE_VALUE` | глубина | тег значения | биты значения |
 //! | `ZONE_COLOR` | глубина | `0xRRGGBB` | — |
 //! | `ANNOTATION` | — | колсайт | тик конца, цвет, длина, текст |
-//! | `LOCK` | вид записи, «разделяемо» | блокировка | экземпляр \| место << 32 |
+//! | `LOCK` | вид записи, «разделяемо» | блокировка | экземпляр \| место << 32 (у «ждёт» — стек << 32) |
 //! | `MEM` | операция, флаги | пул / пространство | см. [`MEM`] |
 
 use crate::format::{
@@ -70,7 +71,8 @@ pub const FRAME_END: u8 = 14;
 pub const ANNOTATION: u8 = 15;
 /// Событие блокировки: `aux` — вид записи формата (`kind::LOCK_*`) и бит
 /// `0x100` «разделяемо», `id` — колсайт блокировки; слова: время,
-/// экземпляр | колсайт места захвата << 32.
+/// экземпляр | колсайт места захвата << 32 (у «ждёт» — id стека места
+/// ожидания << 32, 0 — без стека).
 pub const LOCK: u8 = 16;
 
 /// Событие учёта памяти ([`crate::mem`]): `aux` — операция (`MEM_ALLOC`,
@@ -93,6 +95,11 @@ pub const MEM_WEIGHTED: u16 = 0x10;
 /// Флаг `MEM`: адресное пространство — сам пул (ручной учёт своего
 /// аллокатора), а не куча процесса.
 pub const MEM_OWN_SPACE: u16 = 0x20;
+
+/// Начало зоны со стеком вызовов (фаза 5b): `aux` — глубина, `id` —
+/// колсайт; слова после тика: id стека (`DefCallstack`), `[длина, текст]`
+/// (аргумент зоны, как у `BEGIN_TEXT`; нет — зона без текста).
+pub const BEGIN_STACK: u8 = 18;
 
 /// Флаг `END`: конец синтезирован (внутренний гард забыт).
 pub const END_UNTERMINATED: u32 = 1;
@@ -232,6 +239,8 @@ struct Pending {
     id: u32,
     depth: u16,
     text: bool,
+    /// Id стека вызовов (0 — без стека).
+    stack: u32,
 }
 
 /// Придержанная сырая запись (`LOCK` или `MEM`) целиком: заголовок, тик,
@@ -470,9 +479,11 @@ impl Transcoder {
             let id = LocationId::from_raw(p.id);
             if p.text {
                 let text = crate::format::utf8_prefix(&self.pending_text);
-                self.writer.zone_begin_text(p.tick, id, text);
+                self.writer
+                    .zone_begin_stacked(p.tick, id, Some(text), None, None, p.stack);
             } else {
-                self.writer.zone_begin(p.tick, id);
+                self.writer
+                    .zone_begin_stacked(p.tick, id, None, None, None, p.stack);
             }
             self.write_held(sink);
         }
@@ -490,9 +501,18 @@ impl Transcoder {
     }
 
     fn write_lock(&mut self, tick: u64, aux: u16, id: u32, word: u64) {
-        if let Some(op) = lock_op(aux, word) {
-            self.writer
-                .lock(op, tick, LocationId::from_raw(id), word as u32);
+        match lock_op(aux, word) {
+            // «Ждёт»: старшая половина слова — стек места ожидания.
+            Some(LockOp::Wait) => self.writer.lock_wait(
+                tick,
+                LocationId::from_raw(id),
+                word as u32,
+                (word >> 32) as u32,
+            ),
+            Some(op) => self
+                .writer
+                .lock(op, tick, LocationId::from_raw(id), word as u32),
+            None => {}
         }
     }
 
@@ -574,6 +594,12 @@ impl Transcoder {
                 let text = read_text(&mut self.text, words, start + 2, end);
                 self.writer.zone_begin_text(tick, id, text);
             }
+            BEGIN_STACK if h.len >= 2 => {
+                let stack = words.at(start + 2) as u32;
+                let text = (h.len >= 3).then(|| read_text(&mut self.text, words, start + 3, end));
+                self.writer
+                    .zone_begin_stacked(tick, id, text, None, None, stack);
+            }
             END => self.writer.zone_end(tick, h.id & END_UNTERMINATED != 0),
             FRAME => self.writer.frame_mark(tick, id),
             FRAME_START => self.writer.frame_start(tick, id),
@@ -587,10 +613,18 @@ impl Transcoder {
                 self.writer.plot(tick, id, value, h.kind == COUNTER);
             }
             MESSAGE if h.len >= 2 => {
-                let color = color_of(words.at(start + 2) as u32);
+                // Цвет — младшая половина слова, стек — старшая.
+                let packed = words.at(start + 2);
+                let color = color_of(packed as u32);
                 let text = read_text(&mut self.text, words, start + 3, end);
-                self.writer
-                    .message(tick, Level::from_u8(h.aux as u8), color, id, text);
+                self.writer.message_stacked(
+                    tick,
+                    Level::from_u8(h.aux as u8),
+                    color,
+                    id,
+                    text,
+                    (packed >> 32) as u32,
+                );
             }
             GAP if h.len >= 3 => {
                 let events = words.at(start + 2);
@@ -702,21 +736,31 @@ impl Transcoder {
             i = end;
             // Перепись и фильтр коротких зон — до записи.
             match h.kind {
-                BEGIN | BEGIN_TEXT => {
+                BEGIN | BEGIN_TEXT | BEGIN_STACK => {
                     if let Some(c) = &mut self.census {
                         c.begin(h.aux, h.id, tick);
                     }
                     // Ребёнок начался — начало родителя больше не держим.
                     self.release_pending(sink);
                     if self.min_zone_ticks > 0 {
+                        // Слово после тика: у `BEGIN_STACK` — стек, дальше
+                        // (если есть) длина и текст; у `BEGIN_TEXT` — длина.
+                        let first = end - h.len + 1;
+                        let (stack, text_at) = match h.kind {
+                            BEGIN_STACK if h.len >= 2 => (words.at(first) as u32, Some(first + 1)),
+                            BEGIN_TEXT => (0, Some(first)),
+                            _ => (0, None),
+                        };
+                        let text_at = text_at.filter(|&at| at < end);
                         self.pending = Some(Pending {
                             tick,
                             id: h.id,
                             depth: h.aux,
-                            text: h.kind == BEGIN_TEXT,
+                            text: text_at.is_some(),
+                            stack,
                         });
-                        if h.kind == BEGIN_TEXT {
-                            let text = read_bytes(&mut self.text, words, end - h.len + 1, end);
+                        if let Some(at) = text_at {
+                            let text = read_bytes(&mut self.text, words, at, end);
                             self.pending_text.clear();
                             self.pending_text.extend_from_slice(text);
                         }
@@ -860,6 +904,7 @@ mod tests {
                 text: Some("hi there"),
                 value: None,
                 color: None,
+                callstack: 0,
             }
         );
         assert_eq!(

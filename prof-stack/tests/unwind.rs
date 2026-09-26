@@ -9,7 +9,7 @@
 
 use std::hint::black_box;
 
-use prof_alloc::__unwind::{capture_fast, capture_os};
+use prof_stack::__test::{capture_fast, capture_os};
 
 /// Оба захвата из одной точки: адреса вызывающего совпадают только если
 /// захваты сделаны из одной функции — поэтому один вызов делает оба

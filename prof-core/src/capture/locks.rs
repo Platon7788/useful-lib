@@ -76,6 +76,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
+use crate::callstack::CallstackId;
 use crate::location::LocationId;
 
 use super::chunked::{ChunkIter, ChunkSlice, ChunkedVec};
@@ -145,6 +146,10 @@ pub struct LockWaitSpan {
     /// исключительное, больше — читатели; 0 — держатель найден после
     /// начала или неизвестен.
     pub holders: u32,
+    /// Стек места ожидания (`LockWait` с `callstack_id`, фаза 5b;
+    /// [`CallstackId::NONE`] — без стека). Адреса —
+    /// [`crate::Capture::callstack`].
+    pub callstack: CallstackId,
 }
 
 impl LockWaitSpan {
@@ -1422,7 +1427,7 @@ pub(super) struct Locks {
     tracks: Vec<LockTrack>,
     index: FastMap<LockKey, usize>,
     /// Начатые ожидания: `(поток, экземпляр)` → (начало, место).
-    waiting: FastMap<(u32, LockKey), (u64, Option<LocationId>)>,
+    waiting: FastMap<(u32, LockKey), (u64, Option<LocationId>, CallstackId)>,
     /// Открытые удержания: `(поток, экземпляр)` → начала.
     open: FastMap<(u32, LockKey), OpenStarts>,
     /// Ожидания, держатель которых найден не в начале (или не найден),
@@ -1554,7 +1559,20 @@ impl Locks {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn wait(&mut self, thread: u32, key: LockKey, t: u64) {
+        self.wait_stacked(thread, key, t, CallstackId::NONE);
+    }
+
+    /// Поток `thread` ждёт блокировку `key` с момента `t`; `callstack` —
+    /// стек места ожидания.
+    pub(super) fn wait_stacked(
+        &mut self,
+        thread: u32,
+        key: LockKey,
+        t: u64,
+        callstack: CallstackId,
+    ) {
         // Поток ждёт одну блокировку за раз: прежние незавершённые
         // ожидания потока (их «захвачена» потеряна) — забыть.
         let stale: Vec<LockKey> = self
@@ -1567,7 +1585,7 @@ impl Locks {
             self.waiting.remove(&(thread, k));
             self.clear_ongoing(thread, k);
         }
-        self.waiting.insert((thread, key), (t, None));
+        self.waiting.insert((thread, key), (t, None, callstack));
         let i = self.track(key);
         let (holder, holders, _) = self.tracks[i].holder_of(thread, t, OPEN);
         self.tracks[i].data.get_mut().ongoing.push(LockWaitSpan {
@@ -1577,6 +1595,7 @@ impl Locks {
             site: None,
             holder,
             holders,
+            callstack,
         });
         let ti = self.thread_index(thread);
         self.by_thread[ti].ongoing = Some(ThreadWait {
@@ -1615,13 +1634,13 @@ impl Locks {
             self.clear_ongoing(thread, key);
         }
         // Ожидание позже захвата — не этого захвата (испорченный поток).
-        let waited = waited.filter(|&(start, _)| start <= t);
+        let waited = waited.filter(|&(start, _, _)| start <= t);
         let i = self.track(key);
         // Прежнее удержание этого потока, закрытое потерей, продлить уже
         // некому — окончательно.
         self.tracks[i].settle_lost(thread);
         let mut waited_ns = 0;
-        if let Some((start, site)) = waited {
+        if let Some((start, site, callstack)) = waited {
             waited_ns = t - start;
             let track = &mut self.tracks[i];
             let (holder, holders, settled) = track.holder_of(thread, start, t);
@@ -1632,6 +1651,7 @@ impl Locks {
                 site,
                 holder,
                 holders,
+                callstack,
             });
             self.len += 1;
             let ti = self.thread_index(thread);
@@ -1720,7 +1740,7 @@ impl Locks {
         if self
             .waiting
             .get(&(thread, key))
-            .is_some_and(|&(start, _)| start < t)
+            .is_some_and(|&(start, _, _)| start < t)
         {
             self.waiting.remove(&(thread, key));
             self.clear_ongoing(thread, key);

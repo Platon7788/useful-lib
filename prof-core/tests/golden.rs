@@ -450,6 +450,7 @@ fn golden_samples_survive_bit_flips_without_panic() {
         "v1_1_locks",
         "v1_1_lock_lost",
         "v1_2_memory",
+        "v1_2_callstacks",
     ] {
         let bytes = std::fs::read(dir().join(format!("{name}.prof")))
             .unwrap_or_else(|e| panic!("образец {name}: {e}"));
@@ -636,4 +637,214 @@ fn minor_1_user_extensions_0x80_are_not_memory_records() {
     // Те же байты в потоке minor 2 — записи памяти.
     let new = load_capture(&build(2)).unwrap();
     assert!(!new.mem().is_empty());
+}
+
+/// Образец minor 2 со стеками вызовов (фаза 5b, без смены minor — только
+/// необязательные поля §3.1): `ZoneBeginEx` с флагом `callstack` — без
+/// прочего и вместе с текстом, числом и цветом (стек — последним полем);
+/// сообщение со стеком; `LockWait` со стеком места ожидания и без;
+/// модуль и два стека; будущий вид ядра со временем между записями.
+fn callstack_blocks() -> Vec<(u32, Vec<u8>)> {
+    use prof_core::format::LockOp;
+    let mut w = BlockWriter::new();
+    let mut blocks = Vec::new();
+    w.begin(Vec::new(), 0, 0, 0);
+    w.def_callsite(id(1), &Location::new("load", "src/load.rs", 7, "app::load"));
+    w.def_callsite(
+        id(2),
+        &Location::new("parse", "src/parse.rs", 9, "app::parse"),
+    );
+    w.def_callsite(
+        id(3),
+        &Location::new("message", "src/load.rs", 12, "app::load").with_role(Role::Message),
+    );
+    w.def_callsite(
+        id(4),
+        &Location::new("assets", "src/assets.rs", 5, "assets").with_role(Role::Lock),
+    );
+    w.def_thread(1, 777, "main");
+    w.def_module(1, 0x7FF6_1000_0000, 0x4_0000, r"C:\golden\golden.exe");
+    w.def_callstack(1, &[0x7FF6_1000_1234, 0x7FF6_1000_2345]);
+    w.def_callstack(2, &[0x7FF6_1000_3456, 0x7FF6_1000_1234, 0x7FF6_1000_2345]);
+    blocks.push((0, w.finish()));
+
+    w.begin(Vec::new(), 1, 0, 0);
+    w.zone_begin_stacked(2000, id(1), None, None, None, 1);
+    w.zone_begin_stacked(
+        2010,
+        id(2),
+        Some("chunk 3"),
+        Some(ZoneValue::U64(42)),
+        Some(0x80_40C0),
+        2,
+    );
+    w.raw_timed(0x3E, 2015, &[1, 2]); // будущий вид ядра
+    w.message_stacked(2020, Level::Warn, None, id(3), "slow chunk", 2);
+    w.lock_wait(2030, id(4), 1, 1);
+    w.lock(LockOp::Mark { site: id(2) }, 2030, id(4), 1);
+    w.lock(LockOp::Obtain { shared: false }, 2060, id(4), 1);
+    w.lock(LockOp::Release, 2070, id(4), 1);
+    w.lock_wait(2075, id(4), 1, 0);
+    w.lock(LockOp::Obtain { shared: false }, 2080, id(4), 1);
+    w.lock(LockOp::Release, 2085, id(4), 1);
+    w.zone_end(2090, false);
+    w.zone_end(2100, false);
+    blocks.push((1, w.finish()));
+    blocks
+}
+
+fn build_v1_2_callstacks() -> Vec<u8> {
+    let info = StreamInfo { minor: 2, ..info() };
+    let mut rec = StreamRecorder::with_writer(
+        Vec::new(),
+        &info,
+        RecorderOptions {
+            compression: Compression::None,
+            flush_interval: std::time::Duration::MAX,
+        },
+    )
+    .unwrap();
+    for (stream, bytes) in callstack_blocks() {
+        rec.write_block(stream, &bytes, format::BlockMeta::scan(&bytes));
+    }
+    rec.finish().unwrap()
+}
+
+#[test]
+fn golden_v1_2_callstacks() {
+    use prof_core::CallstackId;
+    let fresh = build_v1_2_callstacks();
+    check("v1_2_callstacks", &fresh, true);
+    let c = load_capture(&fresh).unwrap();
+    assert_eq!(c.info().unwrap().minor, 2);
+    assert_eq!(c.integrity().malformed_records, 0);
+    let lane = c.lane(1).unwrap();
+    let outer = lane.zones(0)[0];
+    let inner = lane.zones(1)[0];
+    // 0,5 нс на тик от эпохи 1000; будущий вид ядра не сдвинул времена.
+    assert_eq!((outer.start_ns, outer.end_ns), (500, 550));
+    assert_eq!((inner.start_ns, inner.end_ns), (505, 545));
+    assert_eq!(lane.zone_callstack(&outer), Some(CallstackId(1)));
+    assert_eq!(lane.zone_callstack(&inner), Some(CallstackId(2)));
+    assert_eq!(lane.arg(&inner), Some("chunk 3"));
+    assert_eq!(lane.zone_value(&inner), Some(ZoneValue::U64(42)));
+    assert_eq!(lane.zone_color(&inner), Some(0x80_40C0));
+    assert_eq!(c.callstack(CallstackId(2)).map(<[u64]>::len), Some(3));
+    let m = lane.messages()[0];
+    assert_eq!((m.time_ns, m.callstack), (510, CallstackId(2)));
+    let track = &c.locks()[0];
+    let waits: Vec<_> = track
+        .waits()
+        .iter()
+        .map(|w| (w.start_ns, w.callstack))
+        .collect();
+    assert_eq!(waits, [(515, CallstackId(1)), (537, CallstackId::NONE)]);
+    let (module, offset) = c.module_of(0x7FF6_1000_3456).unwrap();
+    assert_eq!((module.file_name(), offset), ("golden.exe", 0x3456));
+    // Перечитанная история пишет то же.
+    let mut saved = Vec::new();
+    prof_core::export::save_capture(&c, &mut saved).unwrap();
+    let back = load_capture(&saved).unwrap();
+    let lane = back.lane(1).unwrap();
+    assert_eq!(lane.zone_callstack(&lane.zones(1)[0]), Some(CallstackId(2)));
+    assert_eq!(lane.messages()[0].callstack, CallstackId(2));
+    let waits: Vec<_> = back.locks()[0]
+        .waits()
+        .iter()
+        .map(|w| w.callstack)
+        .collect();
+    assert_eq!(waits, [CallstackId(1), CallstackId::NONE]);
+}
+
+/// Читатель minor 2 до стеков (фаза 6) — эмуляция его разбора полей:
+/// `ZoneBeginEx` — по битам 0–2 флагов, `LockWait` — три поля; всё, что
+/// дальше, — лишние байты (§3.1). На образце со стеками он получает те же
+/// зоны (без стеков), тексты и времена: поле `callstack_id` —
+/// последнее, запись пропускается по `len`.
+#[test]
+fn pre_callstack_reader_skips_stack_fields() {
+    use prof_core::format::{BlockReader, Record};
+    let mut legacy = Vec::new();
+    let mut current = Vec::new();
+    for (_, block) in callstack_blocks() {
+        let block = block.as_slice();
+        for r in BlockReader::new(block).unwrap() {
+            let r = r.unwrap();
+            current.push(match r {
+                Record::ZoneBegin { tick, text, .. } => format!("zb {tick} {text:?}"),
+                Record::LockWait { tick, instance, .. } => format!("lw {tick} {instance}"),
+                Record::Message { tick, text, .. } => format!("m {tick} {text}"),
+                Record::ZoneEnd { tick, .. } => format!("ze {tick}"),
+                _ => continue,
+            });
+        }
+        legacy.extend(legacy_records(block));
+    }
+    assert_eq!(legacy, current);
+    assert_eq!(legacy.len(), 7);
+}
+
+/// Разбор записей блока так, как его делал читатель minor 2 до фазы 5b:
+/// только известные ему поля каждой записи, остальное — по `len`.
+fn legacy_records(block: &[u8]) -> Vec<String> {
+    fn varint(b: &[u8], at: &mut usize) -> u64 {
+        let (mut v, mut shift) = (0u64, 0);
+        loop {
+            let byte = b[*at];
+            *at += 1;
+            v |= u64::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return v;
+            }
+            shift += 7;
+        }
+    }
+    let zigzag = |v: u64| ((v >> 1) as i64) ^ -((v & 1) as i64);
+    let mut at = 0;
+    let _stream = varint(block, &mut at);
+    let _seq = varint(block, &mut at);
+    let mut tick = u64::from_le_bytes(block[at..at + 8].try_into().unwrap());
+    at += 8;
+    let _dropped = varint(block, &mut at);
+    let mut out = Vec::new();
+    while at < block.len() {
+        let kind = block[at];
+        at += 1;
+        let len = varint(block, &mut at) as usize;
+        let p = &block[at..at + len];
+        at += len;
+        // Виды ядра 0x01–0x3F, кроме приписок 0x04–0x06, начинаются с `dt`.
+        let timed = (0x01..=0x3F).contains(&kind) && !(0x04..=0x06).contains(&kind);
+        let mut c = 0;
+        if timed {
+            tick = tick.wrapping_add_signed(zigzag(varint(p, &mut c)));
+        }
+        match kind {
+            0x03 => {
+                let _callsite = varint(p, &mut c);
+                let flags = varint(p, &mut c);
+                let text = (flags & 1 != 0).then(|| {
+                    let n = varint(p, &mut c) as usize;
+                    String::from_utf8(p[c..c + n].to_vec()).unwrap()
+                });
+                out.push(format!("zb {tick} {:?}", text.as_deref()));
+            }
+            0x01 => out.push(format!("zb {tick} None")),
+            0x02 => out.push(format!("ze {tick}")),
+            0x18 => {
+                let _lock = varint(p, &mut c);
+                out.push(format!("lw {tick} {}", varint(p, &mut c)));
+            }
+            0x11 => {
+                c += 1 + 4; // уровень, цвет
+                let n = varint(p, &mut c) as usize;
+                out.push(format!(
+                    "m {tick} {}",
+                    String::from_utf8_lossy(&p[c..c + n])
+                ));
+            }
+            _ => {}
+        }
+    }
+    out
 }
