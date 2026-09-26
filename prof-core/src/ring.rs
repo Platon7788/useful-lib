@@ -149,6 +149,20 @@ impl Budget {
         }
         (min_words, min_words < want_words)
     }
+
+    /// Размер большего кольца (рост кольца потока): `want_words`, при
+    /// нехватке бюджета — вдвое меньше, но **больше** `above_words`.
+    /// Сверх бюджета не выдаётся: `None` — расти некуда.
+    pub fn reserve_growth(&self, want_words: usize, above_words: usize) -> Option<usize> {
+        let mut words = want_words.max(MIN_RING_WORDS).next_power_of_two();
+        while words > above_words {
+            if self.try_reserve(words * 8) {
+                return Some(words);
+            }
+            words /= 2;
+        }
+        None
+    }
 }
 
 impl fmt::Debug for Budget {
@@ -184,6 +198,14 @@ impl ThreadRing {
     pub fn with_budget(budget: &Arc<Budget>, want_words: usize, min_words: usize) -> Self {
         let (words, _) = budget.reserve_ring(want_words, min_words);
         Self::alloc(words, Some(Arc::clone(budget)))
+    }
+
+    /// Большее кольцо из бюджета — на смену кольцу в `above_words` слов
+    /// (см. [`Budget::reserve_growth`]); `None` — бюджет не даёт.
+    #[must_use]
+    pub fn grown(budget: &Arc<Budget>, want_words: usize, above_words: usize) -> Option<Self> {
+        let words = budget.reserve_growth(want_words, above_words)?;
+        Some(Self::alloc(words, Some(Arc::clone(budget))))
     }
 
     fn alloc(words: usize, budget: Option<Arc<Budget>>) -> Self {

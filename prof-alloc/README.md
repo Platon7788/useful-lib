@@ -183,6 +183,30 @@ On targets other than Windows x86-64 / AArch64 there are no stacks
 * Event-driven: a memory event wakes a sleeping collector exactly like a
   zone; idle means zero wake-ups.
 
+## Ring size
+
+A memory event is 3–8 words, and with call stacks a busy thread writes
+them orders of magnitude more often than zones: the default 256 KiB ring
+(`ProfilerBuilder::ring_bytes`) used to overflow within milliseconds of
+collector lag (8 pool threads, stack depth 16: 360–450 thousand lost events
+per run). prof-core therefore gives a thread that writes memory events a
+bigger ring, `ProfilerBuilder::mem_ring_bytes` — **4 MiB by default**, no
+setup needed: the thread's first memory event moves it to a successor ring
+without breaking its stream (open zones stay open), and a thread started
+while accounting is on gets it right away. Rings come from the profiler's
+memory budget (`memory_budget`, 64 MiB): with many allocating threads raise
+the budget too (≈ 4 MiB per thread), otherwise late threads get smaller
+rings. `tests/ring_growth.rs`: 8 threads × 20 000 allocations with depth-16
+stacks and no drain during the load — 0 lost events with the defaults,
+127 thousand with `mem_ring_bytes(256 << 10)`.
+
+Losses are visible: `RecorderStats::dropped_events` on the producer,
+`MemIntegrity::dropped_events` / `lost_blocks` (losses that ended after
+memory accounting began, `MemIntegrity::is_complete`) and
+`MemSummary::recording_complete()` in the analysis — show "recording
+incomplete, leaks are inaccurate" when it is `false` (live blocks of
+threads that lost events are reported as "fate unknown", not as leaks).
+
 ## Performance
 
 `benches/alloc.rs` (divan), `System` inner allocator, Windows 11,

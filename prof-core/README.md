@@ -52,11 +52,44 @@ semicolon. `#[prof_core::profile]` (feature `macros`, default) wraps a whole
 function; on an `async fn` it opens a zone per `poll`, so the future stays
 `Send`. `scope!` / `frame_mark!` are short aliases.
 
+`profile_scope!` takes the name, then the named options in any order —
+`category = …`, `color = …`, `callstack` / `callstack = N` (each at most
+once) — then an optional zone text: a format string with arguments or one
+`Display` expression. `profile_function!` takes the same without the name;
+`#[profile(…, arg = expr)]` adds the text on the attribute:
+
+```rust
+# use prof_core::{profile_function, profile_scope};
+fn query(entry: u64) {
+    let _q = profile_scope!("db::high", category = "db", "{:#x}", entry);
+    let _s = profile_scope!("db::scan", color = 0x40A0FF, callstack, category = "db", entry);
+    let _f = profile_function!(category = "db", "{:#x}", entry);
+}
+# query(1);
+```
+
 **Cost** (`benches/scope.rs`, thresholds in its header). Disabled at run
 time: one relaxed load and a branch — no clock read, arguments not
 evaluated. Without the `enabled` feature the macros expand to an empty
 guard. Enabled: a TSC read and two relaxed + one release store into the
 thread's own ring; arguments are formatted straight into the ring.
+
+**Cost of creating a profiler.** `Profiler::new` / `builder().build()` do
+not wait for the clock: the TSC is read raw from the start and its
+ns-per-tick ratio is measured lazily against the OS clock — a (tick, OS ns)
+pair when the first TSC profiler of the process is created and a second
+one at least `CALIBRATION_WINDOW` (50 ms) later, when the ratio is first
+needed. The first TSC profiler of a process costs 30–95 µs in release
+(i7-11700, Windows 11; the previous `quanta` calibration blocked the
+creating thread for 200 ms), later ones and `ClockSource::Instant` ≈ 6.5 µs.
+Events recorded before the calibration completes are converted with the
+final ratio: the stream header is issued once it is known. Only the header
+readers — `stream_info`, `stream_info_arc`, `now_ns`, `sync` and drains
+that deliver to sinks (or convert ns to ticks: `min_zone_ns`, auto-mute) —
+complete it, waiting for the rest of the window if it has not passed yet; a
+drain with no sinks (the background collector before any consumer attaches)
+never waits, so the rings do not back up. `Profiler::is_clock_calibrated`
+tells whether a header reader would wait.
 
 **Threads and memory.** Every OS thread writes into its own SPSC ring
 (`ring::ThreadRing`, one `Arc<[AtomicU64]>`, 256 KiB by default). The
@@ -69,6 +102,21 @@ counts them (`RecorderStats::dropped_events`, `Capture::integrity`) and
 marks the stream with a `Gap`; a dropped zone begin drops its end too, so
 pairs never break. A forgotten (`mem::forget`) or out-of-order guard does
 not corrupt nesting.
+
+256 KiB is plenty for zones, messages and locks; memory accounting
+(`prof-alloc`, 3–8 words per event, orders of magnitude more events with
+call stacks) is not. A thread that writes memory events therefore gets a
+bigger ring, `mem_ring_bytes` (4 MiB by default): its first memory event
+moves it to a successor ring taken from the budget (half as big when the
+budget is tight, never smaller than the current one), and a thread started
+while accounting is on gets it right away. The stream does not break: the
+collector finishes the old ring and continues in the new one with the same
+transcoder (open zones stay open, allocations stay attributed to them).
+The cost is one TLS read per memory event; zones are unchanged
+(`RecorderStats::grown_rings`). Memory losses are reported apart from zone
+losses before accounting started: `MemIntegrity::dropped_events` /
+`lost_blocks` / `is_complete()`, `MemSummary::recording_complete()` —
+"recording incomplete, leaks are inaccurate".
 
 **Collector and sinks.** `ProfilerBuilder::background_collector()` starts
 the `prof-collector` thread: it drains every 1 ms while data flows (no
@@ -176,6 +224,11 @@ insight tells that those callsites' counts are partial on purpose.
 ## Locks
 
 `prof_core::sync::{Mutex, RwLock, Condvar}` are drop-in `std::sync` wrappers
+with the same traits — `Debug` (`Mutex { data: .., poisoned: .., .. }` via
+`try_lock` on the inner `std` lock: no waiting, no profiler events),
+`Default`, `From<T>`, `Send`/`Sync`, `UnwindSafe`/`RefUnwindSafe`; guards
+are `Debug` and `Display` — so `#[derive(Debug, Default)]` on a struct of
+locks works as with `std`
 (`new` / `named` are `const fn`, fine in a `static`): the name is the creation
 call site (`Mutex::named("assets", v)` adds a name), instances are numbered.
 Uncontended acquisitions record only obtain/release (`try_lock` first);
@@ -431,7 +484,7 @@ chain, so older readers skip them without shifting times).
 |------------|---------|---------|
 | `enabled`  | yes     | Macros record. Off: macros are no-ops, types and analysis stay |
 | `macros`   | yes     | `#[prof_core::profile]` (crate `prof-core-macros`) |
-| `tsc`      | yes     | TSC clock via `quanta` when the TSC is invariant; otherwise `Instant` (recorded in the header) |
+| `tsc`      | yes     | TSC clock (raw `rdtsc`, calibrated in the background — creating a profiler does not wait) when the TSC is invariant; otherwise `Instant` (recorded in the header) |
 | `compress` | yes     | lz4 segments in files (`lz4_flex`, safe mode) |
 | `chrome`   | yes     | `export::write_chrome_trace` |
 | `tracing`  | no      | `tracing::ProfLayer`: spans → zones, fields → zone text, events → messages |

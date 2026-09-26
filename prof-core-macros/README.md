@@ -19,6 +19,9 @@ fn upload() {}
 
 #[prof_core::profile(name = "decode", callstack = 24)]        // own stack depth
 fn decode() {}
+
+#[prof_core::profile(category = "db", arg = format_args!("{:#x}", entry))]
+fn query(entry: u64) {}                                        // zone text
 ```
 
 A synchronous function gets a scope guard as the first statement of its
@@ -29,5 +32,8 @@ body. An `async fn` body is wrapped in a future that opens a zone on every
 Keys: `name` (string literal), `category` (string literal), `color`
 (`0xRRGGBB` expression), `callstack` (bare — the profiler's stack depth,
 or `callstack = N`; needs the `callstack` feature of `prof-core`, the
-first frame is the function itself). With the `enabled` feature of `prof-core` off the
-generated code records nothing.
+first frame is the function itself), `arg` (any `Display` expression — the
+zone text; the function's parameters are in scope, evaluated only while
+recording; synchronous functions only). Keys go in any order, each at most
+once. With the `enabled` feature of `prof-core` off the generated code
+records nothing.

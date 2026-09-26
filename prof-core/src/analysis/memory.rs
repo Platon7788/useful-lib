@@ -125,11 +125,30 @@ pub struct MemSummary {
     pub pre_start_frees: u64,
     /// Потерянных освобождений (за всё время).
     pub missed_frees: u64,
-    /// Потери событий в захвате — числа неполные.
+    /// Потери событий в захвате — числа неполные (любые потери, и до
+    /// начала учёта памяти; для памяти точнее —
+    /// [`MemSummary::dropped_events`] / [`MemSummary::lost_blocks`]).
     pub incomplete: bool,
+    /// Событий, потерянных кольцами потоков с начала учёта памяти (за всё
+    /// время; [`crate::MemIntegrity::dropped_events`]). Больше нуля —
+    /// запись памяти неполная, утечки неточны
+    /// ([`MemSummary::recording_complete`]).
+    pub dropped_events: u64,
+    /// Блоков, потерянных транспортом с начала учёта памяти (за всё
+    /// время; [`crate::MemIntegrity::lost_blocks`]).
+    pub lost_blocks: u64,
 }
 
 impl MemSummary {
+    /// Запись памяти полная: с начала учёта не потеряно ни одного события
+    /// ([`MemSummary::dropped_events`] и [`MemSummary::lost_blocks`] — 0).
+    /// `false` — «запись неполная: утечки неточны» (блоки потоков с
+    /// потерями — в [`MemSummary::lost`], не в утечках).
+    #[must_use]
+    pub const fn recording_complete(&self) -> bool {
+        self.dropped_events == 0 && self.lost_blocks == 0
+    }
+
     /// Чистый прирост за окно, байт.
     #[must_use]
     pub const fn net(&self) -> i64 {
@@ -1128,6 +1147,8 @@ impl State {
             pre_start_frees: integrity.pre_start_frees,
             missed_frees: integrity.missed_frees,
             incomplete: !capture.integrity().is_complete(),
+            dropped_events: integrity.dropped_events,
+            lost_blocks: integrity.lost_blocks,
             ..MemSummary::default()
         };
         if let Some(s) = series_of(m, query.pool) {

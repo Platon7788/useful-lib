@@ -1186,14 +1186,16 @@ impl Capture {
                 // Память: выделения и освобождения потока в потерянных
                 // блоках неизвестны.
                 let hi = t.max(info.ticks_to_ns(header.base_tick));
-                self.mem.push_loss(header.stream_id, t, hi);
+                self.mem
+                    .push_loss(header.stream_id, t, hi, 0, header.seq - expected);
             }
             self.lane_mut(lane).next_seq = Some(header.seq.saturating_add(1));
             if header.dropped_before > 0 {
                 let t = self.lanes[lane].last_ns;
                 self.locks.on_loss(header.stream_id, t);
                 let hi = t.max(info.ticks_to_ns(header.base_tick));
-                self.mem.push_loss(header.stream_id, t, hi);
+                self.mem
+                    .push_loss(header.stream_id, t, hi, header.dropped_before, 0);
                 let l = self.lanes[lane].get_mut();
                 l.dropped = l.dropped.saturating_add(header.dropped_before);
                 self.integrity.dropped_events = self

@@ -880,3 +880,87 @@ mod reload {
         );
     }
 }
+
+// ── Паритет трейтов с `std::sync` ───────────────────────────────────────
+
+/// Структура с замками — `#[derive(Debug, Default)]`, как с `std::sync`.
+#[derive(Debug, Default)]
+struct Slots {
+    queue: Mutex<Vec<u32>>,
+    map: RwLock<Vec<u8>>,
+    ready: prof_core::sync::Condvar,
+}
+
+#[derive(Debug, Default)]
+struct StdSlots {
+    queue: std::sync::Mutex<Vec<u32>>,
+    map: std::sync::RwLock<Vec<u8>>,
+    ready: std::sync::Condvar,
+}
+
+#[test]
+fn debug_default_and_from_match_std() {
+    fn send_sync<T: Send + Sync>() {}
+    fn unwind<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    fn sync_only<T: Sync>() {}
+    send_sync::<Mutex<Vec<u8>>>();
+    send_sync::<RwLock<Vec<u8>>>();
+    send_sync::<prof_core::sync::Condvar>();
+    // `Mutex<T: Send>` — `Sync` и без `T: Sync`, как у `std`.
+    send_sync::<Mutex<std::cell::Cell<u8>>>();
+    unwind::<Mutex<Vec<u8>>>();
+    unwind::<RwLock<Vec<u8>>>();
+    unwind::<prof_core::sync::Condvar>();
+    sync_only::<prof_core::sync::MutexGuard<'static, u8>>();
+    sync_only::<prof_core::sync::RwLockReadGuard<'static, u8>>();
+
+    let ours = Slots::default();
+    let std = StdSlots::default();
+    ours.queue.lock().unwrap().push(7);
+    std.queue.lock().unwrap().push(7);
+    assert_eq!(
+        format!("{ours:?}").replace("Slots", "S"),
+        format!("{std:?}").replace("StdSlots", "S")
+    );
+    assert_eq!(
+        format!("{:#?}", ours.map),
+        format!("{:#?}", std.map),
+        "многострочный вид — тоже"
+    );
+    // Захвачен — `<locked>`, как у `std`.
+    let (g, sg) = (ours.queue.lock().unwrap(), std.queue.lock().unwrap());
+    assert_eq!(format!("{:?}", ours.queue), format!("{:?}", std.queue));
+    assert_eq!(format!("{g:?}"), format!("{sg:?}"));
+    drop((g, sg));
+    let w = ours.map.write().unwrap();
+    assert!(format!("{:?}", ours.map).contains("<locked>"));
+    drop(w);
+    ours.ready.notify_all();
+    std.ready.notify_all();
+    let n: Mutex<u8> = 5.into();
+    let r = RwLock::from(String::from("x"));
+    assert_eq!(*n.lock().unwrap(), 5);
+    assert_eq!(format!("{}", r.read().unwrap()), "x");
+    assert_eq!(format!("{}", n.lock().unwrap()), "5");
+}
+
+#[test]
+fn debug_does_not_record_events() {
+    let (p, _serial) = profiler();
+    let m = Mutex::named("debug-quiet", 1u32);
+    let rw = RwLock::named("debug-quiet-rw", 2u32);
+    // Свободен: только форматирование.
+    let _ = format!("{m:?} {rw:?}");
+    {
+        // Держится этим же потоком — `try_lock` внутри `Debug` не ждёт и
+        // не пишет ни ожидания, ни удержания.
+        let _g = m.lock().unwrap();
+        let _w = rw.write().unwrap();
+        assert!(format!("{m:?} {rw:?}").contains("<locked>"));
+    }
+    let c = capture(p);
+    let t = track(&c, "debug-quiet");
+    assert_eq!((t.holds().len(), t.waits().len()), (1, 0));
+    let t = track(&c, "debug-quiet-rw");
+    assert_eq!((t.holds().len(), t.waits().len()), (1, 0));
+}

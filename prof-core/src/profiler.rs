@@ -99,6 +99,11 @@ macro_rules! with_lane {
 
 /// Кольцо потока по умолчанию (256 КиБ = 32 Ki слов, §4.3).
 pub const DEFAULT_RING_BYTES: usize = 256 << 10;
+/// Кольцо потока, пишущего учёт памяти, по умолчанию (4 МиБ = 512 Ki
+/// слов, §4.3): событие памяти — 3–8 слов, со стеками поток пишет их на
+/// порядки чаще зон, и 256 КиБ переполнялись за миллисекунды отставания
+/// коллектора (8 потоков, стеки 16 — сотни тысяч потерь за прогон).
+pub const DEFAULT_MEM_RING_BYTES: usize = 4 << 20;
 /// Гарантированный минимум кольца (32 КиБ = 4 Ki слов).
 pub const MIN_RING_BYTES: usize = 32 << 10;
 /// Глобальный бюджет памяти по умолчанию (кольца + бэклог синков).
@@ -124,8 +129,19 @@ pub struct ProfilerConfig {
     pub clock: ClockSource,
     /// Бюджет памяти колец и бэклога синков (по умолчанию 64 МиБ).
     pub memory_budget: usize,
-    /// Желаемое кольцо потока (по умолчанию 256 КиБ).
+    /// Желаемое кольцо потока (по умолчанию 256 КиБ) — хватает зонам,
+    /// сообщениям и блокировкам с большим запасом. Потоку, пишущему учёт
+    /// памяти, кольцо растёт до [`ProfilerConfig::mem_ring_bytes`].
     pub ring_bytes: usize,
+    /// Кольцо потока, пишущего учёт памяти (по умолчанию 4 МиБ, §4.3):
+    /// первое событие памяти потока пересаживает его на кольцо этого
+    /// размера (без разрыва потока: коллектор дочитывает прежнее и
+    /// продолжает в новом), а поток, заведённый при уже идущем учёте,
+    /// получает его сразу. Берётся из бюджета
+    /// ([`ProfilerConfig::memory_budget`]): при нехватке — вдвое меньше,
+    /// но больше прежнего; не даёт и этого — кольцо остаётся прежним. Не
+    /// больше `ring_bytes` — не растёт.
+    pub mem_ring_bytes: usize,
     /// Гарантированный минимум кольца (по умолчанию 32 КиБ): выдаётся и
     /// сверх бюджета.
     pub min_ring_bytes: usize,
@@ -171,6 +187,7 @@ impl Default for ProfilerConfig {
             clock: ClockSource::default(),
             memory_budget: DEFAULT_MEMORY_BUDGET,
             ring_bytes: DEFAULT_RING_BYTES,
+            mem_ring_bytes: DEFAULT_MEM_RING_BYTES,
             min_ring_bytes: MIN_RING_BYTES,
             enabled: false,
             app_name: String::new(),
@@ -220,9 +237,23 @@ impl ProfilerBuilder {
         self
     }
 
-    /// Кольцо потока, байт (округляется до степени двойки слов).
+    /// Кольцо потока, байт (округляется до степени двойки слов). По
+    /// умолчанию 256 КиБ — зонам, сообщениям и блокировкам с большим
+    /// запасом. Учёт памяти (`prof-alloc`) пишет на порядки чаще: его
+    /// потокам кольцо растёт само до [`ProfilerBuilder::mem_ring_bytes`]
+    /// (4 МиБ) — `ring_bytes` ради него поднимать не нужно.
     pub fn ring_bytes(mut self, bytes: usize) -> Self {
         self.config.ring_bytes = bytes;
+        self
+    }
+
+    /// Кольцо потока, пишущего учёт памяти, байт
+    /// ([`ProfilerConfig::mem_ring_bytes`], по умолчанию 4 МиБ). Потери
+    /// при многопоточной нагрузке со стеками
+    /// (`RecorderStats::dropped_events`, `MemIntegrity::dropped_events`)
+    /// — повод поднять его и бюджет памяти (кольца берутся из него).
+    pub fn mem_ring_bytes(mut self, bytes: usize) -> Self {
+        self.config.mem_ring_bytes = bytes;
         self
     }
 
@@ -338,6 +369,9 @@ pub struct RecorderStats {
     pub memory_budget: usize,
     /// Колец, выданных меньше желаемого (бюджет был тесен).
     pub reduced_rings: usize,
+    /// Колец, выросших для учёта памяти
+    /// ([`ProfilerConfig::mem_ring_bytes`]).
+    pub grown_rings: usize,
     /// Минимальных колец, выданных сверх бюджета.
     pub overcommitted_rings: usize,
     /// Всего потеряно событий за жизнь профайлера.
@@ -409,6 +443,11 @@ struct RingEntry {
     thread_id: u32,
     os_tid: u64,
     name: Mutex<Arc<str>>,
+    /// Кольцо-продолжение (рост кольца для учёта памяти): ставится **до**
+    /// закрытия этого. Коллектор, дочитав закрытое кольцо, переходит к
+    /// продолжению тем же перекодировщиком — поток не рвётся, а новое
+    /// кольцо не читается раньше, чем дочитано старое.
+    next: OnceLock<Arc<RingEntry>>,
 }
 
 /// Настройки записи, меняемые на ходу (§4.6).
@@ -427,7 +466,15 @@ impl Settings {
 
 struct Shared {
     hot: Hot,
-    info: Arc<StreamInfo>,
+    /// Заголовок потока с итоговой калибровкой часов ([`Shared::info`]):
+    /// у TSC заполняется, когда он впервые нужен (калибровка отложена).
+    info: OnceLock<Arc<StreamInfo>>,
+    /// Заголовок без отношения «нс на тик» — заготовка для `info`.
+    info_base: StreamInfo,
+    /// Временный заголовок слива до конца калибровки часов
+    /// ([`Shared::drain_header`]): слив без синков никуда не уходит, и
+    /// коллектор не ждёт калибровку — кольца не переполняются.
+    provisional: Arc<StreamInfo>,
     installed: AtomicBool,
     /// Запись запрошена ([`Profiler::set_enabled`]).
     requested: AtomicBool,
@@ -436,8 +483,12 @@ struct Shared {
     fast_allowed: bool,
     budget: Arc<Budget>,
     ring_words: usize,
+    /// Кольцо потока, пишущего учёт памяти, слов.
+    mem_ring_words: usize,
     min_ring_words: usize,
     reduced_rings: AtomicUsize,
+    /// Колец, выросших для учёта памяти.
+    grown_rings: AtomicUsize,
     threads: AtomicUsize,
     /// Потери, уже учтённые коллектором (производитель считает только
     /// в своём кольце — без общего счётчика на горячем пути).
@@ -660,6 +711,12 @@ impl Profiler {
     #[must_use]
     pub fn with_config(config: ProfilerConfig) -> Self {
         let clock = Clock::new(config.clock);
+        Self::with_clock(config, clock)
+    }
+
+    /// Профайлер с готовыми часами (`config.clock` — только для
+    /// калибровки накладных расходов).
+    fn with_clock(config: ProfilerConfig, clock: Clock) -> Self {
         let epoch = clock.now();
         let mut info = clock.stream_info(epoch);
         info.app_name = config.app_name.clone().into();
@@ -668,7 +725,18 @@ impl Profiler {
         if config.calibrate_overhead {
             info.zone_pair_ns = calibrate(config.clock, config.fast_path);
         }
+        // Заголовок готов сразу, если часам не нужна калибровка (или она
+        // уже прошла); иначе — по её концу ([`Shared::info`]).
+        let ready = OnceLock::new();
+        if clock.is_calibrated() {
+            let mut full = info.clone();
+            full.ns_per_tick = clock.ns_per_tick();
+            let _ = ready.set(Arc::new(full));
+        }
         let ring_words = (config.ring_bytes / 8)
+            .max(crate::ring::MIN_RING_WORDS)
+            .next_power_of_two();
+        let mem_ring_words = (config.mem_ring_bytes / 8)
             .max(crate::ring::MIN_RING_WORDS)
             .next_power_of_two();
         let min_ring_words = (config.min_ring_bytes / 8)
@@ -689,14 +757,18 @@ impl Profiler {
                     clock,
                     fast: AtomicBool::new(false),
                 },
-                info: Arc::new(info),
+                info: ready,
+                provisional: Arc::new(info.clone()),
+                info_base: info,
                 installed: AtomicBool::new(false),
                 requested: AtomicBool::new(config.enabled),
                 fast_allowed: config.fast_path,
                 budget: Arc::new(Budget::new(config.memory_budget)),
                 ring_words,
+                mem_ring_words,
                 min_ring_words,
                 reduced_rings: AtomicUsize::new(0),
+                grown_rings: AtomicUsize::new(0),
                 threads: AtomicUsize::new(0),
                 dropped_total: AtomicU64::new(0),
                 filtered_total: AtomicU64::new(0),
@@ -756,10 +828,31 @@ impl Profiler {
     }
 
     /// Заголовок потока: часы, эпоха, калибровка, процесс.
+    ///
+    /// У TSC-часов первый вызов досчитывает калибровку: раньше
+    /// [`crate::CALIBRATION_WINDOW`] от создания первого TSC-профайлера
+    /// процесса — ждёт остаток окна, позже — микросекунды. Не заставит ли
+    /// ждать — [`Profiler::is_clock_calibrated`].
     #[inline]
     #[must_use]
     pub fn stream_info(&self) -> &StreamInfo {
-        &self.shared.info
+        self.shared.info()
+    }
+
+    /// Источник времени без ожидания калибровки (TSC без инвариантного
+    /// счётчика откатывается на `Instant` уже при создании).
+    #[must_use]
+    pub fn clock_kind(&self) -> ClockKind {
+        self.shared.hot.clock.kind()
+    }
+
+    /// Калибровка часов не заставит ждать: [`Profiler::stream_info`],
+    /// [`Profiler::now_ns`] и сливы не ждут. `Instant` и ручные часы —
+    /// всегда `true`; TSC — когда прошло [`crate::CALIBRATION_WINDOW`] от
+    /// создания первого TSC-профайлера процесса (или итог уже есть).
+    #[must_use]
+    pub fn is_clock_calibrated(&self) -> bool {
+        self.shared.info.get().is_some() || self.shared.hot.clock.is_calibrated()
     }
 
     /// Отметка перезапуска учёта памяти для определений транспорта
@@ -779,7 +872,7 @@ impl Profiler {
     #[inline]
     #[must_use]
     pub fn stream_info_arc(&self) -> Arc<StreamInfo> {
-        Arc::clone(&self.shared.info)
+        Arc::clone(self.shared.info())
     }
 
     /// Бюджет памяти профайлера (кольца + бэклог синков).
@@ -841,7 +934,7 @@ impl Profiler {
     #[inline]
     #[must_use]
     pub fn now_ns(&self) -> u64 {
-        self.shared.info.ticks_to_ns(self.now_ticks())
+        self.shared.info().ticks_to_ns(self.now_ticks())
     }
 
     /// Счётчики записывающей стороны.
@@ -853,6 +946,7 @@ impl Profiler {
             memory_used: s.budget.used(),
             memory_budget: s.budget.limit(),
             reduced_rings: s.reduced_rings.load(Ordering::Relaxed),
+            grown_rings: s.grown_rings.load(Ordering::Relaxed),
             overcommitted_rings: s.budget.overcommitted(),
             dropped_events: self.pending_dropped(),
             filtered_zones: s.filtered_total.load(Ordering::Relaxed),
@@ -1911,6 +2005,11 @@ impl Profiler {
     /// любой записи.
     #[inline]
     fn mem_write(&self, words: &mut [u64], tick: Option<u64>) -> bool {
+        // Кольцо потока ещё не проверено под учёт памяти — один раз на
+        // кольцо (дальше — одно чтение TLS на событие).
+        if MEM_RING.try_with(Cell::get) != Ok(self.id()) {
+            self.grow_mem_ring();
+        }
         let clock = &self.shared.hot.clock;
         #[cfg(all(feature = "fast", not(loom)))]
         if self.fast_route() {
@@ -2184,6 +2283,8 @@ impl Profiler {
 
     /// Слить в `out`, переиспользуя его буферы (синки тоже получают слив).
     pub fn sync_into(&self, out: &mut Snapshot) {
+        // Заголовок — до замка (см. [`Shared::info`]).
+        let _ = self.shared.info();
         let mut consumer = lock(&self.shared.consumer);
         self.shared.drain(&mut consumer, out);
     }
@@ -2202,6 +2303,99 @@ impl Profiler {
                 fast::write(words, time).unwrap_or(false)
             }
             Err(_) => false,
+        }
+    }
+
+    /// Поток пишет учёт памяти: кольцо меньше
+    /// [`ProfilerConfig::mem_ring_bytes`] — пересадить поток на большее
+    /// (кольцо-продолжение, `RingEntry::next`); глубина зон, серия потерь
+    /// и выборка сохраняются. Кольцо проверено (или расти некуда) —
+    /// отметка в TLS до следующей смены кольца потока.
+    #[cold]
+    #[inline(never)]
+    fn grow_mem_ring(&self) {
+        // Выделения кольца — память профайлера, не программы.
+        let _quiet = crate::mem::quiet();
+        #[cfg(all(feature = "fast", not(loom)))]
+        if self.fast_route() {
+            if self.grow_fast_lane() {
+                let _ = MEM_RING.try_with(|c| c.set(self.id()));
+            }
+            return;
+        }
+        let checked = with_binding(self, |b| {
+            let current = b.writer.ring().capacity();
+            if current >= self.shared.mem_ring_words {
+                return Some(());
+            }
+            if let Some(next) = self.shared.successor_ring(&b.entry, current) {
+                let writer = RingWriter::new(Arc::clone(&next.ring));
+                // Продолжение — до закрытия прежнего кольца (его закроет
+                // `drop` прежнего писателя).
+                let _ = b.entry.next.set(Arc::clone(&next));
+                let old = std::mem::replace(&mut b.writer, writer);
+                b.entry = next;
+                drop(old);
+            }
+            Some(())
+        })
+        .is_some();
+        if checked {
+            let _ = MEM_RING.try_with(|c| c.set(self.id()));
+        }
+    }
+
+    /// `Profiler::grow_mem_ring` для полосы `prof-fast`. `true` — кольцо
+    /// проверено (выросло, уже большое или расти некуда); `false` — полоса
+    /// не привязана или занята (проверка — на следующем событии).
+    #[cfg(all(feature = "fast", not(loom)))]
+    fn grow_fast_lane(&self) -> bool {
+        if fast::state() != fast::State::Bound {
+            return false;
+        }
+        let entry = LOCAL
+            .try_with(|local| local.try_borrow().ok()?.fast_entry.clone())
+            .ok()
+            .flatten();
+        let Some(old) = entry else {
+            return false;
+        };
+        let current = old.ring.capacity();
+        if current >= self.shared.mem_ring_words {
+            return true;
+        }
+        let Some(next) = self.shared.successor_ring(&old, current) else {
+            return true;
+        };
+        let Some(mut producer) = next.ring.fast_producer() else {
+            return true;
+        };
+        let weak = Arc::downgrade(&self.shared);
+        producer.set_on_close(move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.after_close();
+            }
+        });
+        match fast::replace(producer) {
+            Ok(prev) => {
+                // Продолжение — до закрытия прежнего кольца (`drop`
+                // прежнего производителя, он же будит коллектор).
+                let _ = old.next.set(Arc::clone(&next));
+                drop(prev);
+                let _ = LOCAL.try_with(|local| {
+                    if let Ok(mut local) = local.try_borrow_mut() {
+                        local.fast_entry = Some(next);
+                    }
+                });
+                true
+            }
+            Err((_, producer)) => {
+                // Полоса занята — новое кольцо никому не видно, его память
+                // вернётся в бюджет.
+                drop(producer);
+                self.shared.grown_rings.fetch_sub(1, Ordering::Relaxed);
+                false
+            }
         }
     }
 
@@ -2534,25 +2728,28 @@ fn calibrate(clock: ClockSource, fast_path: bool) -> f64 {
     let _ = fast_path;
     const ROUNDS: usize = 7;
     const PAIRS: u32 = 4096;
+    const RING_BYTES: usize = 1 << 20;
+    // Все пары всех раундов (begin и end — по два слова) помещаются в
+    // кольцо без слива: слив ждал бы калибровку часов, а создание
+    // профайлера её не ждёт.
+    const _: () = assert!(ROUNDS * PAIRS as usize * 4 * 8 <= RING_BYTES);
     static SLOT: LocationSlot = LocationSlot::new();
     let scratch = Profiler::with_config(ProfilerConfig {
         clock,
         enabled: true,
-        ring_bytes: 1 << 20,
+        ring_bytes: RING_BYTES,
         ..ProfilerConfig::default()
     });
     let id = SLOT.get_or_intern(|| {
         Location::new("prof.calibrate", file!(), line!(), "prof_core::calibrate")
     });
     let mut samples = Vec::with_capacity(ROUNDS);
-    let mut sink = Snapshot::new();
     for _ in 0..ROUNDS {
         let start = Instant::now();
         for _ in 0..PAIRS {
             drop(scratch.begin(id));
         }
         samples.push(start.elapsed().as_nanos() as f64 / f64::from(PAIRS));
-        scratch.sync_into(&mut sink);
     }
     unbind(scratch.id());
     samples.sort_by(f64::total_cmp);
@@ -2592,6 +2789,17 @@ fn calibrate_fast(clock: ClockSource) -> Option<f64> {
 }
 
 impl Shared {
+    /// Заголовок потока с итоговой калибровкой часов. У TSC первый вызов
+    /// досчитывает её (раньше окна — ждёт его остаток); звать **не** под
+    /// замками потребителя — сливы берут заголовок до них.
+    fn info(&self) -> &Arc<StreamInfo> {
+        self.info.get_or_init(|| {
+            let mut info = self.info_base.clone();
+            info.ns_per_tick = self.hot.clock.ns_per_tick();
+            Arc::new(info)
+        })
+    }
+
     /// Включить запись, если она запрошена и (не «по требованию» или есть
     /// синк); для установленного — и слово макросов (зеркало, под замком
     /// ворот). Под `install_lock`.
@@ -2780,27 +2988,76 @@ impl Shared {
         // `new_rings` хук аллокатора не должен сюда вернуться.
         let _quiet = crate::mem::quiet();
         let thread_id = current_thread_id();
+        // Учёт памяти уже пишется — поток получает кольцо под него сразу
+        // (иначе оно вырастет при первом событии памяти).
+        let want = if self.installed.load(Ordering::Relaxed) && crate::mem::is_recording() {
+            self.ring_words.max(self.mem_ring_words)
+        } else {
+            self.ring_words
+        };
         let ring = Arc::new(ThreadRing::with_budget(
             &self.budget,
-            self.ring_words,
+            want,
             self.min_ring_words,
         ));
         if ring.capacity() < self.ring_words {
             self.reduced_rings.fetch_add(1, Ordering::Relaxed);
         }
+        // Новое кольцо потока — его размер для учёта памяти не проверен.
+        let _ = MEM_RING.try_with(|c| c.set(0));
         let entry = Arc::new(RingEntry {
             ring,
             thread_id,
             os_tid: thread_id::get() as u64,
             name: Mutex::new(thread_label(thread_id)),
+            next: OnceLock::new(),
         });
         lock(&self.new_rings).push(Arc::clone(&entry));
         self.threads.fetch_add(1, Ordering::Relaxed);
         entry
     }
 
+    /// Кольцо-продолжение для `old` (рост для учёта памяти): тот же поток,
+    /// имя и id, больше ёмкость. `None` — бюджет не даёт кольца больше
+    /// `current` слов.
+    fn successor_ring(&self, old: &RingEntry, current: usize) -> Option<Arc<RingEntry>> {
+        let ring = ThreadRing::grown(&self.budget, self.mem_ring_words, current)?;
+        self.grown_rings.fetch_add(1, Ordering::Relaxed);
+        Some(Arc::new(RingEntry {
+            ring: Arc::new(ring),
+            thread_id: old.thread_id,
+            os_tid: old.os_tid,
+            name: Mutex::new(Arc::clone(&lock(&old.name))),
+            next: OnceLock::new(),
+        }))
+    }
+
+    /// Заголовок для слива. Итоговый — если он уже есть или нужен:
+    /// калибровка часов не заставит ждать, есть синки (слив уйдёт к ним с
+    /// заголовком) или настройки записи переводят нс в тики (фильтр
+    /// коротких зон, авто-приглушение). Иначе — временный
+    /// ([`Shared::provisional`]): слив без синков выбрасывается, а
+    /// фоновый коллектор, дождавшись калибровки, отстал бы от колец на
+    /// окно калибровки (потери в первые 50 мс записи).
+    fn drain_header(&self) -> Arc<StreamInfo> {
+        if let Some(info) = self.info.get() {
+            return Arc::clone(info);
+        }
+        let needed = self.hot.clock.is_calibrated() || !lock(&self.sinks).list.is_empty() || {
+            let s = lock(&self.settings);
+            s.min_zone_ns != 0 || s.auto_mute.is_some()
+        };
+        if needed {
+            Arc::clone(self.info())
+        } else {
+            Arc::clone(&self.provisional)
+        }
+    }
+
     /// Слив во внутренний снимок.
     fn drain_internal(&self) -> bool {
+        // Заголовок — до замка: ожидание калибровки не держит потребителя.
+        let _ = self.drain_header();
         let mut consumer = lock(&self.consumer);
         let mut out = std::mem::take(&mut consumer.snapshot);
         self.drain(&mut consumer, &mut out);
@@ -2811,6 +3068,7 @@ impl Shared {
 
     /// Слив во внутренний снимок; байт блоков потоков (не системных).
     fn drain_bytes(&self) -> usize {
+        let _ = self.drain_header();
         let mut consumer = lock(&self.consumer);
         let mut out = std::mem::take(&mut consumer.snapshot);
         self.drain(&mut consumer, &mut out);
@@ -2830,7 +3088,7 @@ impl Shared {
         t.set_min_zone_ticks(if settings.min_zone_ns == 0 {
             0
         } else {
-            self.info.ns_to_ticks(settings.min_zone_ns).max(1)
+            self.info().ns_to_ticks(settings.min_zone_ns).max(1)
         });
         t.set_census(settings.auto_mute.is_some());
     }
@@ -2861,8 +3119,8 @@ impl Shared {
         let secs = elapsed.as_secs_f64();
         let max_mean = config
             .max_mean_ns
-            .unwrap_or(if self.info.zone_pair_ns > 0.0 {
-                5.0 * self.info.zone_pair_ns
+            .unwrap_or(if self.info().zone_pair_ns > 0.0 {
+                5.0 * self.info().zone_pair_ns
             } else {
                 100.0
             });
@@ -2870,7 +3128,7 @@ impl Shared {
         census.sort_unstable_by_key(|(id, _)| *id);
         for (id, (count, ticks)) in census {
             let rate = count as f64 / secs;
-            let mean_ns = self.info.span_to_ns(ticks) as f64 / count.max(1) as f64;
+            let mean_ns = self.info().span_to_ns(ticks) as f64 / count.max(1) as f64;
             if rate <= config.max_rate as f64 || mean_ns >= max_mean {
                 continue;
             }
@@ -2918,6 +3176,9 @@ impl Shared {
         // Выделения слива (блоки, синки) — память профайлера, не
         // программы: их запись порождала бы новые события на каждом сливе.
         let _quiet = crate::mem::quiet();
+        // Заголовок слива (до конца калибровки часов без синков —
+        // временный, см. `drain_header`).
+        let header = self.drain_header();
         // Преамбула для новых синков — из определений, объявленных **до**
         // этого слива: новые придут в самом сливе, в порядке появления.
         let prelude = lock(&self.sinks)
@@ -2955,7 +3216,7 @@ impl Shared {
         let locations = location::locations();
         let plots = location::plot_defs();
         out.reset_tables(
-            &self.info,
+            &header,
             Arc::clone(&locations),
             Arc::clone(&plots),
             Arc::clone(&c.threads),
@@ -3091,6 +3352,11 @@ impl Shared {
         // (ни блоков, ни потерь) синкам не отдаётся — только
         // `Sink::on_idle` (сброс по времени у файла).
         let mut sinks = lock(&self.sinks);
+        if !sinks.list.is_empty() && Arc::ptr_eq(&out.info, &self.provisional) {
+            // Синк добавлен во время слива: он получает итоговый заголовок
+            // (редкая гонка — ожидание калибровки под замками).
+            out.info = Arc::clone(self.info());
+        }
         for slot in &mut sinks.list {
             if slot.fresh {
                 slot.fresh = false;
@@ -3118,7 +3384,7 @@ impl Shared {
         let plots = location::plot_defs();
         let mut out = Snapshot::new();
         out.reset_tables(
-            &self.info,
+            self.info(),
             Arc::clone(&locations),
             Arc::clone(&plots),
             Arc::clone(&c.threads),
@@ -3344,27 +3610,39 @@ fn location_id(index: usize) -> LocationId {
 
 /// Слить одно кольцо. `true` — поток завершён и слит целиком.
 fn drain_ring(r: &mut RingState, out: &mut Snapshot) -> bool {
-    // `closed` читаем до данных: всё записанное до закрытия уже видно.
-    let closed = r.reader.ring().is_closed();
-    let dropped = r.reader.ring().dropped();
-    let dropped_now = dropped.saturating_sub(r.dropped_seen);
-    r.dropped_seen = dropped;
-    r.transcoder.add_dropped(dropped_now);
-    out.dropped_events += dropped_now;
-    let view = r.reader.view();
-    let available = crate::raw::Words::len(&view);
-    let used = r.transcoder.transcode(&view, 0, available, out);
-    // Закрытое кольцо дочитываем целиком (оборванного хвоста не бывает:
-    // голова публикуется только после целой записи).
-    r.reader.consume(if closed { available } else { used });
-    if closed && r.reader.is_drained() {
-        r.transcoder.thread_exit(out);
+    loop {
+        // `closed` читаем до данных: всё записанное до закрытия уже видно.
+        let closed = r.reader.ring().is_closed();
+        let dropped = r.reader.ring().dropped();
+        let dropped_now = dropped.saturating_sub(r.dropped_seen);
+        r.dropped_seen = dropped;
+        r.transcoder.add_dropped(dropped_now);
+        out.dropped_events += dropped_now;
+        let view = r.reader.view();
+        let available = crate::raw::Words::len(&view);
+        let used = r.transcoder.transcode(&view, 0, available, out);
+        // Закрытое кольцо дочитываем целиком (оборванного хвоста не
+        // бывает: голова публикуется только после целой записи).
+        r.reader.consume(if closed { available } else { used });
+        if closed && r.reader.is_drained() {
+            // Кольцо сменилось (рост под учёт памяти): продолжение
+            // поставлено до закрытия, значит видно. Поток тот же — тот же
+            // перекодировщик, без `ThreadExit`; прежнее кольцо уходит
+            // (память — в бюджет), новое читается с начала.
+            if let Some(next) = r.entry.next.get().cloned() {
+                r.reader = RingReader::new(Arc::clone(&next.ring));
+                r.entry = next;
+                r.dropped_seen = 0;
+                continue;
+            }
+            r.transcoder.thread_exit(out);
+            r.transcoder.flush(out);
+            r.done = true;
+            return true;
+        }
         r.transcoder.flush(out);
-        r.done = true;
-        return true;
+        return false;
     }
-    r.transcoder.flush(out);
-    false
 }
 
 /// Системный блок, который открывается только если есть что писать.
@@ -3694,6 +3972,9 @@ thread_local! {
         })
     };
     static THREAD_ID: Cell<u32> = const { Cell::new(0) };
+    /// Id профайлера, чьё кольцо этого потока уже проверено на размер для
+    /// учёта памяти (`Profiler::grow_mem_ring`); 0 — не проверено.
+    static MEM_RING: Cell<u64> = const { Cell::new(0) };
     static LABEL: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
 }
 
@@ -4282,6 +4563,41 @@ impl<S: WordSink> fmt::Write for RingText<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Слив без синков не ждёт калибровку часов (фоновый коллектор не
+    /// отстаёт от колец на окно калибровки), слив к синку — ждёт и отдаёт
+    /// итоговый заголовок. Своя калибровка: видно, досчитана ли она.
+    #[cfg(all(feature = "tsc", not(loom)))]
+    #[test]
+    fn drain_without_sinks_does_not_wait_for_clock_calibration() {
+        use crate::clock::Calibration;
+        static LONG: Calibration = Calibration::new(Duration::from_secs(10));
+        static SHORT: Calibration = Calibration::new(Duration::from_millis(20));
+        static SLOT: LocationSlot = LocationSlot::new();
+        let config = || ProfilerConfig {
+            enabled: true,
+            ..ProfilerConfig::default()
+        };
+        let p = Profiler::with_clock(config(), Clock::tsc_with(&LONG));
+        if p.clock_kind() != ClockKind::Tsc {
+            return;
+        }
+        drop(p.zone(&SLOT, Location::new("calib", file!(), line!(), "t")));
+        let started = Instant::now();
+        assert!(p.drain_now(), "данные слиты");
+        assert!(started.elapsed() < Duration::from_secs(5), "слив ждал");
+        assert!(!LONG.is_done() && !p.is_clock_calibrated());
+
+        let q = Profiler::with_clock(config(), Clock::tsc_with(&SHORT));
+        let (sink, rx) = crate::ChannelSink::new();
+        let _ = q.add_sink(Box::new(sink));
+        drop(q.zone(&SLOT, Location::new("calib", file!(), line!(), "t")));
+        assert!(q.drain_now());
+        assert!(SHORT.is_done(), "синку — итоговый заголовок");
+        let snap = rx.try_recv().expect("преамбула");
+        assert!(snap.info.ns_per_tick > 0.0 && snap.info.ns_per_tick < 10.0);
+        assert!((snap.info.ns_per_tick - 1.0).abs() > 1e-9 || !prof_fast::tsc::NATIVE);
+    }
 
     #[test]
     fn handles_are_send_and_sync() {

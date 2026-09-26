@@ -413,7 +413,33 @@ pub struct MemIntegrity {
     /// `seq` блоков, переполнение кольца): выделение, вероятно, потеряно —
     /// не в `unknown_frees`.
     pub lost_frees: u64,
+    /// Событий, потерянных производителем (кольцо потока было полно) **с
+    /// начала учёта памяти** — потери, кончившиеся раньше первого события
+    /// памяти истории, сюда не входят. Какие именно события потеряны,
+    /// неизвестно: больше нуля — запись памяти неполная, утечки и живая
+    /// память неточны (блоки потоков с потерями — «судьба неизвестна»,
+    /// [`MemTrack::lost`]). См. [`MemIntegrity::is_complete`].
+    pub dropped_events: u64,
+    /// Блоков, потерянных транспортом или бэклогом (разрывы `seq`) с
+    /// начала учёта памяти — их события неизвестны, как и у
+    /// `dropped_events`.
+    pub lost_blocks: u64,
 }
+
+impl MemIntegrity {
+    /// Запись памяти полная: с начала учёта ни одно событие не потеряно
+    /// (ни кольцом, ни транспортом). `false` — показывать «запись
+    /// неполная: утечки неточны».
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.dropped_events == 0 && self.lost_blocks == 0
+    }
+}
+
+/// Потерь, кончившихся до первого события памяти, помнится не больше: для
+/// учёта нужны только кончившиеся не раньше начала учёта, а оно — около
+/// последних из них.
+const EARLY_LOSSES: usize = 1024;
 
 /// Модуль образа процесса (`DefModule`): для «модуль + смещение» адресов
 /// стеков; символизация — вьюер (фаза 5b).
@@ -1191,6 +1217,13 @@ pub struct MemTrack {
     /// События памяти выброшены (пауза живой истории) до этого момента:
     /// перезапуск учёта перед следующей партией.
     gap_until: Option<u64>,
+    /// Момент первого события памяти (или перезапуска) истории, нс:
+    /// потери с концом не раньше него — потери учёта памяти.
+    started: Option<u64>,
+    /// Потери до первого события памяти: `(конец, нс; событий; блоков)` —
+    /// засчитываются, если кончились не раньше начала учёта (событие
+    /// памяти могло прийти позже потери, ведь оно было после неё).
+    early_losses: std::collections::VecDeque<(u64, u64, u64)>,
 }
 
 impl MemTrack {
@@ -1418,6 +1451,9 @@ impl MemTrack {
     }
 
     fn push(&mut self, time_ns: u64, thread: u32, callsite: LocationId, op: Op) {
+        if !matches!(op, Op::Loss { .. }) {
+            self.note_started(time_ns);
+        }
         self.pending.get_mut().push(Pending {
             time_ns,
             thread,
@@ -1527,8 +1563,43 @@ impl MemTrack {
     /// переполнение кольца): его живые блоки, выделенные до `hi`, —
     /// «судьба неизвестна из-за потерь», его освобождения без выделения —
     /// `lost_frees`, а не `unknown_frees`.
-    pub(super) fn push_loss(&mut self, thread: u32, lo: u64, hi: u64) {
-        self.push(hi.max(lo), thread, LocationId::NONE, Op::Loss { lo });
+    ///
+    /// `events` — потеряно событий кольцом, `blocks` — блоков транспортом:
+    /// с начала учёта памяти они идут в [`MemIntegrity::dropped_events`] и
+    /// [`MemIntegrity::lost_blocks`].
+    pub(super) fn push_loss(&mut self, thread: u32, lo: u64, hi: u64, events: u64, blocks: u64) {
+        let t = hi.max(lo);
+        match self.started {
+            Some(start) if t >= start => self.count_loss(events, blocks),
+            Some(_) => {}
+            None => {
+                if self.early_losses.len() == EARLY_LOSSES {
+                    self.early_losses.pop_front();
+                }
+                self.early_losses.push_back((t, events, blocks));
+            }
+        }
+        self.push(t, thread, LocationId::NONE, Op::Loss { lo });
+    }
+
+    fn count_loss(&mut self, events: u64, blocks: u64) {
+        let i = &mut self.integrity;
+        i.dropped_events = i.dropped_events.saturating_add(events);
+        i.lost_blocks = i.lost_blocks.saturating_add(blocks);
+    }
+
+    /// Первое событие памяти истории в `time_ns`: потери, кончившиеся не
+    /// раньше, — потери учёта.
+    fn note_started(&mut self, time_ns: u64) {
+        if self.started.is_some() {
+            return;
+        }
+        self.started = Some(time_ns);
+        for (t, events, blocks) in std::mem::take(&mut self.early_losses) {
+            if t >= time_ns {
+                self.count_loss(events, blocks);
+            }
+        }
     }
 
     /// События памяти выброшены до `time_ns` (пауза живой истории):
@@ -2454,7 +2525,9 @@ mod tests {
         m.push_alloc(30, 1, LocationId::NONE, &alloc(0x3, 5), false);
         m.push_free(35, 1, LocationId::NONE, 0x3, 0);
         m.flush(u64::MAX, 0);
-        m.push_loss(1, 30, 40);
+        m.push_loss(1, 30, 40, 4, 0);
+        assert_eq!(m.integrity().dropped_events, 4);
+        assert!(!m.integrity().is_complete());
         m.push_alloc(45, 1, LocationId::NONE, &alloc(0x4, 7), false);
         m.flush(u64::MAX, 0);
         assert_eq!(m.lost(), (1, 100));
@@ -2476,5 +2549,24 @@ mod tests {
         m.flush(u64::MAX, 0);
         assert_eq!(m.lost(), (0, 0));
         assert_eq!(m.uncertain(), (3, 60));
+    }
+
+    #[test]
+    fn only_losses_since_memory_accounting_began_are_memory_losses() {
+        let mut m = MemTrack::default();
+        // Потеря зон задолго до учёта памяти — не его.
+        m.push_loss(1, 5, 10, 100, 0);
+        // Потеря, кончившаяся уже при учёте (пришла раньше его первого
+        // события), — его.
+        m.push_loss(2, 15, 40, 7, 0);
+        assert!(m.integrity().is_complete(), "учёта ещё нет");
+        m.push_alloc(30, 1, LocationId::NONE, &alloc(0x1, 8), false);
+        assert_eq!(m.integrity().dropped_events, 7);
+        // Дальше — всё, что не раньше начала.
+        m.push_loss(1, 50, 60, 0, 2);
+        m.push_loss(1, 1, 20, 9, 0);
+        let i = m.integrity();
+        assert_eq!((i.dropped_events, i.lost_blocks), (7, 2));
+        assert!(!i.is_complete());
     }
 }

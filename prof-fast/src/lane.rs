@@ -102,6 +102,8 @@ pub enum BindError {
     Busy,
     /// TLS потока уничтожается.
     Destroyed,
+    /// Полоса не привязана — пересаживать нечего ([`replace`]).
+    NotBound,
 }
 
 impl fmt::Display for BindError {
@@ -110,6 +112,7 @@ impl fmt::Display for BindError {
             Self::AlreadyBound => "полоса потока уже привязана",
             Self::Busy => "полоса потока занята",
             Self::Destroyed => "TLS потока уничтожается",
+            Self::NotBound => "полоса потока не привязана",
         })
     }
 }
@@ -616,6 +619,45 @@ pub fn unbind() -> Option<Producer> {
     .flatten()
 }
 
+/// Пересадить привязанную полосу на кольцо `producer`, **сохранив**
+/// глубину открытых зон, серию потерь (её `GAP` запишется уже в новое
+/// кольцо) и генератор выборки; часы — прежние. Возвращает прежнего
+/// производителя: его `drop` закроет прежнее кольцо — уничтожьте его,
+/// когда потребитель сможет перейти к новому (prof-core: рост кольца
+/// потока, пишущего учёт памяти).
+///
+/// # Errors
+///
+/// Полоса не привязана ([`BindError::NotBound`]), занята
+/// ([`BindError::Busy`]) или уничтожается ([`BindError::Destroyed`]):
+/// новый производитель возвращается вторым полем нетронутым (кольцо не
+/// закрыто).
+pub fn replace(producer: Producer) -> Result<Producer, (BindError, Producer)> {
+    // Производители — вне замыкания: внутри доступа ничего не
+    // уничтожается (правило 2 инварианта).
+    let mut slot = Some(producer);
+    let result = access(|lane| {
+        if lane.busy {
+            return Err(BindError::Busy);
+        }
+        if lane.producer.is_none() {
+            return Err(BindError::NotBound);
+        }
+        let old = lane.producer.take();
+        *lane.producer = slot.take();
+        lane.update_ready();
+        Ok(old)
+    })
+    .unwrap_or(Err(BindError::Destroyed));
+    match (result, slot) {
+        (Ok(Some(old)), _) => Ok(old),
+        (Err(e), Some(new)) => Err((e, new)),
+        // Не бывает: при успехе старый был (проверено), при ошибке новый
+        // не забран.
+        (Ok(None), _) | (Err(_), None) => unreachable!("полоса: производитель потерян"),
+    }
+}
+
 /// Состояние полосы текущего потока.
 #[must_use]
 pub fn state() -> State {
@@ -835,6 +877,31 @@ mod tests {
 
     fn fixed_clock() -> u64 {
         42
+    }
+
+    #[test]
+    fn replace_keeps_depth_and_moves_writes_to_the_new_ring() {
+        let old_mem = bound(64, Clock::Func(fixed_clock));
+        let Begin::Open(depth) = zone_begin(7, 0) else {
+            panic!("зона открыта");
+        };
+        let new_mem = memory(256);
+        let old =
+            replace(Producer::new(Arc::clone(&new_mem), LAYOUT).unwrap()).expect("пересажена");
+        assert_eq!(super::depth(), 1, "глубина сохранена");
+        assert_eq!(old_mem[LAYOUT.closed].load(Ordering::Acquire), 0);
+        drop(old);
+        assert_eq!(
+            old_mem[LAYOUT.closed].load(Ordering::Acquire),
+            1,
+            "старое закрыто"
+        );
+        zone_end(depth);
+        assert_eq!(kinds(&drain(&old_mem)), [(raw::BEGIN, 0, 7)]);
+        assert_eq!(kinds(&drain(&new_mem)), [(raw::END, 0, 0)]);
+        drop(unbind());
+        let p = Producer::new(memory(8), LAYOUT).unwrap();
+        assert!(matches!(replace(p), Err((BindError::NotBound, _))));
     }
 
     #[test]

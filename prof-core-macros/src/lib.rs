@@ -15,7 +15,16 @@
 //!
 //! #[prof_core::profile(name = "decode", callstack = 24)] // своей глубины
 //! fn decode() {}
+//!
+//! #[prof_core::profile(category = "db", arg = format_args!("{:#x}", entry))]
+//! fn query(entry: u64) {}                                // текст зоны
 //! ```
+//!
+//! Ключи — в любом порядке, каждый не больше раза: `name`, `category`,
+//! `color`, `callstack` / `callstack = N`, `arg = выражение` (текст зоны,
+//! `Display`; параметры функции уже видны; вычисляется только при
+//! включённой записи — как аргумент `profile_scope!`). `arg` — только у
+//! синхронной функции: у асинхронной зона открывается на каждый `poll`.
 //!
 //! `callstack` — зоны колсайта пишутся со стеком вызовов (фича
 //! `callstack` prof-core; глубина — профайлера или заданная), первый кадр
@@ -38,6 +47,8 @@ struct Args {
     color: Option<Expr>,
     /// `callstack` (`Some(None)`) или `callstack = N` (`Some(Some(N))`).
     callstack: Option<Option<Expr>>,
+    /// `arg = выражение`: текст зоны (`Display`).
+    arg: Option<Expr>,
 }
 
 impl Parse for Args {
@@ -47,12 +58,16 @@ impl Parse for Args {
             category: None,
             color: None,
             callstack: None,
+            arg: None,
         };
         let metas = Punctuated::<syn::Meta, Token![,]>::parse_terminated(input)?;
         for meta in metas {
             let pair = match meta {
                 syn::Meta::NameValue(pair) => pair,
                 syn::Meta::Path(path) if path.is_ident("callstack") => {
+                    if args.callstack.is_some() {
+                        return Err(syn::Error::new_spanned(path, "`callstack` задан дважды"));
+                    }
                     args.callstack = Some(None);
                     continue;
                 }
@@ -78,15 +93,27 @@ impl Parse for Args {
                     "ожидается строковый литерал",
                 )),
             };
+            let twice = || {
+                Err(syn::Error::new_spanned(
+                    &pair.path,
+                    format!("`{key}` задан дважды"),
+                ))
+            };
             match key.as_str() {
+                "name" if args.name.is_some() => return twice(),
                 "name" => args.name = Some(lit(&pair.value)?),
+                "category" if args.category.is_some() => return twice(),
                 "category" => args.category = Some(lit(&pair.value)?),
+                "color" if args.color.is_some() => return twice(),
                 "color" => args.color = Some(pair.value.clone()),
+                "callstack" if args.callstack.is_some() => return twice(),
                 "callstack" => args.callstack = Some(Some(pair.value.clone())),
+                "arg" if args.arg.is_some() => return twice(),
+                "arg" => args.arg = Some(pair.value.clone()),
                 _ => {
                     return Err(syn::Error::new_spanned(
                         pair.path,
-                        "известные ключи: name, category, color, callstack",
+                        "известные ключи: name, category, color, callstack, arg",
                     ));
                 }
             }
@@ -107,6 +134,14 @@ pub fn profile(attr: TokenStream, item: TokenStream) -> TokenStream {
         Some(d) => quote!(::prof_core::CallsiteStack::depth((#d) as u32)),
     });
     let body: TokenStream2 = if func.sig.asyncness.is_some() {
+        if let Some(arg) = &args.arg {
+            return syn::Error::new_spanned(
+                arg,
+                "`arg` — только у синхронной функции (у async зона открывается на каждый poll)",
+            )
+            .to_compile_error()
+            .into();
+        }
         let stack = stack.unwrap_or_else(|| quote!(::prof_core::CallsiteStack::Off));
         quote! {{
             static __PROF_SLOT: ::prof_core::LocationSlot = ::prof_core::LocationSlot::new();
@@ -118,11 +153,20 @@ pub fn profile(attr: TokenStream, item: TokenStream) -> TokenStream {
             ).await
         }}
     } else {
-        let open = match stack {
-            Some(stack) => {
+        let open = match (stack, &args.arg) {
+            (Some(stack), None) => {
                 quote!(::prof_core::__private::scope_stack(&__PROF_SLOT, || #location, #stack))
             }
-            None => quote!(::prof_core::__private::scope(&__PROF_SLOT, || #location)),
+            (None, None) => quote!(::prof_core::__private::scope(&__PROF_SLOT, || #location)),
+            (Some(stack), Some(arg)) => quote!(::prof_core::__private::scope_stack_arg(
+                &__PROF_SLOT,
+                || #location,
+                #stack,
+                &#arg,
+            )),
+            (None, Some(arg)) => {
+                quote!(::prof_core::__private::scope_arg(&__PROF_SLOT, || #location, &#arg))
+            }
         };
         quote! {{
             static __PROF_SLOT: ::prof_core::LocationSlot = ::prof_core::LocationSlot::new();

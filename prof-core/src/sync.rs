@@ -317,14 +317,17 @@ fn map_try<G, W>(
 // ── Mutex ───────────────────────────────────────────────────────────────
 
 /// `std::sync::Mutex` с записью ожиданий и удержаний (см. модуль).
-#[derive(Debug)]
+///
+/// Трейты — как у `std`: `Debug` (`Mutex { data: .., poisoned: .., .. }`
+/// через `try_lock`, без блокировки и без событий профайлера), `Default`,
+/// `From<T>`, `Send`/`Sync` при `T: Send`, `UnwindSafe`/`RefUnwindSafe`.
 pub struct Mutex<T: ?Sized> {
     ident: Ident,
     inner: std::sync::Mutex<T>,
 }
 
-/// Гард [`Mutex`].
-#[derive(Debug)]
+/// Гард [`Mutex`]. `Debug` и `Display` — значения под замком, как у
+/// `std`.
 pub struct MutexGuard<'a, T: ?Sized> {
     // Порядок полей = порядок сброса: сперва записать «отпущена», потом
     // отпустить `std`-гард — «захвачена» ждавшего потока не окажется в
@@ -430,6 +433,42 @@ impl<T: Default> Default for Mutex<T> {
     }
 }
 
+impl<T> From<T> for Mutex<T> {
+    /// Как `Mutex::new` (колсайт — место вызова).
+    #[track_caller]
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
+
+impl<T: ?Sized + fmt::Debug> fmt::Debug for Mutex<T> {
+    /// Как у `std`: значение, если замок свободен (`try_lock` внутреннего
+    /// `std`-замка — ни ожидания, ни событий профайлера), иначе
+    /// `"<locked>"`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("Mutex");
+        match self.inner.try_lock() {
+            Ok(guard) => d.field("data", &&*guard),
+            Err(TryLockError::Poisoned(err)) => d.field("data", &&**err.get_ref()),
+            Err(TryLockError::WouldBlock) => d.field("data", &"<locked>"),
+        };
+        d.field("poisoned", &self.inner.is_poisoned());
+        d.finish_non_exhaustive()
+    }
+}
+
+impl<T: ?Sized + fmt::Debug> fmt::Debug for MutexGuard<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl<T: ?Sized + fmt::Display> fmt::Display for MutexGuard<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 impl<T: ?Sized> Deref for MutexGuard<'_, T> {
     type Target = T;
 
@@ -450,9 +489,17 @@ impl<T: ?Sized> DerefMut for MutexGuard<'_, T> {
 /// «отпущена», после — «захвачена» (если захват записан). Ожидание на
 /// условной переменной — не конкуренция за блокировку: «ждёт» не пишется,
 /// поток между этими событиями блокировку не держит.
-#[derive(Debug, Default)]
+///
+/// `Debug` (`Condvar { .. }`) и `Default` — как у `std`.
+#[derive(Default)]
 pub struct Condvar {
     inner: std::sync::Condvar,
+}
+
+impl fmt::Debug for Condvar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Condvar").finish_non_exhaustive()
+    }
 }
 
 /// Гард → `std`-гард и захват: «отпущена» записана.
@@ -563,21 +610,23 @@ impl Condvar {
 
 /// `std::sync::RwLock` с записью ожиданий и удержаний: чтение —
 /// разделяемое удержание, запись — исключительное.
-#[derive(Debug)]
+///
+/// Трейты — как у `std`: `Debug` (`RwLock { data: .., poisoned: .., .. }`
+/// через `try_read`, без событий профайлера), `Default`, `From<T>`,
+/// `Send` при `T: Send`, `Sync` при `T: Send + Sync`,
+/// `UnwindSafe`/`RefUnwindSafe`.
 pub struct RwLock<T: ?Sized> {
     ident: Ident,
     inner: std::sync::RwLock<T>,
 }
 
-/// Гард чтения [`RwLock`].
-#[derive(Debug)]
+/// Гард чтения [`RwLock`]. `Debug` и `Display` — значения, как у `std`.
 pub struct RwLockReadGuard<'a, T: ?Sized> {
     _release: Release,
     inner: std::sync::RwLockReadGuard<'a, T>,
 }
 
-/// Гард записи [`RwLock`].
-#[derive(Debug)]
+/// Гард записи [`RwLock`]. `Debug` и `Display` — значения, как у `std`.
 pub struct RwLockWriteGuard<'a, T: ?Sized> {
     _release: Release,
     inner: std::sync::RwLockWriteGuard<'a, T>,
@@ -723,6 +772,54 @@ impl<T: Default> Default for RwLock<T> {
     #[track_caller]
     fn default() -> Self {
         Self::new(T::default())
+    }
+}
+
+impl<T> From<T> for RwLock<T> {
+    /// Как `RwLock::new` (колсайт — место вызова).
+    #[track_caller]
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
+
+impl<T: ?Sized + fmt::Debug> fmt::Debug for RwLock<T> {
+    /// Как у `std`: значение, если чтение доступно сразу (`try_read`
+    /// внутреннего `std`-замка — ни ожидания, ни событий профайлера),
+    /// иначе `"<locked>"`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("RwLock");
+        match self.inner.try_read() {
+            Ok(guard) => d.field("data", &&*guard),
+            Err(TryLockError::Poisoned(err)) => d.field("data", &&**err.get_ref()),
+            Err(TryLockError::WouldBlock) => d.field("data", &"<locked>"),
+        };
+        d.field("poisoned", &self.inner.is_poisoned());
+        d.finish_non_exhaustive()
+    }
+}
+
+impl<T: ?Sized + fmt::Debug> fmt::Debug for RwLockReadGuard<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl<T: ?Sized + fmt::Display> fmt::Display for RwLockReadGuard<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl<T: ?Sized + fmt::Debug> fmt::Debug for RwLockWriteGuard<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl<T: ?Sized + fmt::Display> fmt::Display for RwLockWriteGuard<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
     }
 }
 

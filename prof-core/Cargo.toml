@@ -23,9 +23,11 @@ default = ["enabled", "macros", "tsc", "compress", "chrome"]
 enabled  = []
 # `#[prof_core::profile]` на функции.
 macros   = ["dep:prof-core-macros"]
-# Часы TSC через `quanta` (rdtsc с калибровкой, ~7 нс против ~20 нс QPC).
-# Без инвариантного TSC — откат на `Instant` (видно в заголовке потока).
-tsc      = ["dep:quanta"]
+# Часы TSC (`rdtsc` через `prof_fast::tsc`, ~7 нс против ~20 нс QPC) с
+# отложенной калибровкой по часам ОС: создание профайлера не ждёт её
+# (окно 50 мс досчитывает первый, кому нужен заголовок потока). Без
+# инвариантного TSC — откат на `Instant` (видно в заголовке потока).
+tsc      = []
 # Сжатие блоков файла `.prof` lz4 (`lz4_flex`, безопасный режим). Без фичи
 # файлы пишутся без сжатия, а сжатые сегменты при чтении пропускаются
 # с ошибкой формата.
@@ -58,7 +60,6 @@ prof-core-macros   = { path = "../prof-core-macros", optional = true }
 # Полоса записи `prof-fast` — только с фичей `fast`.
 prof-fast          = { path = "../prof-fast" }
 prof-stack         = { path = "../prof-stack", optional = true }
-quanta             = { version = "0.12", optional = true, default-features = false }
 serde              = { workspace = true, optional = true }
 # Id потока ОС для `DefThread` (внутри — вызов ОС, наружу безопасный API).
 thread-id          = "5"

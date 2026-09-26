@@ -37,7 +37,7 @@ pub use capture::{
     StatsScratch, ThreadWait, ThreadWaits, TimeRange, TreeQuery, WaitRun, WaitRuns, Zone, ZoneRef,
     Zones, mem_flags,
 };
-pub use clock::{ClockSource, invariant_tsc};
+pub use clock::{CALIBRATION_WINDOW, ClockSource, clock_calibrated, invariant_tsc};
 pub use collector::{Collector, CollectorStats};
 pub use control::{
     AutoMute, CallsiteStack, CallsiteState, MutedCallsite, callsite_stack, callsite_state,
@@ -139,6 +139,30 @@ pub mod __private {
         }
     }
 
+    /// Зона колсайта со стеком и текстом (`profile_scope!("…",
+    /// callstack, "{}", x)`): стек колсайта — как у [`scope_stack`], текст —
+    /// как у [`scope_arg`].
+    #[inline(always)]
+    pub fn scope_stack_arg(
+        slot: &'static LocationSlot,
+        make: impl FnOnce() -> Location,
+        stack: CallsiteStack,
+        arg: &dyn Display,
+    ) -> Guard<'static> {
+        if !cfg!(feature = "enabled") {
+            return Guard::disabled();
+        }
+        let fresh = !slot.is_ready();
+        let id = slot.get_or_intern(make);
+        if fresh {
+            crate::control::declare_callsite_stack(id, stack);
+        }
+        match installed() {
+            Some(profiler) => profiler.begin_arg(id, arg),
+            None => Guard::disabled(),
+        }
+    }
+
     /// Зона с аргументом.
     #[inline(always)]
     pub fn scope_arg(
@@ -146,6 +170,12 @@ pub mod __private {
         make: impl FnOnce() -> Location,
         arg: &dyn Display,
     ) -> Guard<'static> {
+        // Атрибут `#[profile(arg = …)]` зовёт напрямую (у макросов без
+        // фичи `enabled` сюда не доходит): константа, в сборке с фичей
+        // ветки нет.
+        if !cfg!(feature = "enabled") {
+            return Guard::disabled();
+        }
         match installed() {
             Some(profiler) => profiler.begin_arg(slot.get_or_intern(make), arg),
             None => Guard::disabled(),
@@ -388,16 +418,31 @@ macro_rules! __prof_level {
 /// # parse(&[1, 2]);
 /// ```
 ///
+/// Форма: имя, затем **именованные параметры в любом порядке** —
+/// `category = …`, `color = …`, `callstack` / `callstack = N` (каждый не
+/// больше раза), затем необязательный текст зоны — строка формата с
+/// аргументами (`"{:#x}", entry`) или одно выражение с `Display`:
+///
+/// ```
+/// # use prof_core::profile_scope;
+/// fn query(entry: u64) {
+///     let _q = profile_scope!("db::high", category = "db", "{:#x}", entry);
+///     let _c = profile_scope!("db::low", color = 0x40A0FF, category = "db", entry);
+///     let _s = profile_scope!("db::scan", callstack, category = "db", "{} rows", 3);
+/// }
+/// # query(0x1000);
+/// ```
+///
 /// Выключено (не установлен профайлер или запись выключена) — одна
-/// `Relaxed`-загрузка и ветка: часы не читаются, аргументы не
-/// вычисляются. Без фичи `enabled` макрос раскрывается в пустой гард.
+/// `Relaxed`-загрузка и ветка: часы не читаются, аргументы (и `category`,
+/// `color`) не вычисляются. Без фичи `enabled` макрос раскрывается в
+/// пустой гард.
 ///
 /// **Стек вызовов** (фича `callstack`, [`callstack`](crate::callstack)):
 /// `profile_scope!("load", callstack)` — зоны колсайта пишутся со стеком
 /// глубины профайлера ([`CallstackConfig::depth`]),
-/// `profile_scope!("load", callstack = 24)` — своей глубины (после
-/// `category` / `color`, если они есть). Первый кадр стека — функция, где
-/// стоит макрос. Без фичи — обычная зона.
+/// `profile_scope!("load", callstack = 24)` — своей глубины. Первый кадр
+/// стека — функция, где стоит макрос. Без фичи — обычная зона.
 ///
 /// ```
 /// # use prof_core::profile_scope;
@@ -407,120 +452,158 @@ macro_rules! __prof_level {
 /// }
 /// # load();
 /// ```
-#[cfg(feature = "enabled")]
 #[macro_export]
 macro_rules! profile_scope {
-    ($name:literal $(, category = $cat:expr)? $(, color = $color:expr)? $(,)?) => {{
+    ($name:literal $(, $($rest:tt)*)?) => {
+        $crate::__prof_zone!(@opts (lit $name) [] [] [] $($($rest)*)?)
+    };
+}
+
+/// Зона с именем объемлющей функции (`module::function`).
+///
+/// Параметры — как у [`profile_scope!`] без имени: именованные
+/// (`category`, `color`, `callstack`) в любом порядке, затем
+/// необязательный текст (`profile_function!(arg)`,
+/// `profile_function!("{:#x}", entry)`):
+///
+/// ```
+/// # use prof_core::profile_function;
+/// fn resolve(entry: u64) {
+///     let _zone = profile_function!(category = "db", "{:#x}", entry);
+/// }
+/// # resolve(1);
+/// ```
+#[macro_export]
+macro_rules! profile_function {
+    ($($rest:tt)*) => {
+        $crate::__prof_zone!(@opts (fn) [] [] [] $($rest)*)
+    };
+}
+
+/// Разбор параметров [`profile_scope!`] / [`profile_function!`]
+/// (внутреннее): `@opts (имя) [category] [color] [стек] остаток…`.
+/// Именованные параметры снимаются по одному в любом порядке, остаток —
+/// текст зоны; раскрытие — `__prof_zone_emit!`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __prof_zone {
+    // ── Именованные параметры ──
+    (@opts $n:tt [] $col:tt $st:tt category = $v:expr $(, $($rest:tt)*)?) => {
+        $crate::__prof_zone!(@opts $n [$v] $col $st $($($rest)*)?)
+    };
+    (@opts $n:tt [$($c:tt)+] $col:tt $st:tt category = $($rest:tt)*) => {
+        ::core::compile_error!("`category` задан дважды")
+    };
+    (@opts $n:tt $cat:tt [] $st:tt color = $v:expr $(, $($rest:tt)*)?) => {
+        $crate::__prof_zone!(@opts $n $cat [$v] $st $($($rest)*)?)
+    };
+    (@opts $n:tt $cat:tt [$($c:tt)+] $st:tt color = $($rest:tt)*) => {
+        ::core::compile_error!("`color` задан дважды")
+    };
+    (@opts $n:tt $cat:tt $col:tt [] callstack = $d:expr $(, $($rest:tt)*)?) => {
+        $crate::__prof_zone!(@opts $n $cat $col [($d)] $($($rest)*)?)
+    };
+    (@opts $n:tt $cat:tt $col:tt [] callstack $(, $($rest:tt)*)?) => {
+        $crate::__prof_zone!(@opts $n $cat $col [()] $($($rest)*)?)
+    };
+    (@opts $n:tt $cat:tt $col:tt [$($s:tt)+] callstack $($rest:tt)*) => {
+        ::core::compile_error!("`callstack` задан дважды")
+    };
+    // ── Текст зоны ──
+    (@opts $n:tt $cat:tt $col:tt $st:tt) => {
+        $crate::__prof_zone_emit!($n $cat $col $st)
+    };
+    (@opts $n:tt $cat:tt $col:tt $st:tt $fmt:literal, $($arg:expr),+ $(,)?) => {
+        $crate::__prof_zone_emit!($n $cat $col $st (fmt $fmt, $($arg),+))
+    };
+    (@opts $n:tt $cat:tt $col:tt $st:tt $arg:expr $(,)?) => {
+        $crate::__prof_zone_emit!($n $cat $col $st (arg $arg))
+    };
+}
+
+/// Колсайт зоны из разобранных параметров (внутреннее).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __prof_zone_loc {
+    ((lit $name:literal) [$($cat:expr)?] [$($col:expr)?]) => {
+        $crate::Location::new($name, ::core::file!(), ::core::line!(), $crate::function_name!())
+            $(.with_category($cat))?
+            $(.with_color($col))?
+    };
+    ((fn) [$($cat:expr)?] [$($col:expr)?]) => {{
+        let name = $crate::function_name!();
+        $crate::Location::new(name, ::core::file!(), ::core::line!(), name)
+            $(.with_category($cat))?
+            $(.with_color($col))?
+    }};
+}
+
+/// Раскрытие зоны (внутреннее): те же вызовы, что у прежних отдельных
+/// форм, — горячий путь не меняется.
+#[cfg(feature = "enabled")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __prof_zone_emit {
+    ($n:tt $cat:tt $col:tt []) => {{
         static __PROF_SLOT: $crate::LocationSlot = $crate::LocationSlot::new();
         if $crate::is_armed() {
-            $crate::__private::scope(&__PROF_SLOT, || {
-                $crate::__prof_location!($name $(, category = $cat)? $(, color = $color)?)
-            })
+            $crate::__private::scope(&__PROF_SLOT, || $crate::__prof_zone_loc!($n $cat $col))
         } else {
             $crate::Guard::disabled()
         }
     }};
-    ($name:literal $(, category = $cat:expr)? $(, color = $color:expr)?, callstack $(= $depth:expr)? $(,)?) => {{
+    ($n:tt $cat:tt $col:tt [$($st:tt)+]) => {{
         static __PROF_SLOT: $crate::LocationSlot = $crate::LocationSlot::new();
         if $crate::is_armed() {
             $crate::__private::scope_stack(
                 &__PROF_SLOT,
-                || $crate::__prof_location!($name $(, category = $cat)? $(, color = $color)?),
-                $crate::__prof_stack!($($depth)?),
+                || $crate::__prof_zone_loc!($n $cat $col),
+                $crate::__prof_stack! $($st)+,
             )
         } else {
             $crate::Guard::disabled()
         }
     }};
-    ($name:literal, $fmt:literal, $($arg:expr),+ $(,)?) => {{
+    ($n:tt $cat:tt $col:tt [] (fmt $fmt:literal, $($arg:expr),+)) => {{
         static __PROF_SLOT: $crate::LocationSlot = $crate::LocationSlot::new();
         if $crate::is_armed() {
             $crate::__private::scope_arg(
                 &__PROF_SLOT,
-                || $crate::__prof_location!($name),
+                || $crate::__prof_zone_loc!($n $cat $col),
                 &::core::format_args!($fmt, $($arg),+),
             )
         } else {
             $crate::Guard::disabled()
         }
     }};
-    ($name:literal, $arg:expr $(,)?) => {{
+    ($n:tt $cat:tt $col:tt [$($st:tt)+] (fmt $fmt:literal, $($arg:expr),+)) => {{
         static __PROF_SLOT: $crate::LocationSlot = $crate::LocationSlot::new();
         if $crate::is_armed() {
-            $crate::__private::scope_arg(&__PROF_SLOT, || $crate::__prof_location!($name), &$arg)
-        } else {
-            $crate::Guard::disabled()
-        }
-    }};
-}
-
-/// Без фичи `enabled`: пустой гард, аргументы не вычисляются.
-#[cfg(not(feature = "enabled"))]
-#[macro_export]
-macro_rules! profile_scope {
-    ($name:literal $(, category = $cat:expr)? $(, color = $color:expr)? $(,)?) => {
-        $crate::Guard::disabled()
-    };
-    ($name:literal $(, category = $cat:expr)? $(, color = $color:expr)?, callstack $(= $depth:expr)? $(,)?) => {
-        $crate::Guard::disabled()
-    };
-    ($name:literal, $fmt:literal, $($arg:expr),+ $(,)?) => {{
-        if false {
-            let _ = ::core::format_args!($fmt, $($arg),+);
-        }
-        $crate::Guard::disabled()
-    }};
-    ($name:literal, $arg:expr $(,)?) => {{
-        if false {
-            let _ = &$arg;
-        }
-        $crate::Guard::disabled()
-    }};
-}
-
-/// Зона с именем объемлющей функции (`module::function`).
-///
-/// `profile_function!(arg)` добавляет текстовый аргумент,
-/// `profile_function!(callstack)` / `profile_function!(callstack = N)` —
-/// стек вызовов (как у [`profile_scope!`]).
-#[cfg(feature = "enabled")]
-#[macro_export]
-macro_rules! profile_function {
-    (callstack $(= $depth:expr)? $(,)?) => {{
-        static __PROF_SLOT: $crate::LocationSlot = $crate::LocationSlot::new();
-        if $crate::is_armed() {
-            $crate::__private::scope_stack(
+            $crate::__private::scope_stack_arg(
                 &__PROF_SLOT,
-                || {
-                    let name = $crate::function_name!();
-                    $crate::Location::new(name, ::core::file!(), ::core::line!(), name)
-                },
-                $crate::__prof_stack!($($depth)?),
+                || $crate::__prof_zone_loc!($n $cat $col),
+                $crate::__prof_stack! $($st)+,
+                &::core::format_args!($fmt, $($arg),+),
             )
         } else {
             $crate::Guard::disabled()
         }
     }};
-    () => {{
+    ($n:tt $cat:tt $col:tt [] (arg $arg:expr)) => {{
         static __PROF_SLOT: $crate::LocationSlot = $crate::LocationSlot::new();
         if $crate::is_armed() {
-            $crate::__private::scope(&__PROF_SLOT, || {
-                let name = $crate::function_name!();
-                $crate::Location::new(name, ::core::file!(), ::core::line!(), name)
-            })
+            $crate::__private::scope_arg(&__PROF_SLOT, || $crate::__prof_zone_loc!($n $cat $col), &$arg)
         } else {
             $crate::Guard::disabled()
         }
     }};
-    ($arg:expr $(,)?) => {{
+    ($n:tt $cat:tt $col:tt [$($st:tt)+] (arg $arg:expr)) => {{
         static __PROF_SLOT: $crate::LocationSlot = $crate::LocationSlot::new();
         if $crate::is_armed() {
-            $crate::__private::scope_arg(
+            $crate::__private::scope_stack_arg(
                 &__PROF_SLOT,
-                || {
-                    let name = $crate::function_name!();
-                    $crate::Location::new(name, ::core::file!(), ::core::line!(), name)
-                },
+                || $crate::__prof_zone_loc!($n $cat $col),
+                $crate::__prof_stack! $($st)+,
                 &$arg,
             )
         } else {
@@ -529,17 +612,22 @@ macro_rules! profile_function {
     }};
 }
 
-/// Без фичи `enabled`: пустой гард.
+/// Без фичи `enabled`: пустой гард, аргументы не вычисляются (но
+/// проверяются компилятором).
 #[cfg(not(feature = "enabled"))]
+#[doc(hidden)]
 #[macro_export]
-macro_rules! profile_function {
-    (callstack $(= $depth:expr)? $(,)?) => {
+macro_rules! __prof_zone_emit {
+    ($n:tt $cat:tt $col:tt $st:tt) => {
         $crate::Guard::disabled()
     };
-    () => {
+    ($n:tt $cat:tt $col:tt $st:tt (fmt $fmt:literal, $($arg:expr),+)) => {{
+        if false {
+            let _ = ::core::format_args!($fmt, $($arg),+);
+        }
         $crate::Guard::disabled()
-    };
-    ($arg:expr $(,)?) => {{
+    }};
+    ($n:tt $cat:tt $col:tt $st:tt (arg $arg:expr)) => {{
         if false {
             let _ = &$arg;
         }
