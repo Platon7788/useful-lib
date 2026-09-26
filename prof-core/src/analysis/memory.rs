@@ -395,9 +395,11 @@ impl Groups {
 
     /// Итоги всех групп до усечения: `(групп, байт, штук)`.
     fn totals(&self) -> (usize, u64, u64) {
-        self.map.values().fold((self.map.len(), 0u64, 0u64), |(n, b, c), g| {
-            (n, b.saturating_add(g.bytes), c + g.count)
-        })
+        self.map
+            .values()
+            .fold((self.map.len(), 0u64, 0u64), |(n, b, c), g| {
+                (n, b.saturating_add(g.bytes), c + g.count)
+            })
     }
 
     fn finish(self, limit: usize) -> Vec<LeakGroup> {
@@ -912,7 +914,11 @@ mod tests {
         );
         assert_eq!(cut.leaks.len(), 1);
         assert_eq!(
-            (cut.leak_groups_total, cut.leak_bytes_total, cut.leak_count_total),
+            (
+                cut.leak_groups_total,
+                cut.leak_bytes_total,
+                cut.leak_count_total
+            ),
             (2, 450, 5)
         );
         let q = MemoryQuery {
