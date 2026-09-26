@@ -38,8 +38,10 @@ not depend on this crate — the integration point is
   symbol table (`Precision::Function`). Without anything the frame stays
   `module+0xoffset`.
 * **Names** — demangled Rust (legacy and v0, without the hash), MSVC C++,
-  Itanium C++; PDB procedure names without argument lists. Rust names in
-  a PDB come in rustc's MSVC form and are rewritten to Rust form:
+  Itanium C++; PDB procedure names without argument lists; generic names
+  from a PDB are normalized (`Vec<u8,Global> >` → `Vec<u8, Global>`).
+  Rust names in a PDB come in rustc's MSVC form and are rewritten to Rust
+  form:
   `app::impl$3::run` → `app::{impl#3}::run`, `closure$0` → `{closure#0}`,
   `ref$<slice2$<u8> >` → `&[u8]`, `tuple$<>` → `()`, `enum2$<T>` → `T`,
   `dyn$<…>`, `array$<T,N>`, `ptr_const$<T>`…
@@ -95,14 +97,19 @@ treated as untrusted:
 * **Stack overflow is prevented, not caught.** `pdb-addr2line` prints an
   inlinee's name by recursing through `LF_FUNC_ID` scopes without a cycle
   check; a cyclic IPI stream would overflow the stack (a process abort, no
-  panic). The IPI stream is checked for cycles (and chains deeper than 64)
-  before a PDB is used.
+  panic). The IPI stream is checked for function→function scope cycles
+  (and chains deeper than 64) before a PDB is used.
 * **No allocation from declared sizes.** The stock `pdb2` source allocates
   a buffer of the *declared* stream size before reading: a 2 MiB MSF can
   declare gigabytes. PDBs are read through our own `Source`: a page range
   outside the file, a stream larger than the file, or more than
   `SymbolConfig::pdb_read_limit` in total (default 4 × file size + 64 MiB)
-  is a format error, not an allocation.
+  is a format error, not an allocation. The TPI/IPI headers must not
+  declare more records than fit in their stream (`pdb2` sizes its index
+  table from `maximum_index − minimum_index`: a mutated 2 MB PDB asked for
+  540 MB). These type-stream checks read TPI and IPI once more and scan
+  IPI's `LF_FUNC_ID` records: about +15 ms (release) when opening a 77 MB PDB (one
+  time per module, in the background).
 * **Rebuilds are noticed.** The files a module's symbols came from (image,
   PDB or debug file — and the PDB candidates that were missing or
   unusable) are stamped by size and mtime and re-checked on a cache miss at
@@ -113,10 +120,14 @@ treated as untrusted:
 Fuzzing (`tests/fuzz_pdb.rs`): 2000 mutations of a real PDB (fixed seed;
 byte flips, "interesting" integers, MSF header, truncation) through the
 synchronous symbolizer and every fourth through `SymbolService` — no panic
-escapes, no hang, at most ~79 MB allocated per iteration (limit 256 MiB);
-about 2.5 % of the mutants make the parser panic and are contained. A
-10 000-iteration run with another seed (`FUZZ_SEED=1234 FUZZ_ITERS=2710`)
-passes too.
+escapes, no hang, at most ~7 MB allocated per iteration (limit 256 MiB);
+about 2.5 % of the mutants make the parser panic and are contained.
+Exploratory runs (`FUZZ_SEED`, `FUZZ_ITERS`, `FUZZ_MAX_ALLOC` — hex;
+over-allocating mutants are saved for `replay`) with other seeds — more
+than 60 000 iterations in total — found the IPI scope cycle (stack
+overflow) and the TPI/IPI header count (540 MB); both are fixed and
+covered by deterministic tests. The fixture is built once and reused, so a
+seed reproduces a run on the same PDB.
 
 ## Usage
 
@@ -275,7 +286,8 @@ cargo run -p prof-symbols --profile release-pdb --example big_pdb -- path\to\app
   this toolchain's `rustc` into its own directory): the fuzzing above, a
   deterministic parser panic (C13 line size beyond the module stream) →
   `Failed(Format)` with the service alive, an MSF declaring a 2 GiB
-  directory / streams → error with < 64 MiB allocated, a rebuilt PDB is
+  directory / streams and TPI/IPI headers declaring 2^31 records → error
+  with < 64 MiB allocated, a rebuilt PDB is
   reloaded (explicitly and on a miss), the context LRU, `Drop` of the
   service while a batch is running and during cold lookups in a big PDB
   takes < 50 ms and the worker still exits.

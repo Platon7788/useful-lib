@@ -194,7 +194,7 @@ impl Loaded {
             match locate::find_pdb(cfg, at, &cv, &meter) {
                 Ok((path, pdb)) => {
                     stamps.push(Stamp::of(&path));
-                    let cell = pdb_cell(&path, pdb)?;
+                    let cell = pdb_cell(&path, pdb, &meter)?;
                     return Ok(Self {
                         primary: Primary::Pdb(Mutex::new(cell)),
                         exports: Vec::new(),
@@ -422,7 +422,7 @@ fn open_pe(
         match locate::find_pdb(cfg, &image.path, cv, meter) {
             Ok((path, pdb)) => {
                 stamps.push(Stamp::of(&path));
-                let cell = pdb_cell(&path, pdb)?;
+                let cell = pdb_cell(&path, pdb, meter)?;
                 return Ok((
                     Primary::Pdb(Mutex::new(cell)),
                     SymbolSource::Pdb(path_str(&path)),
@@ -467,19 +467,55 @@ fn open_pe(
 /// пространства имён — цепочка из одного звена.
 const MAX_SCOPE_CHAIN: usize = 64;
 
-/// Проверка потока IPI до разбора: `pdb-addr2line` печатает имя
-/// встроенной функции рекурсией по `scope` без защиты от циклов —
-/// испорченный PDB с циклом областей переполнил бы стек (это не паника —
-/// процесс падает, `catch_unwind` не спасает). Цикл или слишком длинная
-/// цепочка — файл испорчен.
-fn check_id_scopes(path: &Path, pdb: &mut Pdb) -> Result<(), SymbolError> {
+/// Заголовок TPI/IPI объявляет записей не больше, чем помещается в
+/// поток (запись — не меньше 4 байт: длина и вид): `pdb2`
+/// (`ItemFinder::new`) выделяет таблицу позиций под объявленное число
+/// (`maximum_index − minimum_index`) — испорченный заголовок просил сотни
+/// мегабайт у PDB в 2 МБ (найдено фаззингом). `len()` при `min > max`
+/// переполняется: в отладке — паника (ловится выше), в выпуске — огромное
+/// число (отвергается здесь).
+fn check_item_count(
+    path: &Path,
+    what: &str,
+    declared: usize,
+    stream_bytes: u64,
+) -> Result<(), SymbolError> {
+    if declared as u64 > stream_bytes / 4 {
+        return Err(SymbolError::format(
+            path,
+            format!("{what} header declares {declared} records in a {stream_bytes}-byte stream"),
+        ));
+    }
+    Ok(())
+}
+
+/// Проверки потоков TPI и IPI до разбора `pdb-addr2line` (размер потока —
+/// по счётчику прочитанного, без обхода записей TPI):
+///
+/// * число записей в заголовке помещается в поток ([`check_item_count`]);
+/// * области функций IPI без циклов: `pdb-addr2line` печатает имя
+///   встроенной функции рекурсией по `scope` без защиты от циклов —
+///   испорченный PDB с циклом областей переполнил бы стек (это не
+///   паника — процесс падает, `catch_unwind` не спасает). Цикл или
+///   слишком длинная цепочка — файл испорчен. Разбираются только записи
+///   `LF_FUNC_ID`; у настоящих PDB область функции — строка, звеньев
+///   «функция → функция» нет, и проверка цепочек пуста.
+fn check_type_streams(path: &Path, pdb: &mut Pdb, meter: &Meter) -> Result<(), SymbolError> {
     use pdb_addr2line::pdb::{FallibleIterator, IdData};
-    let ids = match pdb.id_information() {
-        Ok(ids) => ids,
+    const LF_FUNC_ID: u16 = 0x1601;
+    let before = meter.bytes();
+    if let Ok(types) = pdb.type_information() {
+        check_item_count(path, "TPI", types.len(), meter.bytes() - before)?;
+    }
+    let before = meter.bytes();
+    let Ok(ids) = pdb.id_information() else {
         // Нет потока IPI — нет и встроенных имён из него.
-        Err(_) => return Ok(()),
+        return Ok(());
     };
-    let mut scope_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    check_item_count(path, "IPI", ids.len(), meter.bytes() - before)?;
+    // Функции (индекс) и их области.
+    let mut funcs: HashSet<u32> = HashSet::new();
+    let mut edges: Vec<(u32, u32)> = Vec::new();
     let mut iter = ids.iter();
     loop {
         let item = match iter.next() {
@@ -487,14 +523,22 @@ fn check_id_scopes(path: &Path, pdb: &mut Pdb) -> Result<(), SymbolError> {
             Ok(None) => break,
             Err(e) => return Err(SymbolError::format(path, e)),
         };
+        if item.len() < 2 || item.raw_kind() != LF_FUNC_ID {
+            continue;
+        }
+        funcs.insert(item.index().0);
         if let Ok(IdData::Function(f)) = item.parse()
             && let Some(scope) = f.scope
         {
-            scope_of.insert(item.index().0, scope.0);
+            edges.push((item.index().0, scope.0));
         }
     }
-    // Цепочки: только звенья «функция → функция» (область-строка —
-    // конец). Проверенные узлы запоминаются: всё за O(n).
+    // Звенья «функция → функция»: только они продолжают рекурсию.
+    let scope_of: std::collections::HashMap<u32, u32> = edges
+        .into_iter()
+        .filter(|(_, scope)| funcs.contains(scope))
+        .collect();
+    // Проверенные узлы запоминаются: всё за O(n).
     let mut ok: HashSet<u32> = HashSet::new();
     for &start in scope_of.keys() {
         let mut chain = Vec::new();
@@ -517,8 +561,8 @@ fn check_id_scopes(path: &Path, pdb: &mut Pdb) -> Result<(), SymbolError> {
     Ok(())
 }
 
-fn pdb_cell(path: &Path, mut pdb: Pdb) -> Result<PdbCell, SymbolError> {
-    check_id_scopes(path, &mut pdb)?;
+fn pdb_cell(path: &Path, mut pdb: Pdb, meter: &Meter) -> Result<PdbCell, SymbolError> {
+    check_type_streams(path, &mut pdb, meter)?;
     let data = ContextPdbData::try_from_pdb(pdb).map_err(|e| SymbolError::format(path, e))?;
     // Имена без списка аргументов (как у DWARF и в Tracy).
     let flags = TypeFormatterFlags::default() | TypeFormatterFlags::NO_ARGUMENTS;

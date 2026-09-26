@@ -33,8 +33,13 @@ pub fn demangle(name: &str) -> Cow<'_, str> {
             return Cow::Owned(d);
         }
     }
-    if name.contains('$') {
-        return Cow::Owned(msvc_rust(name));
+    // MSVC-вид (`$`-имена rustc) и обобщённые имена PDB (`Vec<u8,Global> >`
+    // → `Vec<u8, Global>`); не разобралось — как есть.
+    if name.contains('$') || name.contains('<') {
+        let d = msvc_rust(name);
+        if d != name {
+            return Cow::Owned(d);
+        }
     }
     Cow::Borrowed(name)
 }
@@ -264,5 +269,17 @@ mod tests {
         assert_eq!(demangle("app::impl$2::f<oops"), "app::{impl#2}::f<oops");
         // `$` не из rustc — как есть (кроме номеров).
         assert_eq!(demangle("__imp_$weird"), "__imp_$weird");
+        // Обобщённые имена без `$` (C++ и Rust из PDB) — пробелы `> >`, `,`.
+        assert_eq!(
+            demangle("std::vector<int,std::allocator<int> >::push_back"),
+            "std::vector<int, std::allocator<int>>::push_back"
+        );
+        for same in [
+            "std::operator<<<char>",
+            "ns::<lambda_1>::operator()",
+            "`anonymous namespace'::f<int>",
+        ] {
+            assert_eq!(demangle(same), same);
+        }
     }
 }

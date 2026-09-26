@@ -96,6 +96,32 @@ fn leak_stack_is_symbolized_in_info_and_stats() {
         .expect("строка symbols");
     assert!(sym_line.contains(" (pdb)"), "{sym_line}");
 
+    // Служебные кадры профайлера в стеках не показываются (`prof-alloc`
+    // и так пропускает кадры аллокатора при захвате — срез ничего не
+    // портит); `--all-frames` — всё как записано.
+    for (flag, hidden) in [(None, true), (Some("--all-frames"), false)] {
+        let mut args = vec!["info", file, "--json", "--symbols"];
+        args.extend(flag);
+        let v: Value = serde_json::from_str(&prof(&args)).unwrap();
+        for g in v["memory"]["leaks"].as_array().unwrap() {
+            let Some(frames) = g["symbolized"].as_array() else {
+                continue;
+            };
+            let first = frames.first().and_then(|f| f["function"].as_str());
+            if hidden {
+                assert!(
+                    first.is_none_or(|f| !f.starts_with("prof_") && !f.starts_with("<prof_")),
+                    "служебный кадр первым: {first:?}"
+                );
+            }
+        }
+        let text = prof(&[&args[..2], &args[3..]].concat());
+        assert!(
+            text.contains("symbols::leak_for_cli (symbols.rs:"),
+            "{flag:?}: {text}"
+        );
+    }
+
     let stats = prof(&["stats", file, "--symbols", "--top", "50"]);
     assert!(
         stats.contains("symbols::leak_for_cli (symbols.rs:"),

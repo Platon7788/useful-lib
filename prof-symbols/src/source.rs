@@ -41,6 +41,11 @@ impl Meter {
         }
     }
 
+    /// Прочитано байт модулем (всего).
+    pub(crate) fn bytes(&self) -> u64 {
+        self.module.load(Relaxed)
+    }
+
     /// Списать байты модуля с общего счётчика (модуль выгружен); повторно —
     /// ничего.
     pub(crate) fn detach(&self) {

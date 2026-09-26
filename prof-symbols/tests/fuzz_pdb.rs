@@ -72,45 +72,53 @@ fn rustc() -> PathBuf {
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
-        // Свой каталог на процесс: прогоны разных профилей идут
-        // параллельно. Старые (прерванные) каталоги — прочь.
+        // Подопытный собирается один раз и переиспользуется (каждая сборка
+        // даёт новый GUID и раскладку PDB — сид воспроизводит прогон только
+        // на том же PDB); сборка — под файловым замком (прогоны разных
+        // профилей идут параллельно). Копии для тестов — в каталоге
+        // процесса; старые (прерванные) каталоги — прочь.
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fuzz_pdb");
+        let build = root.join("build");
+        std::fs::create_dir_all(&build).unwrap();
         if let Ok(list) = std::fs::read_dir(&root) {
             for e in list.flatten() {
                 let old = e
                     .metadata()
                     .and_then(|m| m.modified())
                     .is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(86_400)));
-                if old {
+                if old && e.path() != build {
                     let _ = std::fs::remove_dir_all(e.path());
                 }
             }
         }
         let dir = root.join(std::process::id().to_string());
-        let build = dir.join("build");
-        std::fs::create_dir_all(&build).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/fuzzee.rs");
-        let out = std::process::Command::new(rustc())
-            .args([
-                "--edition",
-                "2021",
-                "--crate-name",
-                "fuzzee",
-                "-C",
-                "debuginfo=2",
-            ])
-            .args(["-C", "opt-level=1", "-C", "codegen-units=4", "-o"])
-            .arg(build.join("fuzzee.exe"))
-            .arg(&src)
-            .output()
-            .expect("rustc");
-        assert!(
-            out.status.success(),
-            "сборка подопытного: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let lock = std::fs::File::create(root.join("build.lock")).unwrap();
+        lock.lock().unwrap();
+        let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let fresh = match (modified(&build.join("fuzzee.pdb")), modified(&src)) {
+            (Some(built), Some(source)) => built >= source,
+            _ => false,
+        };
+        if !fresh {
+            let out = std::process::Command::new(rustc())
+                .args(["--edition", "2021", "--crate-name", "fuzzee"])
+                .args(["-C", "debuginfo=2", "-C", "opt-level=1"])
+                .args(["-C", "codegen-units=4", "-o"])
+                .arg(build.join("fuzzee.exe"))
+                .arg(&src)
+                .output()
+                .expect("rustc");
+            assert!(
+                out.status.success(),
+                "сборка подопытного: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
         let exe = std::fs::read(build.join("fuzzee.exe")).unwrap();
         let pdb = std::fs::read(build.join("fuzzee.pdb")).unwrap();
+        drop(lock);
         let pe = PeFile64::parse(&*exe).unwrap();
         let image_size = u64::from(pe.nt_headers().optional_header().size_of_image());
         let base = pe.relative_address_base();
@@ -291,6 +299,7 @@ fn mutated_pdbs_never_panic_hang_or_exhaust_memory() {
     };
     let seed = env("FUZZ_SEED").unwrap_or(SEED);
     let iterations = env("FUZZ_ITERS").unwrap_or(ITERATIONS);
+    let max_alloc = env("FUZZ_MAX_ALLOC").map_or(MAX_ITER_ALLOC, |v| v as usize);
     let mut rng = Rng(seed);
     let mut out = Outcomes::default();
     let started = Instant::now();
@@ -304,7 +313,6 @@ fn mutated_pdbs_never_panic_hang_or_exhaust_memory() {
             &bytes,
         )
         .unwrap();
-        drop(bytes);
         let region = Region::new(GLOBAL);
         let m = module.clone();
         let p = probes.clone();
@@ -335,8 +343,13 @@ fn mutated_pdbs_never_panic_hang_or_exhaust_memory() {
             });
         let alloc = region.change().bytes_allocated;
         out.max_alloc = out.max_alloc.max(alloc);
+        if alloc > max_alloc {
+            // Мутант — для разбора (тот же PDB подопытного воспроизводит).
+            let _ = std::fs::write(f.dir.join(format!("overalloc-{iter}.pdb")), &bytes);
+        }
+        drop(bytes);
         assert!(
-            alloc <= MAX_ITER_ALLOC,
+            alloc <= max_alloc,
             "итерация {iter} (сид {seed:#x}): выделено {alloc} байт"
         );
         out.panics_caught += panics;
@@ -506,6 +519,24 @@ fn huge_declared_msf_sizes_are_rejected_without_allocating() {
         }
     }
     cases.push(("потоки по 2 ГиБ", v));
+    // Заголовки TPI/IPI (версия 20040203, размер заголовка 56, первый
+    // индекс 0x1000): последний индекс — 2^31 (pdb2 выделял таблицу
+    // позиций под объявленное число записей).
+    let sig: Vec<u8> = [20_040_203u32, 56, 0x1000]
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    let mut v = f.pdb.clone();
+    let mut headers = 0;
+    let mut from = 0;
+    while let Some(at) = v[from..].windows(sig.len()).position(|w| w == &sig[..]) {
+        let at = from + at;
+        v[at + 12..at + 16].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        headers += 1;
+        from = at + sig.len();
+    }
+    assert!(headers >= 1, "заголовки TPI/IPI не найдены");
+    cases.push(("TPI/IPI: 2^31 записей", v));
     for (what, bytes) in cases {
         let m = place("msf", &bytes);
         let region = Region::new(GLOBAL);
@@ -513,6 +544,9 @@ fn huge_declared_msf_sizes_are_rejected_without_allocating() {
         let r = sym.resolve(&m, BASE + f.probes[0]);
         let alloc = region.change().bytes_allocated;
         assert!(r.is_err(), "{what}: {r:?}");
+        if what.starts_with("TPI") {
+            assert!(format!("{r:?}").contains("declares"), "{what}: {r:?}");
+        }
         assert!(alloc < 64 << 20, "{what}: выделено {alloc} байт");
     }
 }
@@ -651,4 +685,30 @@ fn dropping_the_service_during_a_cold_load_of_a_big_pdb_is_fast() {
         let took = t.elapsed();
         assert!(took < Duration::from_millis(50), "Drop: {took:?}");
     }
+}
+
+/// Разбор одного мутанта: `FUZZ_REPLAY=путь.pdb cargo test … replay --
+/// --ignored` (подопытный — тот же собранный, см. `fixture`).
+#[test]
+#[ignore = "инструмент: FUZZ_REPLAY=путь к PDB"]
+fn replay() {
+    let _s = serial();
+    let Some(path) = std::env::var_os("FUZZ_REPLAY") else {
+        return;
+    };
+    let f = fixture();
+    let m = place("replay", &std::fs::read(path).unwrap());
+    let region = Region::new(GLOBAL);
+    let sym = Symbolizer::new(config());
+    let ok = f
+        .probes
+        .iter()
+        .filter(|o| sym.resolve(&m, BASE + *o).is_ok())
+        .count();
+    eprintln!(
+        "replay: {ok} из {}, выделено {} байт, {:?}",
+        f.probes.len(),
+        region.change().bytes_allocated,
+        sym.modules().pop().map(|s| s.state)
+    );
 }
