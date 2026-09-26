@@ -11,24 +11,46 @@
 //!
 //! 1. при разборе блока событие получает поток и **колсайт самой
 //!    внутренней открытой зоны** этого потока («дельта по зоне») и
-//!    копится в партии;
-//! 2. в конце партии (слива; у файла — всего файла) партия сортируется по
-//!    времени и применяется: живое множество, события истории, ряды,
-//!    агрегаты.
+//!    откладывается;
+//! 2. на сливе (`MemTrack::flush`) отложенные события сортируются по
+//!    времени, и применяются те, что старше **водяного знака**:
+//!    живое множество, события истории, ряды, агрегаты. Остальные ждут.
 //!
-//! Между партиями порядок почти всегда уже верный; запоздавшее событие
-//! (поток вытеснен между чтением часов и публикацией) вставляется по
-//! месту, а сопоставление адресов устойчиво к порядку: освобождение без
-//! выделения ждёт его («сирота») до рубежа, после которого все потоки
-//! заведомо слиты; повторное выделение живого адреса держит обе версии до
-//! рубежа (освобождение старой могло запоздать) — дальше старая считается
-//! освобождённой в момент новой (её освобождение потеряно).
+//! Водяной знак задаёт [`super::Capture`]: после целого слива продюсера
+//! (все кольца слиты на один момент; файл — весь) — всё; при приёме
+//! частями (транспорт дробит сливы на пакеты, [`super::Capture::ingest_block`])
+//! — наименьший «последний момент» потоков, писавших за последние
+//! [`super::Capture::settle_ns`] (события раньше него от них уже пришли:
+//! блоки потока идут по порядку), но не ниже «конец истории −
+//! `settle_ns`» — молчащий поток знак не держит. Так события приходят
+//! почти по времени, и приём частями стоит столько же, сколько целыми
+//! сливами.
+//!
+//! Запоздавшие всё же события (поток вытеснен между чтением часов и
+//! публикацией, молчавший поток) и потерянные освобождения сливаются с
+//! историей **одним проходом на слив**: хвост истории после начала партии
+//! срезается и сливается с партией, ряды пересчитываются один раз — не
+//! вставками по месту. Сопоставление адресов устойчиво к порядку:
+//! освобождение без выделения ждёт его («сирота») до **рубежа**, после
+//! которого все потоки заведомо слиты; повторное выделение живого адреса
+//! держит обе версии до рубежа (освобождение старой могло запоздать) —
+//! дальше старая считается освобождённой в момент новой (её освобождение
+//! потеряно). Рубеж движется целыми сливами (конец истории два целых
+//! слива назад), наименьшим «последним моментом» всех потоков и не ниже
+//! «конец истории − `settle_ns`» — не пакетами.
+//!
+//! Потеря событий потока (разрыв `seq`, переполнение кольца) —
+//! `Op::Loss`: живые блоки потока, выделенные до потери, — «судьба
+//! неизвестна из-за потерь» ([`MemTrack::lost`], не утечки и не живая
+//! память), освобождения без выделения в этом потоке после потери —
+//! `lost_frees`, а не `unknown_frees`.
 //!
 //! # Снимок
 //!
 //! Живое множество — слоты в кусочном хранилище с индексом только для
 //! приёма ([`super::liveset`]), события и точки рядов — кусочные
-//! хранилища, агрегаты и ряды — ячейки «своё / общее»: снимок истории
+//! хранилища, агрегаты, ряды и состояние приёма (отложенные события,
+//! сироты, повторы, потери) — ячейки «своё / общее»: снимок истории
 //! `O(1)`, как у остального [`super::Capture`].
 
 use std::sync::Arc;
@@ -79,6 +101,11 @@ pub mod mem_flags {
     pub const MISSED: u8 = 2;
     /// Блок ручного пула: адресное пространство — сам пул, а не куча.
     pub const OWN_SPACE: u8 = 4;
+    /// Освобождение блока «судьба неизвестна из-за потерь»: поток
+    /// выделения терял события после выделения (транспорт, переполнение
+    /// кольца) — блок уже не в живой памяти пула, освобождение её не
+    /// уменьшает.
+    pub const LOST: u8 = 8;
 }
 
 /// Событие памяти истории (по времени). У освобождения — сведения о
@@ -337,9 +364,13 @@ pub struct MemIntegrity {
     /// Выделений, чьё освобождение потеряно: адрес выделен снова, блок
     /// считается освобождённым в момент нового выделения.
     pub missed_frees: u64,
-    /// Событий, пришедших позже уже принятых более поздних (вставлены по
-    /// месту).
+    /// Событий, пришедших позже уже принятых более поздних (влиты в
+    /// историю слиянием).
     pub late_events: u64,
+    /// Освобождений без выделения в потоке, терявшем события (разрыв
+    /// `seq` блоков, переполнение кольца): выделение, вероятно, потеряно —
+    /// не в `unknown_frees`.
+    pub lost_frees: u64,
 }
 
 /// Модуль образа процесса (`DefModule`): для «модуль + смещение» адресов
@@ -472,26 +503,66 @@ impl SeriesData {
         }
     }
 
-    /// Точку `(t, прирост delta)` — в конец или по месту (запоздавшее
-    /// событие: значения после неё сдвигаются, пирамида пересчитывается
-    /// с её блока).
-    fn add(&mut self, t: u64, delta: i64) {
-        let at = match self.points.last() {
-            Some(&(last, _)) if t < last => self.points.view().partition_point(|p| p.0 <= t),
-            _ => self.points.len(),
-        };
-        let v = self.value_before(at).saturating_add_signed(delta);
-        if at == self.points.len() {
-            let abs = self.first_abs + at as u64;
-            self.points.push((t, v));
-            self.extend_levels(abs, Agg::point(t, v));
+    /// Точка `(t, v)` в конец (с пирамидой).
+    #[inline]
+    fn push_point(&mut self, t: u64, v: u64) {
+        let abs = self.first_abs + self.points.len() as u64;
+        self.points.push((t, v));
+        self.extend_levels(abs, Agg::point(t, v));
+    }
+
+    /// Приросты партии `(t, delta)` (ненулевые; `d` опустошается): по
+    /// времени в конец — или, если партия начинается раньше последней
+    /// точки (запоздавшие события), **одним проходом**: хвост точек после
+    /// начала партии срезается, переводится в приросты, сливается с
+    /// партией (при равном времени — сначала прежние) и дописывается
+    /// заново; пирамида пересчитывается один раз с места среза.
+    /// `O(партия + хвост)`, а не `O(партия × хвост)` вставками по месту.
+    fn add_batch(&mut self, d: &mut Vec<(u64, i64)>) {
+        if d.is_empty() {
             return;
         }
-        self.points.insert(at, (t, v));
-        self.points.update_while(at + 1, |_, &(pt, pv)| {
-            Some((pt, pv.saturating_add_signed(delta)))
-        });
-        self.rebuild_from(self.first_abs + at as u64);
+        // Устойчиво: приросты одного момента — в порядке применения.
+        d.sort_by_key(|x| x.0);
+        let first = d[0].0;
+        match self.points.last() {
+            Some(&(last, _)) if first < last => {
+                let cut = self.points.view().partition_point(|p| p.0 <= first);
+                let base = self.value_before(cut);
+                let mut prev = base;
+                let tail: Vec<(u64, i64)> = self
+                    .points
+                    .view()
+                    .tail(cut)
+                    .iter()
+                    .map(|&(t, v)| {
+                        let delta = i64::try_from(i128::from(v) - i128::from(prev))
+                            .unwrap_or(if v > prev { i64::MAX } else { i64::MIN });
+                        prev = v;
+                        (t, delta)
+                    })
+                    .collect();
+                self.points.truncate(cut);
+                self.rebuild_from(self.first_abs + cut as u64);
+                let mut v = base;
+                merge_by(
+                    tail,
+                    d.drain(..),
+                    |x| x.0,
+                    |(t, delta)| {
+                        v = v.saturating_add_signed(delta);
+                        self.push_point(t, v);
+                    },
+                );
+            }
+            _ => {
+                let mut v = self.points.last().map_or(self.base, |p| p.1);
+                for (t, delta) in d.drain(..) {
+                    v = v.saturating_add_signed(delta);
+                    self.push_point(t, v);
+                }
+            }
+        }
     }
 
     /// Учесть новую последнюю точку `abs` во всех уровнях.
@@ -814,9 +885,16 @@ impl MemSeries {
         }
     }
 
+    #[cfg(test)]
     fn add(&mut self, t: u64, delta: i64) {
-        if delta != 0 {
-            self.data_mut().add(t, delta);
+        self.add_batch(&mut vec![(t, delta)]);
+    }
+
+    /// Приросты партии (см. [`SeriesData::add_batch`]); `d` опустошается.
+    fn add_batch(&mut self, d: &mut Vec<(u64, i64)>) {
+        d.retain(|x| x.1 != 0);
+        if !d.is_empty() {
+            self.data_mut().add_batch(d);
         }
     }
 
@@ -842,6 +920,10 @@ pub struct PoolTrack {
     live_bytes: u64,
     uncertain_count: u64,
     uncertain_bytes: u64,
+    lost_count: u64,
+    lost_bytes: u64,
+    /// Приросты ряда партии приёма (между сливами пусто).
+    delta: Vec<(u64, i64)>,
 }
 
 impl PoolTrack {
@@ -875,6 +957,47 @@ impl PoolTrack {
     pub const fn uncertain(&self) -> (u64, u64) {
         (self.uncertain_count, self.uncertain_bytes)
     }
+
+    /// Живых выделений «судьба неизвестна из-за потерь» (поток выделения
+    /// терял события после выделения — освобождение могло потеряться): не
+    /// утечки и не в живой памяти пула. `(штук, байт)`.
+    #[must_use]
+    pub const fn lost(&self) -> (u64, u64) {
+        (self.lost_count, self.lost_bytes)
+    }
+}
+
+/// Судьба живого блока — в каких счётчиках пула он учтён.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Fate {
+    /// Известна: живая память пула и ряды.
+    Known,
+    /// Выделен до перезапуска учёта.
+    Uncertain,
+    /// Поток выделения терял события после выделения.
+    Lost,
+}
+
+/// Слить два отсортированных по `key` ряда в `f` (при равном ключе —
+/// сначала из `a`).
+fn merge_by<T>(
+    a: impl IntoIterator<Item = T>,
+    b: impl IntoIterator<Item = T>,
+    key: impl Fn(&T) -> u64,
+    mut f: impl FnMut(T),
+) {
+    let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
+    loop {
+        let from_a = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) => key(x) <= key(y),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if let Some(v) = if from_a { a.next() } else { b.next() } {
+            f(v);
+        }
+    }
 }
 
 // ── Трек памяти ─────────────────────────────────────────────────────────
@@ -894,6 +1017,9 @@ enum Op {
     Free { ptr: u64, space: u32, realloc: bool },
     /// Перезапуск учёта (`MemSampleMark`).
     Epoch { sample_bytes: u64 },
+    /// Поток потерял события в `(lo, момент]` (разрыв `seq` блоков,
+    /// переполнение кольца).
+    Loss { lo: u64 },
 }
 
 /// Событие партии: момент, поток, колсайт зоны, операция.
@@ -926,6 +1052,8 @@ pub struct MemTrack {
     pool_of: FastMap<u32, usize>,
     /// Ряд занятой памяти всех пулов.
     total: MemSeries,
+    /// Приросты общего ряда партии (между сливами пусто).
+    total_delta: Vec<(u64, i64)>,
     /// Агрегаты хранимой истории по колсайтам зон.
     callsites: CowCell<FastMap<u32, CallsiteMem>>,
     totals: MemTotals,
@@ -941,13 +1069,21 @@ pub struct MemTrack {
     /// Были ли события с весом ≠ размеру (семплинг).
     weighted: bool,
     integrity: MemIntegrity,
-    /// Партия приёма (см. модуль).
-    pending: Vec<Pending>,
+    /// Отложенные события: не старше водяного знака приёма (см. модуль),
+    /// по времени после каждого слива. Общие со снимками: снимок `O(1)`.
+    pending: CowCell<Vec<Pending>>,
+    /// Партия в работе (между сливами пуста; буфер переиспользуется).
+    batch: Vec<Pending>,
+    /// События партии до слияния с историей (между сливами пусто).
+    out: Vec<MemEvent>,
     /// Освобождения без выделения — до рубежа.
-    orphans: FastMap<(u32, u64), Vec<Orphan>>,
+    orphans: CowCell<FastMap<(u32, u64), Vec<Orphan>>>,
     /// Повторные выделения живых адресов — разрешаются на рубеже:
     /// `(пространство, адрес, момент)`.
-    dups: Vec<(u32, u64, u64)>,
+    dups: CowCell<Vec<(u32, u64, u64)>>,
+    /// Потери событий потоков: поток → `(начало первой, конец последней)`,
+    /// нс.
+    losses: CowCell<FastMap<u32, (u64, u64)>>,
     /// Загрузка файла: партия — весь файл, порядок после сортировки
     /// окончателен (сирот и повторов нет).
     bulk: bool,
@@ -981,7 +1117,7 @@ impl MemTrack {
     }
 
     /// Живые выделения (в том числе «неизвестной судьбы» —
-    /// [`MemTrack::is_uncertain`]), в произвольном порядке.
+    /// [`MemTrack::is_fate_unknown`]), в произвольном порядке.
     pub fn live(&self) -> impl Iterator<Item = &LiveAlloc> {
         self.live.iter()
     }
@@ -1005,6 +1141,22 @@ impl MemTrack {
         a.time_ns < self.last_epoch
     }
 
+    /// «Судьба неизвестна из-за потерь»: поток выделения терял события
+    /// (разрыв `seq` блоков, переполнение кольца) после выделения —
+    /// освобождение могло потеряться. Не утечка и не в живой памяти пула
+    /// ([`PoolTrack::lost`]).
+    #[must_use]
+    pub fn is_lost(&self, a: &LiveAlloc) -> bool {
+        self.fate(a.time_ns, a.thread) == Fate::Lost
+    }
+
+    /// Судьба неизвестна (до перезапуска учёта или из-за потерь): не
+    /// утечка и не в живой памяти пула.
+    #[must_use]
+    pub fn is_fate_unknown(&self, a: &LiveAlloc) -> bool {
+        self.fate(a.time_ns, a.thread) != Fate::Known
+    }
+
     /// Живых байт известной судьбы (все пулы).
     #[must_use]
     pub fn live_bytes(&self) -> u64 {
@@ -1017,12 +1169,27 @@ impl MemTrack {
         self.pools.iter().map(|p| p.live_count).sum()
     }
 
-    /// Живых «неизвестной судьбы»: `(штук, байт)`.
+    /// Живых «неизвестной судьбы» (до перезапуска учёта): `(штук, байт)`.
     #[must_use]
     pub fn uncertain(&self) -> (u64, u64) {
         self.pools.iter().fold((0, 0), |acc, p| {
             (acc.0 + p.uncertain_count, acc.1 + p.uncertain_bytes)
         })
+    }
+
+    /// Живых «судьба неизвестна из-за потерь» ([`MemTrack::is_lost`]):
+    /// `(штук, байт)`.
+    #[must_use]
+    pub fn lost(&self) -> (u64, u64) {
+        self.pools.iter().fold((0, 0), |acc, p| {
+            (acc.0 + p.lost_count, acc.1 + p.lost_bytes)
+        })
+    }
+
+    /// Потоки, терявшие события: `(поток, начало первой потери, конец
+    /// последней)`, нс, в произвольном порядке.
+    pub fn losses(&self) -> impl Iterator<Item = (u32, u64, u64)> + '_ {
+        self.losses.iter().map(|(&t, &(lo, hi))| (t, lo, hi))
     }
 
     /// Пулы (в порядке появления).
@@ -1135,10 +1302,27 @@ impl MemTrack {
         self.integrity
     }
 
+    /// Событий приёма, ещё не применённых (новее водяного знака: ждут
+    /// потоков, отстающих в доставке, см. модуль). Не видны ни в
+    /// событиях, ни в рядах, ни в живом множестве.
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
     // ── Приём ───────────────────────────────────────────────────────────
 
     pub(super) fn set_bulk(&mut self, bulk: bool) {
         self.bulk = bulk;
+    }
+
+    fn push(&mut self, time_ns: u64, thread: u32, callsite: LocationId, op: Op) {
+        self.pending.get_mut().push(Pending {
+            time_ns,
+            thread,
+            callsite,
+            op,
+        });
     }
 
     /// Выделение потока (или снимок живого из системного потока).
@@ -1151,17 +1335,17 @@ impl MemTrack {
         snapshot: bool,
     ) {
         self.weighted |= a.weight != a.size;
-        self.pending.push(Pending {
+        self.push(
             time_ns,
             thread,
             callsite,
-            op: Op::Alloc {
+            Op::Alloc {
                 a: *a,
                 realloc: false,
                 free_ns: time_ns,
                 snapshot,
             },
-        });
+        );
     }
 
     /// Освобождение.
@@ -1173,20 +1357,22 @@ impl MemTrack {
         ptr: u64,
         space: u32,
     ) {
-        self.pending.push(Pending {
+        self.push(
             time_ns,
             thread,
             callsite,
-            op: Op::Free {
+            Op::Free {
                 ptr,
                 space,
                 realloc: false,
             },
-        });
+        );
     }
 
     /// Перевыделение: освобождение прежнего в `free_ns`, выделение нового
-    /// в `time_ns`.
+    /// в `time_ns`. `old_ptr = 0` — прежнего блока нет (как
+    /// `realloc(NULL, n)`; так же сохранение `.prof` пишет перевыделение,
+    /// чей прежний блок неизвестен): только новый блок.
     pub(super) fn push_realloc(
         &mut self,
         time_ns: u64,
@@ -1196,21 +1382,23 @@ impl MemTrack {
         r: &ReallocRecord,
     ) {
         self.weighted |= r.weight != r.new_size;
-        self.pending.push(Pending {
-            time_ns: free_ns,
-            thread,
-            callsite,
-            op: Op::Free {
-                ptr: r.old_ptr,
-                space: r.space,
-                realloc: true,
-            },
-        });
-        self.pending.push(Pending {
+        if r.old_ptr != 0 {
+            self.push(
+                free_ns,
+                thread,
+                callsite,
+                Op::Free {
+                    ptr: r.old_ptr,
+                    space: r.space,
+                    realloc: true,
+                },
+            );
+        }
+        self.push(
             time_ns,
             thread,
             callsite,
-            op: Op::Alloc {
+            Op::Alloc {
                 a: AllocRecord {
                     ptr: r.new_ptr,
                     size: r.new_size,
@@ -1226,17 +1414,20 @@ impl MemTrack {
                 free_ns,
                 snapshot: false,
             },
-        });
+        );
     }
 
     /// Перезапуск учёта в `time_ns`.
     pub(super) fn push_epoch(&mut self, time_ns: u64, sample_bytes: u64) {
-        self.pending.push(Pending {
-            time_ns,
-            thread: 0,
-            callsite: LocationId::NONE,
-            op: Op::Epoch { sample_bytes },
-        });
+        self.push(time_ns, 0, LocationId::NONE, Op::Epoch { sample_bytes });
+    }
+
+    /// Поток `thread` потерял события в `(lo, hi]` (разрыв `seq` блоков,
+    /// переполнение кольца): его живые блоки, выделенные до `hi`, —
+    /// «судьба неизвестна из-за потерь», его освобождения без выделения —
+    /// `lost_frees`, а не `unknown_frees`.
+    pub(super) fn push_loss(&mut self, thread: u32, lo: u64, hi: u64) {
+        self.push(hi.max(lo), thread, LocationId::NONE, Op::Loss { lo });
     }
 
     /// События памяти выброшены до `time_ns` (пауза живой истории):
@@ -1292,25 +1483,43 @@ impl MemTrack {
         self.stacks.push(frames);
     }
 
-    /// Применить партию (см. модуль). `frontier` — рубеж, до которого все
-    /// потоки заведомо слиты (сироты и повторы старше — окончательны).
-    pub(super) fn flush(&mut self, frontier: u64) {
+    /// Применить отложенные события не позже водяного знака `watermark`
+    /// (см. модуль; `u64::MAX` — все). `frontier` — рубеж, до которого все
+    /// потоки заведомо слиты (сироты и повторы старше — окончательны); не
+    /// выше водяного знака.
+    pub(super) fn flush(&mut self, watermark: u64, frontier: u64) {
         if let Some(t) = self.gap_until.take() {
-            self.pending.push(Pending {
-                time_ns: t,
-                thread: 0,
-                callsite: LocationId::NONE,
-                op: Op::Epoch {
-                    sample_bytes: self.sample_bytes,
-                },
-            });
+            let sample_bytes = self.sample_bytes;
+            self.push(t, 0, LocationId::NONE, Op::Epoch { sample_bytes });
         }
-        if self.pending.is_empty() && self.orphans.is_empty() && self.dups.is_empty() {
+        let watermark = if self.bulk { u64::MAX } else { watermark };
+        let ready = if self.pending.is_empty() {
+            0
+        } else {
+            let pending = self.pending.get_mut();
+            // Устойчиво: у одного потока порядок записей сохраняется.
+            // Отложенное уже по времени, новое — отрезками блоков потоков:
+            // сортировка слиянием отрезков, почти `O(n)`.
+            pending.sort_by_key(|p| p.time_ns);
+            // Не позже знака: события потока в его последний момент —
+            // тоже (раньше него ни от кого ничего не придёт).
+            pending.partition_point(|p| p.time_ns <= watermark)
+        };
+        if ready == 0 && self.orphans.is_empty() && self.dups.is_empty() {
             return;
         }
-        let mut batch = std::mem::take(&mut self.pending);
-        // Устойчиво: у одного потока порядок записей сохраняется.
-        batch.sort_by_key(|p| p.time_ns);
+        let mut batch = std::mem::take(&mut self.batch);
+        if ready > 0 {
+            let pending = self.pending.get_mut();
+            if ready == pending.len() {
+                std::mem::swap(&mut batch, pending);
+            } else {
+                batch.extend(pending.drain(..ready));
+            }
+        }
+        // Потери партии — одним проходом по живым в конце (не на каждую:
+        // при переполнении кольца они идут почти с каждым блоком).
+        let mut lost: Vec<(u32, u64, u64)> = Vec::new();
         for p in &batch {
             match p.op {
                 Op::Alloc {
@@ -1325,12 +1534,21 @@ impl MemTrack {
                     realloc,
                 } => self.apply_free(p, ptr, space, realloc),
                 Op::Epoch { sample_bytes } => self.apply_epoch(p.time_ns, sample_bytes),
+                Op::Loss { lo } => lost.push((p.thread, lo, p.time_ns)),
             }
         }
         batch.clear();
-        self.pending = batch;
-        let frontier = if self.bulk { u64::MAX } else { frontier };
+        self.batch = batch;
+        if !lost.is_empty() {
+            self.apply_losses(&lost);
+        }
+        let frontier = if self.bulk {
+            u64::MAX
+        } else {
+            frontier.min(watermark)
+        };
         self.settle(frontier);
+        self.merge();
     }
 
     fn pool_index(&mut self, id: u32) -> usize {
@@ -1338,9 +1556,11 @@ impl MemTrack {
             return i;
         }
         // Второй пул: общий ряд начинается с ряда первого (пока пул один,
-        // общий ряд — его ряд, отдельно не ведётся).
+        // общий ряд — его ряд, отдельно не ведётся), с его приростами
+        // этой партии.
         if let [only] = self.pools.as_slice() {
             self.total = only.series.clone();
+            self.total_delta.clone_from(&only.delta);
         }
         self.pools.push(PoolTrack {
             id,
@@ -1351,19 +1571,21 @@ impl MemTrack {
         i
     }
 
-    /// Событие — в историю (по месту, если запоздало) и в агрегаты.
-    fn insert_event(&mut self, e: MemEvent) {
-        match self.events.last() {
-            Some(last) if e.time_ns < last.time_ns => {
-                self.integrity.late_events += 1;
-                let at = self
-                    .events
-                    .view()
-                    .partition_point(|x| x.time_ns <= e.time_ns);
-                self.events.insert(at, e);
-            }
-            _ => self.events.push(e),
+    /// Судьба блока, выделенного потоком `thread` в `t`.
+    #[inline]
+    fn fate(&self, t: u64, thread: u32) -> Fate {
+        if t < self.last_epoch {
+            Fate::Uncertain
+        } else if !self.losses.is_empty() && self.losses.get(&thread).is_some_and(|l| t < l.1) {
+            Fate::Lost
+        } else {
+            Fate::Known
         }
+    }
+
+    /// Событие — в партию (с историей сливается в конце слива) и в
+    /// агрегаты.
+    fn insert_event(&mut self, e: MemEvent) {
         self.totals.add(&e);
         if e.is_alloc() {
             self.sizes.add(e.size, e.bytes);
@@ -1373,22 +1595,34 @@ impl MemTrack {
             .entry(e.callsite.raw())
             .or_default()
             .add(&e);
+        self.out.push(e);
     }
 
-    /// Живая память пула `pool` и общий ряд: `delta` байт в `t`.
-    fn account(&mut self, pool: u32, t: u64, count: i64, bytes: i64, uncertain: bool) {
+    /// Счётчики пула `pool` (и прирост рядов для известной судьбы):
+    /// `count` блоков, `bytes` байт в `t`.
+    fn account(&mut self, pool: u32, t: u64, count: i64, bytes: i64, fate: Fate) {
         let i = self.pool_index(pool);
+        let several = self.pools.len() > 1;
         let p = &mut self.pools[i];
-        if uncertain {
-            p.uncertain_count = p.uncertain_count.saturating_add_signed(count);
-            p.uncertain_bytes = p.uncertain_bytes.saturating_add_signed(bytes);
-            return;
-        }
-        p.live_count = p.live_count.saturating_add_signed(count);
-        p.live_bytes = p.live_bytes.saturating_add_signed(bytes);
-        p.series.add(t, bytes);
-        if self.pools.len() > 1 {
-            self.total.add(t, bytes);
+        match fate {
+            Fate::Uncertain => {
+                p.uncertain_count = p.uncertain_count.saturating_add_signed(count);
+                p.uncertain_bytes = p.uncertain_bytes.saturating_add_signed(bytes);
+            }
+            Fate::Lost => {
+                p.lost_count = p.lost_count.saturating_add_signed(count);
+                p.lost_bytes = p.lost_bytes.saturating_add_signed(bytes);
+            }
+            Fate::Known => {
+                p.live_count = p.live_count.saturating_add_signed(count);
+                p.live_bytes = p.live_bytes.saturating_add_signed(bytes);
+                if bytes != 0 {
+                    p.delta.push((t, bytes));
+                    if several {
+                        self.total_delta.push((t, bytes));
+                    }
+                }
+            }
         }
     }
 
@@ -1424,34 +1658,8 @@ impl MemTrack {
                 0
             },
         };
-        let uncertain = p.time_ns < self.last_epoch;
-        // Освобождение этого блока уже пришло (другой поток слит раньше).
-        if !snapshot && let Some(o) = self.take_orphan(a.space, a.ptr, p.time_ns) {
-            self.insert_event(event);
-            self.account(a.pool, p.time_ns, 1, bytes, uncertain);
-            self.free_event(
-                &LiveAlloc {
-                    ptr: a.ptr,
-                    space: a.space,
-                    time_ns: p.time_ns,
-                    size: a.size,
-                    bytes: a.weight,
-                    thread: p.thread,
-                    callsite: p.callsite,
-                    stack: a.callstack,
-                    pool: a.pool,
-                },
-                o.time_ns,
-                o.thread,
-                o.callsite,
-                o.realloc,
-                0,
-            );
-            return;
-        }
-        // Адрес уже жив (версия не новее этой): его освобождение потеряно —
-        // или ещё не пришло.
-        let dup = self.live.insert(LiveAlloc {
+        let fate = self.fate(p.time_ns, p.thread);
+        let block = LiveAlloc {
             ptr: a.ptr,
             space: a.space,
             time_ns: p.time_ns,
@@ -1461,18 +1669,28 @@ impl MemTrack {
             callsite: p.callsite,
             stack: a.callstack,
             pool: a.pool,
-        });
+        };
+        // Освобождение этого блока уже пришло (другой поток слит раньше).
+        if !snapshot && let Some(o) = self.take_orphan(a.space, a.ptr, p.time_ns) {
+            self.insert_event(event);
+            self.account(a.pool, p.time_ns, 1, bytes, fate);
+            self.free_event(&block, o.time_ns, o.thread, o.callsite, o.realloc, 0);
+            return;
+        }
+        // Адрес уже жив (версия не новее этой): его освобождение потеряно —
+        // или ещё не пришло.
+        let dup = self.live.insert(block);
         if dup {
             if self.bulk {
                 self.miss_older(a.space, a.ptr, p.time_ns);
             } else {
-                self.dups.push((a.space, a.ptr, p.time_ns));
+                self.dups.get_mut().push((a.space, a.ptr, p.time_ns));
             }
         }
         if !snapshot {
             self.insert_event(event);
         }
-        self.account(a.pool, p.time_ns, 1, bytes, uncertain);
+        self.account(a.pool, p.time_ns, 1, bytes, fate);
     }
 
     fn apply_free(&mut self, p: &Pending, ptr: u64, space: u32, realloc: bool) {
@@ -1483,12 +1701,17 @@ impl MemTrack {
         match removed {
             Some(a) => self.free_event(&a, t, p.thread, p.callsite, realloc, 0),
             None if self.bulk => self.integrity.unknown_frees += 1,
-            None => self.orphans.entry((space, ptr)).or_default().push(Orphan {
-                time_ns: t,
-                thread: p.thread,
-                callsite: p.callsite,
-                realloc,
-            }),
+            None => self
+                .orphans
+                .get_mut()
+                .entry((space, ptr))
+                .or_default()
+                .push(Orphan {
+                    time_ns: t,
+                    thread: p.thread,
+                    callsite: p.callsite,
+                    realloc,
+                }),
         }
     }
 
@@ -1502,7 +1725,7 @@ impl MemTrack {
         realloc: bool,
         flags: u8,
     ) {
-        let uncertain = a.time_ns < self.last_epoch;
+        let fate = self.fate(a.time_ns, a.thread);
         self.insert_event(MemEvent {
             time_ns: t,
             ptr: a.ptr,
@@ -1520,7 +1743,11 @@ impl MemTrack {
                 MemEventKind::Free
             },
             flags: flags
-                | if uncertain { mem_flags::UNCERTAIN } else { 0 }
+                | match fate {
+                    Fate::Known => 0,
+                    Fate::Uncertain => mem_flags::UNCERTAIN,
+                    Fate::Lost => mem_flags::LOST,
+                }
                 | if a.space != 0 {
                     mem_flags::OWN_SPACE
                 } else {
@@ -1528,7 +1755,7 @@ impl MemTrack {
                 },
         });
         let bytes = i64::try_from(a.bytes).unwrap_or(i64::MAX);
-        self.account(a.pool, t, -1, -bytes, uncertain);
+        self.account(a.pool, t, -1, -bytes, fate);
     }
 
     /// Самое раннее освобождение-сирота адреса не раньше `t`.
@@ -1536,15 +1763,20 @@ impl MemTrack {
         if self.orphans.is_empty() {
             return None;
         }
-        let list = self.orphans.get_mut(&(space, ptr))?;
-        let (i, _) = list
+        // Поиск — без записи: сирота общая со снимком копируется, только
+        // если нашлась пара.
+        let (i, _) = self
+            .orphans
+            .get(&(space, ptr))?
             .iter()
             .enumerate()
             .filter(|(_, o)| o.time_ns >= t)
             .min_by_key(|(_, o)| o.time_ns)?;
+        let orphans = self.orphans.get_mut();
+        let list = orphans.get_mut(&(space, ptr))?;
         let o = list.swap_remove(i);
         if list.is_empty() {
-            self.orphans.remove(&(space, ptr));
+            orphans.remove(&(space, ptr));
         }
         Some(o)
     }
@@ -1561,23 +1793,38 @@ impl MemTrack {
         }
     }
 
-    /// Рубеж: сироты старше — освобождения неизвестных адресов; повторы
-    /// старше — потерянные освобождения.
+    /// Рубеж: сироты старше — освобождения неизвестных адресов (у потока,
+    /// терявшего события раньше сироты, — `lost_frees`); повторы старше —
+    /// потерянные освобождения.
     fn settle(&mut self, frontier: u64) {
-        if !self.orphans.is_empty() {
-            let mut unknown = 0u64;
-            self.orphans.retain(|_, list| {
+        // Проверка без записи: сироты, общие со снимком, копируются, только
+        // если есть что списать.
+        if self
+            .orphans
+            .values()
+            .any(|l| l.iter().any(|o| o.time_ns < frontier))
+        {
+            let (mut unknown, mut lost) = (0u64, 0u64);
+            let losses = &self.losses;
+            self.orphans.get_mut().retain(|_, list| {
                 list.retain(|o| {
                     let keep = o.time_ns >= frontier;
-                    unknown += u64::from(!keep);
+                    if !keep {
+                        if losses.get(&o.thread).is_some_and(|l| l.0 < o.time_ns) {
+                            lost += 1;
+                        } else {
+                            unknown += 1;
+                        }
+                    }
                     keep
                 });
                 !list.is_empty()
             });
             self.integrity.unknown_frees += unknown;
+            self.integrity.lost_frees += lost;
         }
-        if !self.dups.is_empty() {
-            let mut dups = std::mem::take(&mut self.dups);
+        if self.dups.iter().any(|d| d.2 < frontier) {
+            let mut dups = std::mem::take(self.dups.get_mut());
             dups.retain(|&(space, ptr, t)| {
                 if t < frontier {
                     self.miss_older(space, ptr, t);
@@ -1586,8 +1833,43 @@ impl MemTrack {
                     true
                 }
             });
-            self.dups = dups;
+            *self.dups.get_mut() = dups;
         }
+    }
+
+    /// Слить события и приросты рядов партии с историей: по времени в
+    /// конец — или, если партия начинается раньше последнего события
+    /// (запоздавшие события, потерянные освобождения на рубеже), одним
+    /// проходом: хвост истории после начала партии срезается и сливается с
+    /// партией (`O(партия + хвост)`, без вставок по месту).
+    fn merge(&mut self) {
+        if !self.out.is_empty() {
+            let mut out = std::mem::take(&mut self.out);
+            // Устойчиво: события одного момента — в порядке применения.
+            out.sort_by_key(|e| e.time_ns);
+            match self.events.last().map(|e| e.time_ns) {
+                Some(last) if out[0].time_ns < last => {
+                    self.integrity.late_events += out.partition_point(|e| e.time_ns < last) as u64;
+                    let first = out[0].time_ns;
+                    let cut = self.events.view().partition_point(|x| x.time_ns <= first);
+                    let tail: Vec<MemEvent> =
+                        self.events.view().tail(cut).iter().copied().collect();
+                    self.events.truncate(cut);
+                    let events = &mut self.events;
+                    merge_by(tail, out.drain(..), |e| e.time_ns, |e| events.push(e));
+                }
+                _ => {
+                    for e in out.drain(..) {
+                        self.events.push(e);
+                    }
+                }
+            }
+            self.out = out;
+        }
+        for p in &mut self.pools {
+            p.series.add_batch(&mut p.delta);
+        }
+        self.total.add_batch(&mut self.total_delta);
     }
 
     /// Перезапуск учёта в `t`: живые до него — «неизвестной судьбы».
@@ -1597,24 +1879,65 @@ impl MemTrack {
         if !self.epochs.is_empty() && t <= prev {
             return;
         }
-        self.last_epoch = t;
-        Arc::make_mut(&mut self.epochs).push((t, sample_bytes));
-        // Живые, ставшие «неизвестной судьбы»: из живой памяти пулов.
-        let mut moved: FastMap<u32, (u64, u64)> = FastMap::default();
+        // Живые, ставшие «неизвестной судьбы»: из живой памяти пулов (или
+        // из «неизвестных из-за потерь»).
+        let mut moved: FastMap<(u32, bool), (u64, u64)> = FastMap::default();
         for a in self.live.iter() {
             if a.time_ns >= prev && a.time_ns < t {
-                let m = moved.entry(a.pool).or_default();
+                let lost = self.fate(a.time_ns, a.thread) == Fate::Lost;
+                let m = moved.entry((a.pool, lost)).or_default();
+                m.0 += 1;
+                m.1 = m.1.saturating_add(a.bytes);
+            }
+        }
+        self.last_epoch = t;
+        Arc::make_mut(&mut self.epochs).push((t, sample_bytes));
+        let mut moved: Vec<_> = moved.into_iter().collect();
+        moved.sort_unstable_by_key(|m| m.0);
+        for ((pool, lost), (count, bytes)) in moved {
+            let count = i64::try_from(count).unwrap_or(i64::MAX);
+            let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
+            let from = if lost { Fate::Lost } else { Fate::Known };
+            self.account(pool, t, -count, -bytes, from);
+            self.account(pool, t, count, bytes, Fate::Uncertain);
+        }
+    }
+
+    /// Потери партии `(поток, lo, hi)` — события потока потеряны в `(lo,
+    /// hi]`: живые блоки потока известной судьбы, выделенные до `hi`, —
+    /// «судьба неизвестна из-за потерь» (из живой памяти пулов в момент
+    /// `hi`). В конце партии: освобождения, пришедшие в ней, ещё
+    /// сопоставлены как известные; дальше судьбу задаёт [`MemTrack::fate`].
+    /// Один проход по живым на партию.
+    fn apply_losses(&mut self, lost: &[(u32, u64, u64)]) {
+        // Поток → (с какого момента переводить, до какого).
+        let mut span: FastMap<u32, (u64, u64)> = FastMap::default();
+        for &(thread, lo, hi) in lost {
+            let old_hi = self.losses.get(&thread).map_or(0, |l| l.1);
+            let from = old_hi.max(self.last_epoch);
+            let s = span.entry(thread).or_insert((from, hi));
+            s.1 = s.1.max(hi);
+            let l = self.losses.get_mut().entry(thread).or_insert((lo, hi));
+            *l = (l.0.min(lo), l.1.max(hi));
+        }
+        let mut moved: FastMap<(u32, u64), (u64, u64)> = FastMap::default();
+        for a in self.live.iter() {
+            if let Some(&(from, hi)) = span.get(&a.thread)
+                && a.time_ns >= from
+                && a.time_ns < hi
+            {
+                let m = moved.entry((a.pool, hi)).or_default();
                 m.0 += 1;
                 m.1 = m.1.saturating_add(a.bytes);
             }
         }
         let mut moved: Vec<_> = moved.into_iter().collect();
         moved.sort_unstable_by_key(|m| m.0);
-        for (pool, (count, bytes)) in moved {
+        for ((pool, hi), (count, bytes)) in moved {
             let count = i64::try_from(count).unwrap_or(i64::MAX);
             let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
-            self.account(pool, t, -count, -bytes, false);
-            self.account(pool, t, count, bytes, true);
+            self.account(pool, hi, -count, -bytes, Fate::Known);
+            self.account(pool, hi, count, bytes, Fate::Lost);
         }
     }
 
@@ -1671,6 +1994,10 @@ impl MemTrack {
         for p in &mut self.pools {
             p.series.share();
         }
+        self.pending.share();
+        self.orphans.share();
+        self.dups.share();
+        self.losses.share();
     }
 
     /// Забыть события, живое, ряды (стеки и модули — определения —
@@ -1685,22 +2012,40 @@ impl MemTrack {
         };
     }
 
-    /// Занятая куча, байт.
+    /// Занятая куча, байт: события, живое множество, ряды, стеки, модули,
+    /// агрегаты и состояние приёма (отложенные события, сироты, повторы).
     pub(super) fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
         self.events.heap_bytes()
             + self.live.heap_bytes()
             + self.total.heap_bytes()
             + self
                 .pools
                 .iter()
-                .map(|p| p.series.heap_bytes())
+                .map(|p| p.series.heap_bytes() + p.delta.capacity() * size_of::<(u64, i64)>())
                 .sum::<usize>()
+            + self.pools.capacity() * size_of::<PoolTrack>()
             + self.stacks.heap_bytes()
             + (0..self.stacks.len())
                 .filter_map(|i| self.stacks.get(i))
                 .map(|s| s.len() * 8)
                 .sum::<usize>()
-            + self.callsites.len() * std::mem::size_of::<(u32, CallsiteMem)>() * 2
+            + self.modules.capacity() * size_of::<Module>()
+            + self.modules.iter().map(|m| m.path.len()).sum::<usize>()
+            + self.callsites.len() * size_of::<(u32, CallsiteMem)>() * 2
+            + (self.pending.capacity() + self.batch.capacity()) * size_of::<Pending>()
+            + self.out.capacity() * size_of::<MemEvent>()
+            + self.total_delta.capacity() * size_of::<(u64, i64)>()
+            + self
+                .orphans
+                .values()
+                .map(|l| {
+                    size_of::<((u32, u64), Vec<Orphan>)>() * 2 + l.capacity() * size_of::<Orphan>()
+                })
+                .sum::<usize>()
+            + self.dups.capacity() * size_of::<(u32, u64, u64)>()
+            + self.losses.len() * size_of::<(u32, (u64, u64))>() * 2
+            + self.epochs.capacity() * size_of::<(u64, u64)>()
     }
 }
 
@@ -1780,11 +2125,11 @@ mod tests {
         let mut m = MemTrack::default();
         // Партия 1: освобождение (поток 2) пришло раньше выделения.
         m.push_free(200, 2, LocationId::NONE, 0x10, 0);
-        m.flush(0);
+        m.flush(u64::MAX, 0);
         assert_eq!(m.live_len(), 0);
         // Партия 2: выделение потока 1 в 100.
         m.push_alloc(100, 1, LocationId::from_raw(3), &alloc(0x10, 64), false);
-        m.flush(0);
+        m.flush(u64::MAX, 0);
         assert_eq!(m.live_len(), 0, "сирота нашла выделение");
         assert_eq!(m.live_bytes(), 0);
         let ev: Vec<_> = m.events().iter().map(|e| (e.time_ns, e.kind)).collect();
@@ -1800,11 +2145,11 @@ mod tests {
         // A выделил P в 100 (живо), C выделил P в 300 раньше, чем пришло
         // освобождение B в 200.
         m.push_alloc(100, 1, LocationId::NONE, &alloc(0x20, 10), false);
-        m.flush(0);
+        m.flush(u64::MAX, 0);
         m.push_alloc(300, 3, LocationId::NONE, &alloc(0x20, 30), false);
-        m.flush(0);
+        m.flush(u64::MAX, 0);
         m.push_free(200, 2, LocationId::NONE, 0x20, 0);
-        m.flush(1_000);
+        m.flush(u64::MAX, 1_000);
         let live: Vec<_> = m.live().map(|a| (a.time_ns, a.size)).collect();
         assert_eq!(live, [(300, 30)], "освобождён блок A, жив блок C");
         assert_eq!(m.live_bytes(), 30);
@@ -1816,14 +2161,114 @@ mod tests {
         let mut m = MemTrack::default();
         m.push_alloc(10, 1, LocationId::NONE, &alloc(0x1, 100), false);
         m.push_alloc(20, 1, LocationId::NONE, &alloc(0x2, 50), false);
-        m.flush(0);
+        m.flush(u64::MAX, 0);
         m.push_epoch(30, 0);
         m.push_alloc(40, 1, LocationId::NONE, &alloc(0x3, 7), false);
         m.push_free(50, 1, LocationId::NONE, 0x1, 0);
-        m.flush(0);
+        m.flush(u64::MAX, 0);
         assert_eq!(m.live_bytes(), 7);
         assert_eq!(m.uncertain(), (1, 50));
         assert_eq!(m.total().value_at(35), 0);
         assert!(m.events().iter().any(|e| e.is_free() && e.is_uncertain()));
+    }
+
+    #[test]
+    fn late_batch_is_merged_in_one_pass() {
+        let mut m = MemTrack::default();
+        // Порядок: 100, 200, 300 — затем запоздавшие 150 и 250 (и свежее 400).
+        for (t, p) in [(100, 0x1), (200, 0x2), (300, 0x3)] {
+            m.push_alloc(t, 1, LocationId::NONE, &alloc(p, 10), false);
+        }
+        m.flush(u64::MAX, 0);
+        m.push_alloc(400, 1, LocationId::NONE, &alloc(0x4, 1), false);
+        m.push_free(250, 2, LocationId::NONE, 0x2, 0);
+        m.push_alloc(150, 2, LocationId::NONE, &alloc(0x5, 100), false);
+        m.flush(u64::MAX, 0);
+        let times: Vec<u64> = m.events().iter().map(|e| e.time_ns).collect();
+        assert_eq!(times, [100, 150, 200, 250, 300, 400]);
+        assert_eq!(m.integrity().late_events, 2);
+        let s = m.total();
+        let want = [
+            (100, 10),
+            (150, 110),
+            (200, 120),
+            (250, 110),
+            (300, 120),
+            (400, 121),
+        ];
+        for (t, v) in want {
+            assert_eq!(s.value_at(t), v, "в {t}");
+        }
+        assert_eq!(s.points().len(), 6);
+        assert_eq!(s.peak(), Some((121, 400)));
+        assert_eq!(s.max_in(TimeRange::new(0, 260)), Some((120, 200)));
+    }
+
+    #[test]
+    fn watermark_holds_newer_events() {
+        let mut m = MemTrack::default();
+        m.push_alloc(100, 1, LocationId::NONE, &alloc(0x1, 10), false);
+        m.push_alloc(300, 1, LocationId::NONE, &alloc(0x2, 10), false);
+        m.flush(200, 0);
+        assert_eq!((m.events().len(), m.pending_len()), (1, 1));
+        // Ранее отложенного — другое: всё по времени.
+        m.push_free(250, 2, LocationId::NONE, 0x1, 0);
+        m.flush(u64::MAX, 0);
+        let times: Vec<u64> = m.events().iter().map(|e| e.time_ns).collect();
+        assert_eq!(times, [100, 250, 300]);
+        assert_eq!(m.integrity().late_events, 0);
+    }
+
+    #[test]
+    fn snapshot_shares_ingest_state_without_copies() {
+        let mut m = MemTrack::default();
+        m.push_free(500, 2, LocationId::NONE, 0x9, 0); // сирота
+        m.push_alloc(600, 1, LocationId::NONE, &alloc(0x1, 1), false);
+        m.flush(550, 0);
+        assert_eq!(m.pending_len(), 1);
+        m.share();
+        let snap = m.clone();
+        assert!(m.pending.same_as(&snap.pending));
+        assert!(m.orphans.same_as(&snap.orphans));
+        assert!(m.dups.same_as(&snap.dups));
+        // Рубеж ниже сироты: списывать нечего — общая часть не копируется.
+        m.flush(550, 100);
+        assert!(m.orphans.same_as(&snap.orphans));
+        m.flush(u64::MAX, 1_000);
+        assert_eq!(m.integrity().unknown_frees, 1);
+        assert_eq!(snap.integrity().unknown_frees, 0);
+        assert_eq!(snap.orphans.len(), 1, "снимок не тронут");
+    }
+
+    #[test]
+    fn loss_moves_the_threads_live_blocks_to_unknown_fate() {
+        let mut m = MemTrack::default();
+        m.push_alloc(10, 1, LocationId::NONE, &alloc(0x1, 100), false);
+        m.push_alloc(20, 2, LocationId::NONE, &alloc(0x2, 50), false);
+        m.push_alloc(30, 1, LocationId::NONE, &alloc(0x3, 5), false);
+        m.push_free(35, 1, LocationId::NONE, 0x3, 0);
+        m.flush(u64::MAX, 0);
+        m.push_loss(1, 30, 40);
+        m.push_alloc(45, 1, LocationId::NONE, &alloc(0x4, 7), false);
+        m.flush(u64::MAX, 0);
+        assert_eq!(m.lost(), (1, 100));
+        assert_eq!(m.live_bytes(), 50 + 7);
+        assert_eq!(m.total().value_at(40), 50, "в момент потери — из ряда");
+        // Освобождение блока неизвестной судьбы ряд не трогает.
+        m.push_free(60, 1, LocationId::NONE, 0x1, 0);
+        m.flush(u64::MAX, 0);
+        assert_eq!(m.lost(), (0, 0));
+        assert_eq!(m.total().last(), 57);
+        let last = m.events().last().copied().unwrap();
+        assert_ne!(last.flags & mem_flags::LOST, 0);
+        // Запоздавшее выделение потока до потери — сразу «неизвестной
+        // судьбы»; перезапуск учёта забирает его из «потерь».
+        m.push_alloc(38, 1, LocationId::NONE, &alloc(0x5, 3), false);
+        m.flush(u64::MAX, 0);
+        assert_eq!(m.lost(), (1, 3));
+        m.push_epoch(70, 0);
+        m.flush(u64::MAX, 0);
+        assert_eq!(m.lost(), (0, 0));
+        assert_eq!(m.uncertain(), (3, 60));
     }
 }

@@ -1159,25 +1159,33 @@ fn thread_name(capture: &Capture, thread: u32) -> String {
 
 // ── alloc.churn / alloc.leak ────────────────────────────────────────────
 
-/// Порог `alloc.churn` без бюджета: p95 выделений на кадр.
+/// Порог `alloc.churn` без бюджета: p95 выделений на кадр (потока кадров).
 const CHURN_P95_ALLOCS: u64 = 1_000;
-/// Рост без возврата без бюджета: не меньше 1 МиБ.
+/// Рост без возврата и живые на выходе без бюджета: не меньше 1 МиБ.
 const LEAK_MIN_BYTES: u64 = 1 << 20;
+/// Групп утечек в отчёте правила (текст и доказательства — первые из них;
+/// итоги — по всем, [`crate::analysis::MemoryReport::leak_bytes_total`]).
+const LEAK_GROUPS: usize = 16;
 
 /// `alloc.churn` и `alloc.leak` (учёт памяти, `prof-alloc`):
 ///
-/// * `alloc.churn` — с бюджетом `[alloc] per_frame_max` /
-///   `bytes_per_frame_max`: кадр главного набора с выделениями (байтами)
+/// * `alloc.churn` — по **потоку кадров** главного набора (потоку, чаще
+///   всех отмечавшему кадры): выделения рабочих потоков в кадр не
+///   засчитываются. С бюджетом `[alloc] per_frame_max` /
+///   `bytes_per_frame_max`: кадр с выделениями (байтами) потока кадров
 ///   сверх предела — `Error` (худший кадр, горячие колсайты в нём); без
-///   бюджета — `Warn`, если p95 выделений на кадр ≥ 1000;
+///   бюджета — `Warn`, если p95 выделений потока кадров на кадр ≥ 1000;
 /// * `alloc.leak` — «рост без возврата»: по последним `leak_frames`
 ///   кадрам (120) «пол» занятой памяти (минимум кадра) вырос не меньше
 ///   чем на `leak_min_bytes` (1 МиБ) и рос хотя бы в 1/8 кадров прогона
 ///   (не одна ступенька загрузки) — `Warn`, с бюджетом — `Error`; живые на
-///   конец записи, если программа вышла (все потоки записи завершились),
-///   — `Warn`, с бюджетом `live_at_exit_max_bytes` — `Error` при
-///   превышении (выход не требуется). Доказательства — колсайт и стек
-///   самой тяжёлой группы, окно прогона, кадр.
+///   конец записи (все группы, не только показанные), если программа
+///   вышла (все потоки записи завершились), — `Warn` от `leak_min_bytes`
+///   (1 МиБ; меньше — `Info`: статики, `OnceLock`, TLS живут до выхода
+///   законно), с бюджетом `live_at_exit_max_bytes` — `Error` при
+///   превышении (выход не требуется). Блоки «неизвестной судьбы» (до
+///   перезапуска учёта, после потерь событий) — не утечки. Доказательства
+///   — колсайт и стек самой тяжёлой группы, окно прогона, кадр.
 #[derive(Debug, Default)]
 pub struct AllocRule;
 
@@ -1196,8 +1204,17 @@ impl AllocRule {
         out
     }
 
-    fn groups_text(capture: &Capture, groups: &[crate::analysis::LeakGroup]) -> String {
+    /// Первые группы строками; `total` — групп всего (до усечения).
+    fn groups_text(
+        capture: &Capture,
+        groups: &[crate::analysis::LeakGroup],
+        total: usize,
+    ) -> String {
         let mut detail = String::new();
+        let shown = groups.len().min(5);
+        if total > shown {
+            let _ = write!(detail, "\ntop {shown} of {total} groups:");
+        }
         for g in groups.iter().take(5) {
             let site = if g.callsite.is_none() {
                 "outside zones".to_owned()
@@ -1228,13 +1245,34 @@ impl AllocRule {
         detail
     }
 
+    /// Поток кадров главного набора: чаще всех отмечавший кадры в окне
+    /// (`None` — кадров нет или поток не записан).
+    fn frame_thread(capture: &Capture) -> Option<u32> {
+        let set = capture.main_frames()?;
+        let mut count: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for i in set.range_in(capture.time_range()) {
+            if let Some(t) = set.frame_thread(i) {
+                *count.entry(t).or_default() += 1;
+            }
+        }
+        count
+            .into_iter()
+            .max_by_key(|&(t, n)| (n, std::cmp::Reverse(t)))
+            .map(|(t, _)| t)
+    }
+
+    /// `thread` — поток кадров (выделения других потоков не считаются).
     #[allow(clippy::too_many_lines)]
     fn churn(
         capture: &Capture,
         budget: Option<&super::AllocBudget>,
         report: &crate::analysis::MemoryReport,
+        thread: Option<u32>,
         out: &mut Vec<Insight>,
     ) {
+        let on_thread = thread.map_or_else(String::new, |t| {
+            format!(" (frame thread {})", thread_name(capture, t))
+        });
         let set = capture.main_frames().map(FrameSet::location);
         let frame_evidence_of = |f: &crate::analysis::FrameMem| {
             let number = capture
@@ -1266,6 +1304,8 @@ impl AllocRule {
                 capture,
                 &crate::analysis::MemoryQuery {
                     leak_frames: 0,
+                    thread,
+                    max_leak_groups: 1,
                     ..crate::analysis::MemoryQuery::new(f.range)
                 },
             );
@@ -1297,7 +1337,7 @@ impl AllocRule {
                 }
             };
             let mut detail = format!(
-                "{over} of {} frames over the budget; worst frame {} allocations, {}",
+                "{over} of {} frames over the budget; worst frame {} allocations, {}{on_thread}",
                 report.frames.len(),
                 worst.allocs,
                 crate::analysis::fmt_bytes(worst.alloc_bytes as f64)
@@ -1346,7 +1386,7 @@ impl AllocRule {
                 ),
             )
             .detail(format!(
-                "mean {:.0} allocations ({}) per frame over {} frames, max {} allocations",
+                "mean {:.0} allocations ({}) per frame over {} frames, max {} allocations{on_thread}",
                 c.mean_allocs,
                 crate::analysis::fmt_bytes(c.mean_bytes),
                 c.frames,
@@ -1370,10 +1410,15 @@ impl AllocRule {
         report: &crate::analysis::MemoryReport,
         out: &mut Vec<Insight>,
     ) {
+        let (min_bytes, budgeted) = match budget.and_then(|b| b.leak_min_bytes) {
+            Some(v) => (v, true),
+            None => (LEAK_MIN_BYTES, false),
+        };
         if let Some(g) = &report.growth {
-            let (min_bytes, severity) = match budget.and_then(|b| b.leak_min_bytes) {
-                Some(v) => (v, Severity::Error),
-                None => (LEAK_MIN_BYTES, Severity::Warn),
+            let severity = if budgeted {
+                Severity::Error
+            } else {
+                Severity::Warn
             };
             let steady = (g.frames / 8).max(3);
             if g.retained >= min_bytes && g.rising_frames >= steady {
@@ -1393,7 +1438,7 @@ impl AllocRule {
                     g.frames,
                     crate::analysis::fmt_bytes(g.floor_min as f64),
                     crate::analysis::fmt_bytes(g.floor_end as f64),
-                    Self::groups_text(capture, &g.groups)
+                    Self::groups_text(capture, &g.groups, g.groups.len())
                 ))
                 .metric(g.retained as f64, Some(min_bytes as f64))
                 .subject("growth")
@@ -1406,16 +1451,19 @@ impl AllocRule {
                 out.push(insight);
             }
         }
-        // Живые на конец записи.
+        // Живые на конец записи — все группы (не только показанные).
         let exited = capture.lanes().len() > 0 && capture.lanes().all(|l| l.is_exited());
         let limit = budget.and_then(|b| b.live_at_exit_max_bytes);
-        let live: u64 = report.leaks.iter().map(|g| g.bytes).sum();
+        let live = report.leak_bytes_total;
         let (fire, severity) = match limit {
             Some(max) => (live > max, Severity::Error),
-            None => (exited && live > 0, Severity::Warn),
+            // Статики, `OnceLock`, TLS живут до выхода законно: мелочь —
+            // к сведению, от порога — предупреждение.
+            None if live >= min_bytes => (exited && live > 0, Severity::Warn),
+            None => (exited && live > 0, Severity::Info),
         };
         if fire {
-            let count: u64 = report.leaks.iter().map(|g| g.count).sum();
+            let count = report.leak_count_total;
             let mut insight = Insight::new(
                 InsightKind::AllocLeak,
                 severity,
@@ -1427,9 +1475,14 @@ impl AllocRule {
             .detail(format!(
                 "{}grouped by allocation stack (or zone):{}",
                 if exited { "the program exited; " } else { "" },
-                Self::groups_text(capture, &report.leaks)
+                Self::groups_text(capture, &report.leaks, report.leak_groups_total)
             ))
-            .metric(live as f64, limit.map(|v| v as f64))
+            .metric(
+                live as f64,
+                limit
+                    .or((severity != Severity::Info).then_some(min_bytes))
+                    .map(|v| v as f64),
+            )
             .subject("exit");
             if let Some(top) = report.leaks.first() {
                 for e in Self::group_evidence(capture, top) {
@@ -1475,15 +1528,36 @@ impl Rule for AllocRule {
             .map_or(crate::analysis::DEFAULT_LEAK_FRAMES, |n| {
                 usize::try_from(n).unwrap_or(usize::MAX)
             });
+        let range = capture.time_range();
         let report = crate::analysis::memory_report(
             capture,
             &crate::analysis::MemoryQuery {
                 leak_frames: frames,
-                max_leak_groups: 16,
-                ..crate::analysis::MemoryQuery::new(capture.time_range())
+                max_leak_groups: LEAK_GROUPS,
+                ..crate::analysis::MemoryQuery::new(range)
             },
         );
-        Self::churn(capture, budget, &report, &mut out);
+        // Churn — по потоку кадров: выделения рабочих потоков кадр не
+        // нагружают.
+        let thread = Self::frame_thread(capture);
+        let per_frame = thread.map(|t| {
+            crate::analysis::memory_report(
+                capture,
+                &crate::analysis::MemoryQuery {
+                    thread: Some(t),
+                    leak_frames: 0,
+                    max_leak_groups: 1,
+                    ..crate::analysis::MemoryQuery::new(range)
+                },
+            )
+        });
+        Self::churn(
+            capture,
+            budget,
+            per_frame.as_ref().unwrap_or(&report),
+            thread,
+            &mut out,
+        );
         Self::leak(capture, budget, &report, &mut out);
         out
     }

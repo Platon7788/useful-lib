@@ -50,7 +50,7 @@ pub struct ThreadDef {
 /// полные — получатель, пропустивший ранние сливы, не теряет имён.
 /// Переиспользуйте один `Snapshot` через [`crate::Profiler::sync_into`]:
 /// буферы блоков сохраняют ёмкость.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Snapshot {
     /// Заголовок потока (часы, калибровка, процесс).
     pub info: Arc<StreamInfo>,
@@ -64,7 +64,32 @@ pub struct Snapshot {
     pub blocks: Vec<WireBlock>,
     /// Потеряно событий за этот слив (сумма по потокам).
     pub dropped_events: u64,
+    /// Конец — граница **целых сливов** продюсера (по умолчанию `true`:
+    /// слив профайлера — все кольца на один момент). Транспорт, отдающий
+    /// приёму произвольные части потока (пакеты по мере прихода), ставит
+    /// `false` — кроме части, кончающейся концом слива продюсера (флаг
+    /// сообщения «конец слива»): с `true` [`crate::Capture::ingest`]
+    /// применяет все отложенные события памяти и двигает рубеж по целым
+    /// сливам ([`crate::Capture::begin_batch`]), с `false` — ждёт
+    /// отстающие потоки ([`crate::Capture::settle_ns`]). [`Snapshot::clear`]
+    /// флаг не трогает.
+    pub whole_flush: bool,
     spare: Vec<Vec<u8>>,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            info: Arc::default(),
+            locations: Arc::from([]),
+            plots: Arc::from([]),
+            threads: Arc::from([]),
+            blocks: Vec::new(),
+            dropped_events: 0,
+            whole_flush: true,
+            spare: Vec::new(),
+        }
+    }
 }
 
 impl Snapshot {

@@ -449,10 +449,10 @@ fn golden_samples_survive_bit_flips_without_panic() {
         "v1_no_footer",
         "v1_1_locks",
         "v1_1_lock_lost",
+        "v1_2_memory",
     ] {
-        let Ok(bytes) = std::fs::read(dir().join(format!("{name}.prof"))) else {
-            continue;
-        };
+        let bytes = std::fs::read(dir().join(format!("{name}.prof")))
+            .unwrap_or_else(|e| panic!("образец {name}: {e}"));
         for i in 0..bytes.len() {
             let mut b = bytes.clone();
             b[i] ^= 0x5A;
@@ -590,4 +590,50 @@ fn golden_v1_2_memory() {
     let by_zone = m.callsite(id(1)).unwrap();
     assert_eq!((by_zone.allocs, by_zone.frees), (4, 1));
     assert_eq!(m.epochs(), [(600, 1 << 19)]);
+}
+
+/// Поток minor 1 с пользовательскими расширениями `0x80–0x83`
+/// (`Profiler::ext_record` писал их и до учёта памяти): это не записи
+/// памяти — читатель пропускает их как неизвестные, времена записей ядра
+/// целы, учёт памяти пуст.
+#[test]
+fn minor_1_user_extensions_0x80_are_not_memory_records() {
+    let build = |minor: u16| {
+        let info = StreamInfo { minor, ..info() };
+        let mut rec = StreamRecorder::with_writer(
+            Vec::new(),
+            &info,
+            RecorderOptions {
+                compression: Compression::None,
+                flush_interval: std::time::Duration::MAX,
+            },
+        )
+        .unwrap();
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 0, 0, 0);
+        w.def_callsite(id(1), &Location::new("work", "src/w.rs", 1, "w"));
+        w.def_thread(1, 777, "main");
+        let sys = w.finish();
+        rec.write_block(0, &sys, format::BlockMeta::scan(&sys));
+        w.begin(Vec::new(), 1, 0, 0);
+        w.zone_begin(2000, id(1));
+        // Пользовательские записи: по форме — `MemAlloc` / `MemFree`.
+        w.raw(0x80, &[0, 0x10, 64, 8, 0, 0]);
+        w.raw(0x81, &[0, 0x10]);
+        w.raw(0x83, &[0, 0]);
+        w.zone_end(2100, false);
+        let b = w.finish();
+        rec.write_block(1, &b, format::BlockMeta::scan(&b));
+        rec.finish().unwrap()
+    };
+    let old = load_capture(&build(1)).unwrap();
+    assert_eq!(old.info().unwrap().minor, 1);
+    assert!(old.mem().is_empty(), "minor 1: 0x80–0x83 — не память");
+    assert!(old.mem().epochs().is_empty());
+    let z = old.lane(1).unwrap().zones(0)[0];
+    assert_eq!((z.start_ns, z.end_ns), (500, 550));
+    assert!(format::dump(&build(1)).contains("unknown"));
+    // Те же байты в потоке minor 2 — записи памяти.
+    let new = load_capture(&build(2)).unwrap();
+    assert!(!new.mem().is_empty());
 }

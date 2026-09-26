@@ -27,12 +27,13 @@ pub mod tracing;
 
 pub use capture::{
     Annotation, CallNode, CallTree, CallsiteControl, CallsiteMem, Capture, ChunkCursor, ChunkIter,
-    ChunkSlice, FilteredZones, FrameSet, GapEvent, Histogram, Integrity, Lane, LiveAlloc, LockHold,
-    LockKey, LockTrack, LockWaitSpan, LodRun, MemBucket, MemEvent, MemEventKind, MemIntegrity,
-    MemSeries, MemTotals, MemTrack, MemoryUsage, MessageEvent, Module, NO_NODE, OPEN, PoolTrack,
-    RecordingSettings, Retention, SIZE_BUCKETS, ScopeStats, Series, SeriesKind, SizeHistogram,
-    StateChange, StatsOrder, StatsQuery, StatsScratch, ThreadWait, ThreadWaits, TimeRange,
-    TreeQuery, WaitRun, WaitRuns, Zone, ZoneRef, Zones, mem_flags,
+    ChunkSlice, DEFAULT_SETTLE_NS, FilteredZones, FrameSet, GapEvent, Histogram, Integrity, Lane,
+    LiveAlloc, LockHold, LockKey, LockTrack, LockWaitSpan, LodRun, MEM_EVENT_ZONES, MemBucket,
+    MemEvent, MemEventKind, MemIntegrity, MemSeries, MemTotals, MemTrack, MemoryUsage,
+    MessageEvent, Module, NO_NODE, OPEN, PoolTrack, RecordingSettings, Retention, SIZE_BUCKETS,
+    ScopeStats, Series, SeriesKind, SizeHistogram, StateChange, StatsOrder, StatsQuery,
+    StatsScratch, ThreadWait, ThreadWaits, TimeRange, TreeQuery, WaitRun, WaitRuns, Zone, ZoneRef,
+    Zones, mem_flags,
 };
 pub use clock::{ClockSource, invariant_tsc};
 pub use collector::{Collector, CollectorStats};

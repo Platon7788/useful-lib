@@ -53,6 +53,13 @@ pub const FORMAT_MAJOR: u16 = 1;
 /// виды без потери времён остальных записей (они для него — неизвестные
 /// расширения, которые он и раньше не читал как записи со временем);
 /// колсайт-пул видит обычным колсайтом зоны.
+///
+/// Обратно: до minor 2 виды `0x80–0x83` не были учётом памяти —
+/// `Profiler::ext_record(kind, timed = true, …)` писал их как
+/// пользовательские расширения (со своим `dt`, **двигавшим** цепочку у
+/// писателя 1.x). Поэтому читатель этой версии в потоке minor < 2 читает
+/// `0x80–0x83` как [`Record::Unknown`] ([`BlockReader::with_minor`]) — как
+/// читатель 1.1: пропуск по `len`, цепочку не трогает.
 pub const FORMAT_MINOR: u16 = 2;
 /// Потолок тела блока.
 pub const MAX_BLOCK_BYTES: usize = 60 * 1024;
@@ -2168,6 +2175,9 @@ pub struct BlockReader<'a> {
     cur: Cursor<'a>,
     tick: u64,
     failed: bool,
+    /// Поток minor < 2: виды `0x80–0x83` — чужие расширения
+    /// ([`BlockReader::with_minor`]).
+    legacy_ext: bool,
 }
 
 impl<'a> BlockReader<'a> {
@@ -2192,7 +2202,21 @@ impl<'a> BlockReader<'a> {
             cur,
             tick: base_tick,
             failed: false,
+            legacy_ext: false,
         })
+    }
+
+    /// Читать блок потока версии `minor` (из [`StreamInfo`]; по умолчанию —
+    /// [`FORMAT_MINOR`]). В потоке minor < 2 виды `0x80–0x83` — не учёт
+    /// памяти, а пользовательские расширения
+    /// (`Profiler::ext_record(kind, timed, …)` писал их и до minor 2):
+    /// они читаются как [`Record::Unknown`] и пропускаются по `len`,
+    /// цепочку `dt` не трогают — как читатель своей версии (правило
+    /// SPEC §3.1 для расширений).
+    #[must_use]
+    pub const fn with_minor(mut self, minor: u16) -> Self {
+        self.legacy_ext = minor < 2;
+        self
     }
 
     /// Заголовок.
@@ -2227,6 +2251,9 @@ impl<'a> BlockReader<'a> {
     }
 
     fn decode(&mut self, kind: u8, payload: &'a [u8]) -> Result<Record<'a>, FormatError> {
+        if self.legacy_ext && kind::is_memory(kind) {
+            return Ok(Record::Unknown { kind, payload });
+        }
         let mut c = Cursor::new(payload);
         let id = |v: u64| LocationId::from_raw(u32::try_from(v).unwrap_or(0));
         Ok(match kind {
@@ -3093,12 +3120,14 @@ pub fn dump(bytes: &[u8]) -> String {
     let mut out = String::new();
     let mut body = bytes;
     let mut base = 0usize;
+    let mut minor = FORMAT_MINOR;
     if bytes.starts_with(&STREAM_MAGIC) {
         match StreamInfo::decode(bytes) {
             Ok((info, used)) => {
                 dump_header(&mut out, &info);
                 body = &bytes[used..];
                 base = used;
+                minor = info.minor;
             }
             Err(err) => {
                 let _ = writeln!(out, "! заголовок: {err}");
@@ -3115,7 +3144,7 @@ pub fn dump(bytes: &[u8]) -> String {
         StreamItem::Block {
             frame_offset,
             bytes,
-        } => dump_block(&mut out, base + frame_offset, bytes),
+        } => dump_block(&mut out, base + frame_offset, bytes, minor),
         StreamItem::Index {
             frame_offset,
             bytes,
@@ -3176,9 +3205,9 @@ fn dump_header(out: &mut String, info: &StreamInfo) {
     );
 }
 
-fn dump_block(out: &mut String, offset: usize, bytes: &[u8]) {
+fn dump_block(out: &mut String, offset: usize, bytes: &[u8], minor: u16) {
     let reader = match BlockReader::new(bytes) {
-        Ok(r) => r,
+        Ok(r) => r.with_minor(minor),
         Err(err) => {
             let _ = writeln!(out, "! блок @{offset}: {err}");
             return;

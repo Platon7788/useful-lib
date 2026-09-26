@@ -2,6 +2,19 @@
 
 ## Не выпущено
 
+### Аудит фазы 6
+
+- Итоги утечек — по всем группам (`MemoryReport::leak_groups_total`,
+  `leak_bytes_total`, `leak_count_total`): строка памяти «N leak
+  group(s) (X)» и заголовок таблицы «live at end (top K of N groups, X in
+  M blocks)» больше не занижены усечением до 64 групп; в `--json` —
+  ключи `leak_groups_total`, `leak_bytes_total`, `leak_count_total`,
+  `lost`, `lost_frees`.
+- Строка памяти: блоки «судьба неизвестна из-за потерь» и
+  «освобождения после потери» (потери транспорта).
+- `alloc.churn` — по потоку кадров, `alloc.leak` на выходе ниже
+  `leak_min_bytes` — `Info` (README).
+
 ### Фаза 6 — учёт памяти
 
 - `prof info` / `prof stats`: строка памяти (выделения, освобождения,

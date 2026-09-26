@@ -113,10 +113,10 @@ max_idle_main_pct = 60    # main thread idle inside frames (Error above)
 noisy_ratio = 4           # p99/p50 >= 4 = "noisy" callsite (Info)
 
 [alloc]                   # memory accounting (prof-alloc / prof_core::mem)
-per_frame_max = 200       # allocations in any main frame (Error above)
-bytes_per_frame_max = 1048576   # allocated bytes in any main frame (Error above)
+per_frame_max = 200       # frame-thread allocations in any main frame (Error above)
+bytes_per_frame_max = 1048576   # frame-thread allocated bytes in any main frame (Error above)
 leak_frames = 120         # window of "growth without return", frames
-leak_min_bytes = 1048576  # growth that is an Error (default Warn from 1 MiB)
+leak_min_bytes = 1048576  # growth that is an Error (default Warn from 1 MiB); live at exit: Warn from it, Info below
 live_at_exit_max_bytes = 0      # live bytes at the end of the capture (Error above)
 [lock."assets"]           # prof_core::sync lock by name (Mutex::named)
 wait_total_pct = 1        # a thread waits >= 1 % of its lifetime (Error above)
@@ -139,8 +139,8 @@ max_hold_us = 2000        # any hold longer than 2 ms (Error above)
 | `zone.noisy` | Info | long tail (p99 ≫ p50) on a callsite with a noticeable share of time |
 | `lock.hotspot` | Warn over 5 % / Error over `lock."name".wait_total_pct` | a thread waits for a `prof_core::sync` lock for a large share of **its own lifetime** in the capture (first to last event of the thread); lists acquisition sites, holders and the worst wait. Also Warn: a lock budget names no lock in the capture, or has an invalid threshold |
 | `lock.long_hold` | Warn over 16 ms / Error over `lock."name".max_hold_us` | without a budget — the longest hold **somebody waited for** is longer than a frame; with a budget — any hold over it |
-| `alloc.churn` | Warn when p95 allocations per frame ≥ 1000 / Error over `alloc.per_frame_max`, `alloc.bytes_per_frame_max` | allocation churn per main frame; the worst frame and its hottest zones. Warn: an `[alloc]` budget but no memory records; Info: a per-frame budget but no frames |
-| `alloc.leak` | Warn / Error with `alloc.leak_min_bytes`, `alloc.live_at_exit_max_bytes` | growth without return: over the last `leak_frames` frames the floor of used memory (per-frame minimum) grew by ≥ 1 MiB and rose in ≥ 1/8 of them (not a single loading step); live memory at the end when the program exited (every recording thread finished) — or over the budget regardless. Evidence: zone, call stack (`module+offset`), time range, frame |
+| `alloc.churn` | Warn when p95 allocations per frame ≥ 1000 / Error over `alloc.per_frame_max`, `alloc.bytes_per_frame_max` | allocation churn per main frame on the **frame thread** (the thread that marked most frames; worker threads do not count); the worst frame and its hottest zones. Warn: an `[alloc]` budget but no memory records; Info: a per-frame budget but no frames |
+| `alloc.leak` | Warn / Error with `alloc.leak_min_bytes`, `alloc.live_at_exit_max_bytes` | growth without return: over the last `leak_frames` frames the floor of used memory (per-frame minimum) grew by ≥ 1 MiB and rose in ≥ 1/8 of them (not a single loading step); live memory at the end (all groups, not only the listed ones) when the program exited (every recording thread finished): Warn from `leak_min_bytes` (1 MiB), Info below (statics, `OnceLock`, TLS) — or Error over `live_at_exit_max_bytes` regardless. Blocks of unknown fate (accounting restarted, events lost) are not leaks. Evidence: zone, call stack (`module+offset`), time range, frame |
 | `thread.starved` | Info | reserved: a budget is configured but the data (prof-sys) does not exist yet |
 
 ## How the numbers are computed

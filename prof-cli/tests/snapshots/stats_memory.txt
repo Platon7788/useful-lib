@@ -15,7 +15,7 @@ memory by zone (top 3 of 3 by bytes)
   physics    4800   562 KiB   4800      0 B      0 B         24
   ai          200   200 KiB      0  200 KiB  200 KiB          1
 
-live at end (top 2 of 2 groups)
+live at end (top 2 of 2 groups, 456 KiB in 201 blocks)
   bytes    blocks  zone    pool      stack
   256 KiB       1  decode  textures  synth.exe+0x50300 ← synth.exe+0x60040 ← synth.exe+0x30100 ← … +1
   200 KiB     200  ai      heap      synth.exe+0x12340 ← synth.exe+0x20010 ← synth.exe+0x30100 ← … +1

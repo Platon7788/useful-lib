@@ -41,10 +41,11 @@
 //! noisy_ratio = 4           # p99/p50 ≥ 4 — «шумный» колсайт (Info)
 //!
 //! [alloc]                   # учёт памяти (prof-alloc): alloc.churn, alloc.leak
-//! per_frame_max = 200       # выделений на кадр главного набора — Error
-//! bytes_per_frame_max = 1048576   # байт выделений на кадр — Error
+//! per_frame_max = 200       # выделений потока кадров на кадр главного набора — Error
+//! bytes_per_frame_max = 1048576   # байт выделений потока кадров на кадр — Error
 //! leak_frames = 120         # «рост без возврата» — по последним N кадрам
-//! leak_min_bytes = 1048576  # рост не меньше — Error (без бюджета — Warn от 1 МиБ)
+//! leak_min_bytes = 1048576  # рост не меньше — Error (без бюджета — Warn от 1 МиБ);
+//!                           # живые на выходе от порога — Warn, меньше — Info
 //! live_at_exit_max_bytes = 0  # живых на конец записи больше — Error
 //! [lock."assets"]           # имя блокировки prof_core::sync (Mutex::named)
 //! wait_total_pct = 1        # поток ждёт ≥ 1 % своего времени жизни — Error
@@ -230,14 +231,17 @@ impl Default for HygieneBudget {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct AllocBudget {
-    /// Предел выделений на кадр главного набора (любой кадр) — `Error`.
+    /// Предел выделений **потока кадров** на кадр главного набора (любой
+    /// кадр; поток — чаще всех отмечавший кадры, выделения рабочих
+    /// потоков не считаются) — `Error`.
     pub per_frame_max: Option<u64>,
-    /// Предел байт выделений на кадр — `Error`.
+    /// Предел байт выделений потока кадров на кадр — `Error`.
     pub bytes_per_frame_max: Option<u64>,
     /// Кадров для «роста без возврата» (по умолчанию 120).
     pub leak_frames: Option<u64>,
     /// Рост без возврата не меньше — `Error` (без бюджета — `Warn` от
-    /// 1 МиБ).
+    /// 1 МиБ). Он же — порог живых на выходе без `live_at_exit_max_bytes`:
+    /// от него — `Warn`, меньше — `Info` (статики, `OnceLock`, TLS).
     pub leak_min_bytes: Option<u64>,
     /// Живых байт на конец записи больше — `Error` (без бюджета — `Warn`,
     /// если все потоки записи завершились: программа вышла).

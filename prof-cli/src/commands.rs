@@ -225,6 +225,10 @@ fn locks_json(c: &Capture, o: &LockOverview, top: usize) -> Value {
 /// Сколько строк памяти показывает `info` (колсайты, утечки).
 const INFO_TOP_MEMORY: usize = 5;
 
+/// Групп утечек в отчёте `info`/`stats` (таблица — первые `top`; итоги —
+/// по всем группам, `leak_*_total`).
+const MEMORY_LEAK_GROUPS: usize = 64;
+
 /// Учёт памяти за окно (SPEC §5.6). `None` — записей памяти нет (тогда
 /// `info`/`stats` о ней молчат).
 fn memory_overview(c: &Capture, range: TimeRange) -> Option<MemoryReport> {
@@ -234,7 +238,7 @@ fn memory_overview(c: &Capture, range: TimeRange) -> Option<MemoryReport> {
     Some(memory_report(
         c,
         &MemoryQuery {
-            max_leak_groups: 64,
+            max_leak_groups: MEMORY_LEAK_GROUPS,
             ..MemoryQuery::new(range)
         },
     ))
@@ -270,8 +274,8 @@ fn memory_line(c: &Capture, r: &MemoryReport) -> String {
         line,
         "; {} pool(s), {} leak group(s) ({est}{})",
         r.pools.len(),
-        r.leaks.len(),
-        fmt_bytes(r.leaks.iter().map(|g| g.bytes).sum::<u64>() as f64)
+        r.leak_groups_total,
+        fmt_bytes(r.leak_bytes_total as f64)
     );
     if s.sampled {
         let _ = write!(
@@ -288,12 +292,23 @@ fn memory_line(c: &Capture, r: &MemoryReport) -> String {
             fmt_bytes(s.uncertain.1 as f64)
         );
     }
+    if s.lost.0 > 0 {
+        let _ = write!(
+            line,
+            "; {} block(s) ({}) of unknown fate (events lost)",
+            s.lost.0,
+            fmt_bytes(s.lost.1 as f64)
+        );
+    }
     if s.unknown_frees + s.missed_frees > 0 {
         let _ = write!(
             line,
             "; {} free(s) of unknown blocks, {} lost free(s)",
             s.unknown_frees, s.missed_frees
         );
+    }
+    if s.lost_frees > 0 {
+        let _ = write!(line, "; {} free(s) after event loss", s.lost_frees);
     }
     line
 }
@@ -336,9 +351,11 @@ fn memory_tables(c: &Capture, r: &MemoryReport, top: usize, out: &mut String) {
     if !r.leaks.is_empty() {
         let _ = writeln!(
             out,
-            "\nlive at end (top {} of {} groups)",
+            "\nlive at end (top {} of {} groups, {} in {} blocks)",
             top.min(r.leaks.len()),
-            r.leaks.len()
+            r.leak_groups_total,
+            fmt_bytes(r.leak_bytes_total as f64),
+            r.leak_count_total
         );
         let mut t = Table::new(&["bytes", "blocks", "zone", "pool", "stack"], &[2, 3, 4]);
         for g in r.leaks.iter().take(top) {
@@ -383,7 +400,12 @@ fn memory_json(c: &Capture, r: &MemoryReport, top: usize) -> Value {
         "peak": peak(s.peak), "peak_all": peak(s.peak_all),
         "sampled": s.sampled, "sample_bytes": s.sample_bytes,
         "uncertain": { "blocks": s.uncertain.0, "bytes": s.uncertain.1 },
+        "lost": { "blocks": s.lost.0, "bytes": s.lost.1 },
         "unknown_frees": s.unknown_frees, "missed_frees": s.missed_frees,
+        "lost_frees": s.lost_frees,
+        "leak_groups_total": r.leak_groups_total,
+        "leak_bytes_total": r.leak_bytes_total,
+        "leak_count_total": r.leak_count_total,
         "churn": {
             "frames": r.churn.frames, "mean_allocs": r.churn.mean_allocs,
             "p95_allocs": r.churn.p95_allocs, "max_allocs": r.churn.max_allocs,

@@ -253,6 +253,8 @@ fn rich_capture() -> Capture {
     w.mem_alloc(410, &alloc(0xE, 3));
     w.zone_end(500, false);
     c.ingest_block(&w.finish());
+    // Граница целых сливов: сирота окончательна.
+    c.begin_batch();
     c.retain_since(150);
     c
 }
@@ -356,6 +358,18 @@ proptest! {
     #[test]
     fn allocated_minus_freed_is_live_at_every_step(ops in prop::collection::vec(op(), 1..160)) {
         let mut c = Capture::new();
+        // Та же запись, принятая по блоку на пакет (без границ сливов;
+        // потоки объявлены заранее, как у продюсера): после границы — то
+        // же живое.
+        let mut by_block = Capture::new();
+        {
+            let mut sys = BlockWriter::new();
+            sys.begin(Vec::new(), 0, 0, 0);
+            for i in 1..=3 {
+                sys.def_thread(i, u64::from(100 + i), "worker");
+            }
+            by_block.ingest_block(&sys.finish());
+        }
         let mut streams: Vec<Stream> = (0..3)
             .map(|_| Stream { writer: BlockWriter::new(), seq: 0, open: false })
             .collect();
@@ -427,6 +441,9 @@ proptest! {
                     if order % 2 == 1 {
                         blocks.reverse();
                     }
+                    for (_, b) in &blocks {
+                        by_block.ingest_block(b);
+                    }
                     let mut snap = prof_core::Snapshot::new();
                     snap.blocks = blocks
                         .into_iter()
@@ -454,6 +471,21 @@ proptest! {
                 }
             }
         }
+        by_block.begin_batch();
+        {
+            let m = by_block.mem();
+            let want: u64 = live.values().map(|v| v.1).sum();
+            let drained_all = !streams.iter().any(|s| s.open);
+            if drained_all {
+                prop_assert_eq!(m.live_bytes(), want);
+                prop_assert_eq!(m.live_count(), live.len() as u64);
+                prop_assert_eq!(m.total().last(), want);
+                let tot = m.totals();
+                prop_assert_eq!(tot.alloc_bytes - tot.free_bytes, want);
+            }
+            prop_assert_eq!(m.integrity().unknown_frees + m.integrity().missed_frees, 0);
+            prop_assert_eq!(m.pending_len(), 0);
+        }
         // Сохранение и загрузка — то же живое.
         let mut bytes = Vec::new();
         save_capture(&c, &mut bytes).unwrap();
@@ -461,6 +493,331 @@ proptest! {
         prop_assert_eq!(r.mem().live_bytes(), c.mem().live_bytes());
         prop_assert_eq!(r.mem().live_len(), c.mem().live_len());
     }
+}
+
+// ── Приём частями: водяной знак, рубеж по целым сливам, потери ─────────
+
+/// Нагрузка приёма: `flushes` сливов по `threads` потоков, в каждом блоке
+/// потока `per` событий. Время общее (событие — следующему потоку по
+/// кругу, шаг 100 нс); выделения и освобождения вперемешку, освобождает
+/// чаще другой поток, адреса переиспользуются (как у аллокатора), к концу
+/// всё освобождено. Блоки слива — в обратном порядке потоков: освобождение
+/// приходит раньше своего выделения. Первый слив начинается системным
+/// блоком с `DefThread` всех потоков — как у продюсера (новые потоки
+/// объявляются в сливе раньше своих блоков).
+fn workload(flushes: u64, threads: u32, per: u64) -> Vec<Vec<(u32, Vec<u8>)>> {
+    let mut rng = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut live: Vec<(u64, u64)> = Vec::new();
+    let mut spare: Vec<u64> = Vec::new();
+    let mut fresh = 0x1_0000u64;
+    let mut t = 1_000u64;
+    let mut out = Vec::new();
+    for f in 0..flushes {
+        let mut writers: Vec<BlockWriter> = (0..threads)
+            .map(|i| {
+                let mut w = BlockWriter::new();
+                w.begin(Vec::new(), i + 1, f, 0);
+                w
+            })
+            .collect();
+        let last = f + 1 == flushes;
+        let n = u64::from(threads) * per;
+        let mut k = 0u64;
+        while k < n || (last && !live.is_empty()) {
+            let w = &mut writers[(k % u64::from(threads)) as usize];
+            t += 100;
+            let r = next();
+            let drain = k >= n;
+            if !drain && (live.len() < 64 || r % 2 == 0) {
+                let ptr = spare.pop().unwrap_or_else(|| {
+                    fresh += 0x40;
+                    fresh
+                });
+                let size = 16 + (r >> 8) % 512;
+                w.mem_alloc(t, &alloc(ptr, size));
+                live.push((ptr, size));
+            } else {
+                let i = ((r >> 16) % live.len() as u64) as usize;
+                let (ptr, _) = live.swap_remove(i);
+                w.mem_free(t, ptr, 0, 0);
+                spare.push(ptr);
+            }
+            k += 1;
+        }
+        let mut blocks: Vec<(u32, Vec<u8>)> = writers
+            .iter_mut()
+            .enumerate()
+            .map(|(i, w)| (u32::try_from(i).unwrap() + 1, w.finish()))
+            .collect();
+        blocks.reverse();
+        if f == 0 {
+            let mut sys = BlockWriter::new();
+            sys.begin(Vec::new(), 0, 0, 0);
+            for i in 1..=threads {
+                sys.def_thread(i, u64::from(100 + i), "worker");
+            }
+            blocks.insert(0, (0, sys.finish()));
+        }
+        out.push(blocks);
+    }
+    out
+}
+
+fn snapshot_of(blocks: &[(u32, Vec<u8>)], whole: bool) -> prof_core::Snapshot {
+    let mut snap = prof_core::Snapshot::new();
+    snap.whole_flush = whole;
+    snap.blocks = blocks
+        .iter()
+        .map(|(stream_id, bytes)| prof_core::WireBlock {
+            stream_id: *stream_id,
+            bytes: bytes.clone(),
+            ..prof_core::WireBlock::default()
+        })
+        .collect();
+    snap
+}
+
+/// Всё освобождено: живых нет, сирот и потерянных освобождений нет.
+fn assert_clean(c: &Capture, events: usize, what: &str) {
+    let m = c.mem();
+    let i = m.integrity();
+    assert_eq!(m.live_len(), 0, "{what}: ложные утечки");
+    assert_eq!(m.live_bytes(), 0, "{what}");
+    assert_eq!(m.total().last(), 0, "{what}");
+    assert_eq!(
+        (i.unknown_frees, i.missed_frees, i.lost_frees),
+        (0, 0, 0),
+        "{what}"
+    );
+    assert_eq!(m.events().len(), events, "{what}");
+    assert_eq!(m.pending_len(), 0, "{what}");
+    let tot = m.totals();
+    assert_eq!(tot.alloc_bytes, tot.free_bytes, "{what}");
+}
+
+#[test]
+fn block_per_packet_ingest_matches_whole_flushes() {
+    let (flushes, per) = if cfg!(miri) { (6, 20) } else { (200, 100) };
+    let data = workload(flushes, 4, per);
+    let mut whole = Capture::new();
+    for f in &data {
+        whole.ingest(&snapshot_of(f, true));
+    }
+    let n = whole.mem().events().len();
+    assert_clean(&whole, n, "целыми сливами");
+
+    // Блок на пакет: `ingest_block` и слив-часть (`whole_flush = false`).
+    let mut blocks = Capture::new();
+    let mut parts = Capture::new();
+    for f in &data {
+        for (_, b) in f {
+            blocks.ingest_block(b);
+            parts.ingest(&snapshot_of(&[(0, b.clone())][..], false));
+        }
+    }
+    // Хвост ждёт отстающие потоки до границы слива.
+    assert!(blocks.mem().pending_len() > 0);
+    assert_eq!(blocks.mem().integrity().unknown_frees, 0);
+    blocks.begin_batch();
+    parts.ingest(&prof_core::Snapshot::new());
+    assert_clean(&blocks, n, "по блоку");
+    assert_clean(&parts, n, "частями");
+    // Та же история, что и целыми сливами.
+    let key = |c: &Capture| -> Vec<(u64, u64, bool)> {
+        c.mem()
+            .events()
+            .iter()
+            .map(|e| (e.time_ns, e.ptr, e.is_alloc()))
+            .collect()
+    };
+    assert_eq!(key(&blocks), key(&whole));
+    assert_eq!(key(&parts), key(&whole));
+    assert_eq!(
+        blocks.mem().total().peak(),
+        whole.mem().total().peak(),
+        "ряд тот же"
+    );
+    // Почти по времени: запоздавших — единицы на слив, не хвосты.
+    assert!(
+        blocks.mem().integrity().late_events <= flushes,
+        "{}",
+        blocks.mem().integrity().late_events
+    );
+}
+
+/// Приём 1 млн событий по блоку на пакет — не дороже целых сливов больше
+/// чем в 1,5 раза (release; в debug — только корректность, меньше).
+#[test]
+fn block_per_packet_ingest_costs_about_the_same_as_whole_flushes() {
+    if cfg!(debug_assertions) || cfg!(miri) {
+        return;
+    }
+    let data = workload(250, 4, 1_000);
+    let run = |whole: bool| {
+        let mut best = std::time::Duration::MAX;
+        let mut events = 0;
+        for _ in 0..3 {
+            let mut c = Capture::new();
+            let started = std::time::Instant::now();
+            for f in &data {
+                if whole {
+                    c.ingest(&snapshot_of(f, true));
+                } else {
+                    for (_, b) in f {
+                        c.ingest_block(b);
+                    }
+                }
+            }
+            c.begin_batch();
+            best = best.min(started.elapsed());
+            events = c.mem().events().len();
+            assert_eq!(c.mem().live_len(), 0, "ложные утечки");
+        }
+        (best, events)
+    };
+    let (whole, n) = run(true);
+    let (blocks, m) = run(false);
+    assert_eq!(n, m);
+    assert!(n >= 1_000_000, "{n}");
+    eprintln!("приём {n} событий: целыми сливами {whole:?}, по блоку {blocks:?}");
+    assert!(
+        blocks.as_secs_f64() <= whole.as_secs_f64() * 1.5,
+        "по блоку {blocks:?} против {whole:?}"
+    );
+}
+
+#[test]
+fn silent_thread_does_not_freeze_the_memory_frontier() {
+    // Поток 2 выделил и замолчал; поток 1 пишет дальше блоками. Сирота
+    // (освобождение неизвестного адреса) окончательна через `settle_ns`,
+    // а не держится вечно; отложенных событий — не больше окна.
+    let mut c = Capture::new();
+    c.set_settle_ns(1_000_000);
+    let mut w = BlockWriter::new();
+    w.begin(Vec::new(), 2, 0, 0);
+    w.mem_alloc(1_000, &alloc(0x10, 8));
+    c.ingest_block(&w.finish());
+    for s in 0..100u64 {
+        let t0 = 2_000 + s * 100_000;
+        w.begin(Vec::new(), 1, s, 0);
+        w.mem_free(t0, 0xDEAD_0000 + s, 0, 0);
+        w.mem_alloc(t0 + 10, &alloc(0x1000 + s * 0x40, 8));
+        w.mem_free(t0 + 20, 0x1000 + s * 0x40, 0, 0);
+        c.ingest_block(&w.finish());
+    }
+    let m = c.mem();
+    // Конец истории ≈ 9,9 мс, окно 1 мс: сироты старше 8,9 мс — окончательны.
+    assert!(m.integrity().unknown_frees >= 85, "{:?}", m.integrity());
+    assert_eq!(m.pending_len(), 0, "знак — последний момент потока 1");
+    assert_eq!(m.live_len(), 1, "блок молчащего потока жив");
+}
+
+#[test]
+fn transport_loss_marks_the_threads_blocks_fate_unknown() {
+    let mut c = Capture::new();
+    let mut w = BlockWriter::new();
+    // Поток 1: два блока живы; поток 2: один.
+    w.begin(Vec::new(), 1, 0, 0);
+    w.mem_alloc(100, &alloc(0x10, 100));
+    w.mem_alloc(110, &alloc(0x20, 50));
+    c.ingest_block(&w.finish());
+    w.begin(Vec::new(), 2, 0, 0);
+    w.mem_alloc(120, &alloc(0x30, 7));
+    c.ingest_block(&w.finish());
+    // Блок 1 потока 1 потерян (разрыв seq): в нём освобождён 0x10 и
+    // выделен 0x40, освобождённый в блоке 2.
+    w.begin(Vec::new(), 1, 2, 0);
+    w.mem_free(300, 0x40, 0, 0);
+    w.mem_alloc(310, &alloc(0x50, 1));
+    c.ingest_block(&w.finish());
+    // Рубеж — конец истории: сирота окончательна.
+    c.set_settle_ns(0);
+    c.begin_batch();
+    let m = c.mem();
+    assert_eq!(c.integrity().lost_blocks, 1);
+    assert_eq!(m.lost(), (2, 150), "блоки потока 1 до потери");
+    assert_eq!(m.live_bytes(), 7 + 1, "известной судьбы — поток 2 и новый");
+    assert!(m.live().filter(|a| m.is_lost(a)).all(|a| a.thread == 1));
+    let i = m.integrity();
+    assert_eq!(
+        (i.unknown_frees, i.lost_frees),
+        (0, 1),
+        "сирота потока с потерей"
+    );
+    // Утечки — без блоков неизвестной судьбы.
+    let r = prof_core::analysis::memory_report(
+        &c,
+        &prof_core::analysis::MemoryQuery::new(TimeRange::all()),
+    );
+    assert_eq!(r.leak_bytes_total, 8, "{:?}", r.leaks);
+}
+
+#[test]
+fn realloc_without_old_block_is_a_new_allocation() {
+    let mut c = Capture::new();
+    let mut w = BlockWriter::new();
+    w.begin(Vec::new(), 1, 0, 0);
+    w.mem_realloc(
+        100,
+        &ReallocRecord {
+            old_ptr: 0,
+            new_ptr: 0x100,
+            new_size: 64,
+            align: 8,
+            free_tick: 100,
+            ..ReallocRecord::default()
+        },
+    );
+    c.ingest_block(&w.finish());
+    c.begin_batch();
+    let m = c.mem();
+    assert_eq!(m.integrity().unknown_frees, 0);
+    assert_eq!(m.live_bytes(), 64);
+    assert_eq!(m.totals().reallocs, 1);
+    // Сохранение пишет `old_ptr = 0` — перечитанная история та же.
+    let mut bytes = Vec::new();
+    save_capture(&c, &mut bytes).unwrap();
+    let r = load_capture(&bytes).unwrap();
+    assert_eq!(r.mem().integrity().unknown_frees, 0);
+    assert_eq!(r.mem().live_bytes(), 64);
+}
+
+#[test]
+fn retention_counts_memory_events_by_weight() {
+    let mut c = Capture::new();
+    let mut w = BlockWriter::new();
+    for s in 0..10u64 {
+        w.begin(Vec::new(), 1, s, 0);
+        for k in 0..100u64 {
+            let t = 1_000 + s * 10_000 + k * 10;
+            let p = 0x1000 + (s * 100 + k) * 0x40;
+            w.mem_alloc(t, &alloc(p, 8));
+            w.mem_free(t + 5, p, 0, 0);
+        }
+        c.ingest_block(&w.finish());
+    }
+    c.begin_batch();
+    let events = c.mem().events().len();
+    assert_eq!(events, 2_000);
+    let weight = prof_core::MEM_EVENT_ZONES;
+    assert!(weight >= 2, "{weight}");
+    // Предел в зонах: событий памяти — в `weight` раз меньше.
+    let max = events * weight / 2;
+    let cut = c.enforce(&prof_core::Retention {
+        max_age_ns: None,
+        max_zones: Some(max),
+    });
+    assert!(cut.is_some());
+    let kept = c.mem().events().len();
+    assert!(kept * weight <= max, "{kept} × {weight} > {max}");
+    // Оценка памяти видит и состояние приёма.
+    assert!(c.memory().allocations > 0);
 }
 
 // ── Правила alloc.* ─────────────────────────────────────────────────────
@@ -601,4 +958,127 @@ fn alloc_rules_find_churn_growth_and_exit_leaks_with_stacks() {
         "{:#?}",
         clean.insights
     );
+}
+
+/// Поток кадров 1 с утечками `leaks` групп (колсайты 10.., по `leak`
+/// байт) и рабочий поток 2 с `churn` выделений на кадр; оба выходят.
+fn frames_and_workers(frames: u64, leaks: u32, leak: u64, churn: u64) -> Capture {
+    let id = LocationId::from_raw;
+    let mut c = Capture::new();
+    let mut w = BlockWriter::new();
+    w.begin(Vec::new(), 0, 0, 0);
+    w.def_callsite(
+        id(1),
+        &Location::new("frame", "src/main.rs", 1, "main").with_role(prof_core::Role::Frame),
+    );
+    w.def_callsite(id(2), &Location::new("job", "src/job.rs", 2, "job"));
+    for k in 0..leaks {
+        w.def_callsite(
+            id(10 + k),
+            &Location::new("keep", "src/keep.rs", 10 + k, "keep"),
+        );
+    }
+    w.def_thread(1, 11, "main");
+    w.def_thread(2, 12, "worker");
+    c.ingest_block(&w.finish());
+    for f in 0..frames {
+        let t0 = f * 1_000_000;
+        w.begin(Vec::new(), 1, f, 0);
+        w.frame_mark(t0, id(1));
+        for k in 0..10u64 {
+            let p = 0x10_0000 + k * 64;
+            w.mem_alloc(t0 + 10 + k * 20, &alloc(p, 32));
+            w.mem_free(t0 + 20 + k * 20, p, 0, 0);
+        }
+        if let Ok(k) = u32::try_from(f)
+            && k < leaks
+        {
+            w.zone_begin(t0 + 500, id(10 + k));
+            w.mem_alloc(t0 + 510, &alloc(0x1000_0000 + f * 0x10_0000, leak));
+            w.zone_end(t0 + 600, false);
+        }
+        if f + 1 == frames {
+            w.frame_mark(t0 + 1_000_000, id(1));
+            w.thread_exit(1);
+        }
+        c.ingest_block(&w.finish());
+        w.begin(Vec::new(), 2, f, 0);
+        w.zone_begin(t0 + 1_000, id(2));
+        for k in 0..churn {
+            let p = 0x20_0000 + k * 64;
+            w.mem_alloc(t0 + 1_010 + k * 100, &alloc(p, 48));
+            w.mem_free(t0 + 1_050 + k * 100, p, 0, 0);
+        }
+        w.zone_end(t0 + 900_000, false);
+        if f + 1 == frames {
+            w.thread_exit(2);
+        }
+        c.ingest_block(&w.finish());
+    }
+    c.begin_batch();
+    c
+}
+
+#[test]
+fn alloc_rules_count_every_leak_group_and_only_the_frame_thread_churn() {
+    use prof_core::insights::{self, AllocBudget, Budgets, InsightKind, Severity};
+    // 24 группы по 64 КиБ: итоги — по всем, не по 16 показанным.
+    let c = frames_and_workers(100, 24, 64 << 10, 2_000);
+    let report = insights::run(&c, &Budgets::default(), None);
+    let exit = report
+        .of_kind(InsightKind::AllocLeak)
+        .find(|i| i.key().subject == "exit")
+        .expect("живые на выходе");
+    assert_eq!(exit.metric, f64::from(24 * (64 << 10)));
+    assert_eq!(exit.severity, Severity::Warn, "≥ 1 МиБ");
+    assert!(exit.title.contains("(24 blocks)"), "{}", exit.title);
+    assert!(
+        exit.detail.contains("top 5 of 24 groups"),
+        "{}",
+        exit.detail
+    );
+    // Рабочий поток выделяет 2000 раз за кадр — это не churn кадра.
+    assert_eq!(
+        report.of_kind(InsightKind::AllocChurn).count(),
+        0,
+        "{:#?}",
+        report.of_kind(InsightKind::AllocChurn).collect::<Vec<_>>()
+    );
+    let strict = insights::run(
+        &c,
+        &Budgets {
+            alloc: Some(AllocBudget {
+                per_frame_max: Some(100),
+                ..AllocBudget::default()
+            }),
+            ..Budgets::default()
+        },
+        None,
+    );
+    assert_eq!(strict.of_kind(InsightKind::AllocChurn).count(), 0);
+    // Мелочь на выходе (статики, `OnceLock`) — к сведению; порог — из
+    // бюджета `[alloc] leak_min_bytes`.
+    let small = frames_and_workers(100, 3, 1 << 10, 0);
+    let r = insights::run(&small, &Budgets::default(), None);
+    let exit = r
+        .of_kind(InsightKind::AllocLeak)
+        .find(|i| i.key().subject == "exit")
+        .expect("живые на выходе");
+    assert_eq!(exit.severity, Severity::Info);
+    let low = insights::run(
+        &small,
+        &Budgets {
+            alloc: Some(AllocBudget {
+                leak_min_bytes: Some(1 << 10),
+                ..AllocBudget::default()
+            }),
+            ..Budgets::default()
+        },
+        None,
+    );
+    let exit = low
+        .of_kind(InsightKind::AllocLeak)
+        .find(|i| i.key().subject == "exit")
+        .expect("живые на выходе");
+    assert_eq!(exit.severity, Severity::Warn);
 }

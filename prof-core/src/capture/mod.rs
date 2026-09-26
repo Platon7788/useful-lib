@@ -167,8 +167,9 @@ pub struct Retention {
     /// Хранить не дольше, нс от последнего события. `None` — без предела.
     pub max_age_ns: Option<u64>,
     /// Хранить не больше зон (удержания и ожидания блокировок
-    /// `prof_core::sync` считаются сюда же, по одной на запись). `None` —
-    /// без предела.
+    /// `prof_core::sync` считаются сюда же, по одной на запись; событие
+    /// памяти — по весу [`MEM_EVENT_ZONES`] зон: с точками рядов оно
+    /// занимает втрое больше зоны). `None` — без предела.
     pub max_zones: Option<usize>,
 }
 
@@ -326,7 +327,28 @@ pub struct Capture {
     /// ([`Capture::ingest_paused`]): вне дорожки, чтобы пауза не снимала
     /// её общность со снимками на каждом блоке.
     skipped_seq: FastMap<u32, u64>,
+    /// Конец истории после трёх последних **целых** сливов (старший —
+    /// первым): рубеж сирот и повторов памяти не ниже старшего
+    /// ([`Capture::begin_batch`]).
+    mem_batches: [u64; 3],
+    /// Окно «потоки пишут» водяного знака и страховка рубежа памяти, нс
+    /// ([`Capture::settle_ns`]).
+    settle_ns: u64,
+    /// Конец истории при появлении дорожки (`DefThread` раньше её
+    /// блоков): дорожка без событий держит водяной знак памяти, пока не
+    /// старше окна [`Capture::settle_ns`].
+    lane_born: FastMap<u32, u64>,
 }
+
+/// Окно ожидания отстающих потоков при приёме памяти по умолчанию
+/// ([`Capture::settle_ns`]): 2 с.
+pub const DEFAULT_SETTLE_NS: u64 = 2_000_000_000;
+
+/// Вес события памяти в пределе удержания [`Retention::max_zones`], зон:
+/// событие (64 Б) с точками рядов пула и общего (по 16 Б) против зоны.
+pub const MEM_EVENT_ZONES: usize = (std::mem::size_of::<MemEvent>()
+    + 2 * std::mem::size_of::<(u64, u64)>())
+.div_ceil(std::mem::size_of::<Zone>());
 
 impl Default for Capture {
     fn default() -> Self {
@@ -365,6 +387,9 @@ impl Capture {
             generation: 0,
             max_depth: 0,
             skipped_seq: FastMap::default(),
+            mem_batches: [0; 3],
+            settle_ns: DEFAULT_SETTLE_NS,
+            lane_born: FastMap::default(),
         }
     }
 
@@ -727,7 +752,8 @@ impl Capture {
 
     // ── Приём ───────────────────────────────────────────────────────────
 
-    /// Принять слив профайлера.
+    /// Принять слив профайлера (или часть потока транспорта —
+    /// [`Snapshot::whole_flush`]).
     pub fn ingest(&mut self, snapshot: &Snapshot) {
         self.ingest_part(snapshot, 0..snapshot.blocks.len());
     }
@@ -738,6 +764,11 @@ impl Capture {
     /// графиков принимаются с первой порцией (`blocks.start == 0`), имена
     /// потоков — с последней (`blocks.end == len`). Каждая порция
     /// увеличивает [`Capture::generation`].
+    ///
+    /// Память: события порции применяются до водяного знака (см.
+    /// [`Capture::settle_ns`]); последняя порция слива с
+    /// [`Snapshot::whole_flush`] — граница целых сливов
+    /// ([`Capture::begin_batch`]): применяется всё отложенное.
     pub fn ingest_part(&mut self, snapshot: &Snapshot, blocks: std::ops::Range<usize>) {
         let end = blocks.end.min(snapshot.blocks.len());
         let start = blocks.start.min(end);
@@ -748,8 +779,13 @@ impl Capture {
         for block in &snapshot.blocks[start..end] {
             self.ingest_block_inner(&block.bytes);
         }
-        // Память — партией: события всех потоков порции по времени.
-        self.flush_mem();
+        // Память — партией: события всех потоков порции по времени; конец
+        // целого слива — граница целых сливов.
+        if end == snapshot.blocks.len() && snapshot.whole_flush {
+            self.end_whole_batch();
+        } else {
+            self.flush_mem(false);
+        }
         if end == snapshot.blocks.len() {
             self.ingest_thread_names(snapshot);
         }
@@ -785,7 +821,7 @@ impl Capture {
     /// Системный блок на паузе: всё, кроме событий во времени (они
     /// растянули бы замершую историю). `true` — что-то принято.
     fn ingest_definitions(&mut self, block: &[u8]) -> bool {
-        let Ok(reader) = BlockReader::new(block) else {
+        let Ok(reader) = self.block_reader(block) else {
             self.integrity.malformed_records += 1;
             return false;
         };
@@ -834,7 +870,7 @@ impl Capture {
     /// закрываются последним известным моментом). `true` — зоны закрыты
     /// или поток завершён.
     fn skip_block(&mut self, block: &[u8]) -> bool {
-        let Ok(reader) = BlockReader::new(block) else {
+        let Ok(reader) = self.block_reader(block) else {
             return false;
         };
         let header = reader.header();
@@ -957,7 +993,7 @@ impl Capture {
             StreamItem::Corrupt { .. } => self.integrity.malformed_records += 1,
         });
         self.locks.end_bulk();
-        self.flush_mem();
+        self.flush_mem(true);
         self.mem.set_bulk(false);
         if let Some(f) = footer {
             let at = f.index_offset + crate::format::FRAME_HEADER_BYTES;
@@ -984,31 +1020,105 @@ impl Capture {
         result
     }
 
-    /// Принять один wire-блок (сообщение транспорта). События памяти
-    /// блока применяются сразу (партия из одного блока); при приёме
-    /// сливом ([`Capture::ingest`]) — партией на весь слив.
+    /// Принять один wire-блок (сообщение транспорта) — часть слива:
+    /// события памяти применяются до водяного знака (см.
+    /// [`Capture::settle_ns`]). Транспорт, знающий границы сливов
+    /// продюсера, отмечает их [`Capture::begin_batch`].
     pub fn ingest_block(&mut self, block: &[u8]) {
         self.ingest_block_inner(block);
-        self.flush_mem();
+        self.flush_mem(false);
     }
 
-    /// Применить накопленные события памяти (партию). Рубеж — как у
-    /// уточнения держателей блокировок: наименьший последний момент живых
-    /// потоков, не ниже конца истории на начало позапрошлой партии.
-    fn flush_mem(&mut self) {
-        let frontier = self
-            .lanes
-            .iter()
-            .filter(|l| !l.exited)
-            .map(|l| l.last_ns)
-            .min()
-            .unwrap_or(u64::MAX)
-            .max(self.locks.frontier_floor());
-        self.mem.flush(frontier);
+    /// Граница **целых сливов**: всё принятое до вызова — целые сливы
+    /// продюсера (все кольца слиты на один момент), следующий блок
+    /// начинает новый слив. Для транспорта, принимающего блоками
+    /// ([`Capture::ingest_block`]) и знающего границы сливов (например, по
+    /// флагу «конец слива» сообщения); [`Capture::ingest`] слива с
+    /// [`Snapshot::whole_flush`] отмечает её сам.
+    ///
+    /// Память: отложенные события применяются все (водяной знак не
+    /// нужен), рубеж сирот и повторов поднимается до конца истории два
+    /// целых слива назад — молчащий поток его не держит. Блокировки:
+    /// начало партии уточнения держателей.
+    pub fn begin_batch(&mut self) {
+        self.end_whole_batch();
+        self.locks.begin_batch(self.end_ns);
+    }
+
+    /// Конец целого слива: рубеж памяти по целым сливам, всё отложенное —
+    /// в историю.
+    fn end_whole_batch(&mut self) {
+        self.mem_batches = [self.mem_batches[1], self.mem_batches[2], self.end_ns];
+        self.flush_mem(true);
+    }
+
+    /// Окно ожидания отстающих потоков при приёме памяти, нс (по умолчанию
+    /// [`DEFAULT_SETTLE_NS`] = 2 с).
+    ///
+    /// При приёме частями (без границ целых сливов) события памяти
+    /// применяются до **водяного знака** — наименьшего «последнего
+    /// момента» потоков, писавших за последние `settle_ns` от конца
+    /// истории (блоки потока идут по порядку: раньше этого момента от них
+    /// ничего не придёт), но не ниже «конец − `settle_ns`»; новее ждут
+    /// ([`crate::MemTrack::pending_len`]). Так же **рубеж** (освобождение
+    /// без выделения — окончательно «неизвестный адрес», повтор адреса —
+    /// потерянное освобождение) не ниже «конец − `settle_ns`»: поток,
+    /// отстающий в доставке больше окна, может дать ложную сироту;
+    /// молчащий поток не держит ни знак, ни рубеж дольше окна. Время — по
+    /// данным (конец истории), не по часам приёма: простаивающий приём
+    /// ничего не ждёт и ничего не опрашивает.
+    #[must_use]
+    pub const fn settle_ns(&self) -> u64 {
+        self.settle_ns
+    }
+
+    /// Задать [`Capture::settle_ns`] (0 — не ждать: знак и рубеж — конец
+    /// истории).
+    pub fn set_settle_ns(&mut self, ns: u64) {
+        self.settle_ns = ns;
+    }
+
+    /// Применить отложенные события памяти до водяного знака (`whole` —
+    /// все: граница целых сливов, файл). Рубеж — конец истории два целых
+    /// слива назад, не ниже «конец − `settle_ns`» (см.
+    /// [`Capture::settle_ns`]); на границе целых сливов — ещё и не ниже
+    /// наименьшего последнего момента живых потоков (все известные потоки
+    /// слиты до него). Частями — без него: блок потока, которого ещё нет
+    /// среди дорожек (поток появился в этом сливе), может прийти позже со
+    /// временем раньше этого минимума.
+    fn flush_mem(&mut self, whole: bool) {
+        let floor = self.end_ns.saturating_sub(self.settle_ns);
+        let (mut all, mut recent) = (u64::MAX, u64::MAX);
+        for l in self.lanes.iter().filter(|l| !l.exited) {
+            all = all.min(l.last_ns);
+            // Дорожка без событий (объявлена `DefThread`, блоков ещё нет) —
+            // «пишущая» с момента появления: её первый блок может быть
+            // старше знака.
+            let active = if l.last_ns == 0 {
+                self.lane_born.get(&l.thread_id).copied().unwrap_or(0)
+            } else {
+                l.last_ns
+            };
+            if active >= floor {
+                recent = recent.min(l.last_ns);
+            }
+        }
+        let watermark = if whole { u64::MAX } else { recent.max(floor) };
+        let lanes = if whole { all } else { 0 };
+        let frontier = lanes.max(self.mem_batches[0]).max(floor);
+        self.mem.flush(watermark, frontier);
     }
 
     /// Колсайт зоны события памяти: заданный явно (`explicit` ≠ 0 —
     /// сохранённая история), иначе самая внутренняя открытая зона потока.
+    fn block_reader<'b>(&self, block: &'b [u8]) -> Result<BlockReader<'b>, FormatError> {
+        let minor = self
+            .info
+            .as_deref()
+            .map_or(crate::format::FORMAT_MINOR, |i| i.minor);
+        BlockReader::new(block).map(|r| r.with_minor(minor))
+    }
+
     fn zone_of(&self, lane: Option<usize>, explicit: u32) -> LocationId {
         if explicit != 0 {
             return LocationId::from_raw(explicit);
@@ -1027,7 +1137,7 @@ impl Capture {
     }
 
     fn ingest_block_inner(&mut self, block: &[u8]) {
-        let Ok(reader) = BlockReader::new(block) else {
+        let Ok(reader) = self.block_reader(block) else {
             self.integrity.malformed_records += 1;
             return;
         };
@@ -1048,11 +1158,17 @@ impl Capture {
                 let t = l.last_ns;
                 self.close_from(lane, 0, t);
                 self.locks.on_loss(header.stream_id, t);
+                // Память: выделения и освобождения потока в потерянных
+                // блоках неизвестны.
+                let hi = t.max(info.ticks_to_ns(header.base_tick));
+                self.mem.push_loss(header.stream_id, t, hi);
             }
             self.lane_mut(lane).next_seq = Some(header.seq.saturating_add(1));
             if header.dropped_before > 0 {
                 let t = self.lanes[lane].last_ns;
                 self.locks.on_loss(header.stream_id, t);
+                let hi = t.max(info.ticks_to_ns(header.base_tick));
+                self.mem.push_loss(header.stream_id, t, hi);
                 let l = self.lanes[lane].get_mut();
                 l.dropped = l.dropped.saturating_add(header.dropped_before);
                 self.integrity.dropped_events = self
@@ -1446,6 +1562,7 @@ impl Capture {
         self.lanes.push(CowCell::Own(Lane::new(thread_id, name)));
         let index = self.lanes.len() - 1;
         self.lane_of.insert(thread_id, index);
+        self.lane_born.insert(thread_id, self.end_ns);
         index
     }
 
@@ -1713,6 +1830,8 @@ impl Capture {
             for (i, l) in self.lanes.iter().enumerate() {
                 self.lane_of.insert(l.thread_id, i);
             }
+            let lane_of = &self.lane_of;
+            self.lane_born.retain(|t, _| lane_of.contains_key(t));
         }
         for frames in &mut self.frames {
             frames.retain_since(cut_ns);
@@ -1770,8 +1889,9 @@ impl Capture {
             cut = cut.max(self.end_ns.saturating_sub(keep));
         }
         // Удержания и ожидания блокировок, события памяти — в том же
-        // пределе, что и зоны.
-        let held = self.zone_count + self.locks.len() + self.mem.len();
+        // пределе, что и зоны (событие памяти — по весу в зонах,
+        // `MEM_EVENT_ZONES`).
+        let held = self.zone_count + self.locks.len() + self.mem.len() * MEM_EVENT_ZONES;
         if let Some(max) = retention.max_zones
             && held > max
         {
@@ -1862,10 +1982,13 @@ impl Capture {
         t >= cut
     }
 
-    /// Сколько зон, удержаний и ожиданий блокировок удалит срез `t`
-    /// (предел удержания [`Retention::max_zones`] считает их вместе).
+    /// Сколько зон, удержаний и ожиданий блокировок и событий памяти (по
+    /// весу [`MEM_EVENT_ZONES`]) удалит срез `t` (предел удержания
+    /// [`Retention::max_zones`] считает их вместе).
     fn held_ending_before(&self, t: u64) -> usize {
-        self.zones_ending_before(t) + self.locks.ending_before(t) + self.mem.ending_before(t)
+        self.zones_ending_before(t)
+            + self.locks.ending_before(t)
+            + self.mem.ending_before(t) * MEM_EVENT_ZONES
     }
 
     /// Сколько зон кончилось раньше `t`.
@@ -1891,7 +2014,9 @@ impl Capture {
         let mut mem = std::mem::take(&mut self.mem);
         mem.clear();
         let generation = self.generation;
+        let settle_ns = self.settle_ns;
         *self = Self::new();
+        self.settle_ns = settle_ns;
         self.mem = mem;
         self.control = control;
         self.info = info;

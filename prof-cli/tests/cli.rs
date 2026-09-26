@@ -312,6 +312,10 @@ fn memory_in_info_stats_and_check() {
         .map(|p| p["pool"].as_str().unwrap())
         .collect();
     assert_eq!(pools, ["textures", "heap"]);
+    // Итоги утечек — по всем группам (таблица и группы JSON — первые).
+    assert_eq!(m["leak_groups_total"], 2);
+    assert_eq!(m["leak_bytes_total"], 200 * 1024 + (256 << 10));
+    assert_eq!(m["leak_count_total"], 201);
 
     // Окно: только его события.
     let v: Value = serde_json::from_str(&ok(&[
