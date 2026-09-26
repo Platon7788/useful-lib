@@ -55,11 +55,13 @@ fn idle_with_recording_on_publishes_nothing() {
         let c = live.read();
         c.zone_count() == 1 && c.open_zones().count() == 0
     });
-    // Хвосты публикации (отложенная — через ≤ 16 мс) успокоились.
+    // Коллектор уснул; хвосты публикации (отложенная — через ≤ 16 мс)
+    // успокоились.
+    let wakeups = settle(&p);
     std::thread::sleep(Duration::from_millis(100));
     let stats = live.stats();
     let seen_changes = changes.load(Ordering::Relaxed);
-    let wakeups = p.recorder_stats().collector_wakeups;
+    assert_eq!(p.recorder_stats().collector_wakeups, wakeups);
 
     std::thread::sleep(Duration::from_millis(1_500));
 
@@ -106,10 +108,10 @@ fn zone_closed_after_disable_reaches_history_without_polling() {
     wait_for("начало зоны принято", || {
         live.read().open_zones().count() == 1
     });
+    let before = p.recorder_stats().collector_wakeups;
     p.set_enabled(false);
     // Коллектор замечает выключение и паркуется без таймаута.
-    std::thread::sleep(Duration::from_millis(200));
-    let parked = p.recorder_stats().collector_wakeups;
+    let parked = settle_after(&p, before);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
         p.recorder_stats().collector_wakeups,
@@ -156,19 +158,26 @@ fn implicit_collector_lives_while_live_collectors_do() {
 
 // ── Событийный коллектор (ворота сна, `prof_core::gate`) ────────────────
 
-/// Дождаться, пока коллектор уснёт: счётчик пробуждений не меняется
-/// 150 мс подряд.
+/// Дождаться сна коллектора без таймера (`RecorderStats::collector_asleep`
+/// — наблюдаемый сон, не «N мс без пробуждений»: под нагрузкой поток
+/// коллектора мог просто не успеть проснуться). Число пробуждений в
+/// момент сна.
 fn settle(p: &Profiler) -> u64 {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut last = p.recorder_stats().collector_wakeups;
+    settle_after(p, 0)
+}
+
+/// [`settle`] после пробуждения номер `since`: действие, будившее
+/// коллектор только `unpark` (включение записи, новый синк), флаг сна не
+/// гасит, пока коллектор не проснулся.
+fn settle_after(p: &Profiler, since: u64) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        std::thread::sleep(Duration::from_millis(150));
-        let now = p.recorder_stats().collector_wakeups;
-        if now == last {
-            return now;
+        let s = p.recorder_stats();
+        if s.collector_asleep && s.collector_wakeups > since {
+            return s.collector_wakeups;
         }
-        assert!(Instant::now() < deadline, "коллектор не уснул");
-        last = now;
+        assert!(Instant::now() < deadline, "коллектор не уснул: {s:?}");
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -356,8 +365,9 @@ fn lock_release_after_disable_reaches_history_without_flush() {
     let m = prof_core::sync::Mutex::named("gate.lock", 0u32);
     let guard = m.lock().unwrap();
     wait_for("захват принят", || live.stats().bytes > 0);
+    let before = p.recorder_stats().collector_wakeups;
     p.set_enabled(false);
-    settle(&p);
+    settle_after(&p, before);
     std::thread::sleep(Duration::from_millis(50));
     let bytes = live.stats().bytes;
     // «Отпущена» записанного захвата пишется и при выключенной записи —

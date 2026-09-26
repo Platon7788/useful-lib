@@ -1245,11 +1245,14 @@ impl CallstackId {
 
 /// Наибольшее число кадров в `DefCallstack` на проводе (PROTOCOL §3.5):
 /// длиннее источник не отдаёт, коллектор и транспорт обрезают (ближние к
-/// событию кадры остаются). `prof-alloc` захватывает не больше 62.
+/// событию кадры остаются). Источник стеков — таблица процесса
+/// `prof-stack` (стек ≤ 255 кадров); захват у всех (`prof-alloc`, зоны,
+/// сообщения, ожидания) — не больше 62.
 pub const MAX_CALLSTACK_FRAMES: usize = 255;
 
 /// Наибольший id стека (`DefCallstack`) на проводе (PROTOCOL §3.5):
-/// читатель отвергает больше. `prof-alloc` заводит не больше 2^17.
+/// читатель отвергает больше. Таблица стеков процесса `prof-stack` (одна
+/// у выделений, зон, сообщений и ожиданий) заводит не больше 2^17.
 pub const MAX_CALLSTACK_ID: u32 = 1 << 20;
 
 /// Определение расширения для системного потока.
@@ -1293,12 +1296,17 @@ static SOURCES: Mutex<Vec<&'static dyn DefSource>> = Mutex::new(Vec::new());
 
 /// Зарегистрировать источник определений (один раз на источник, на
 /// процесс; повторная регистрация того же объекта игнорируется).
+///
+/// «Тот же» — тот же адрес **и** тот же тип (указатель с таблицей
+/// методов): источники — обычно статики типов без полей, а статики
+/// нулевого размера разных типов могут лежать по одному адресу —
+/// сравнение только адресов молча теряло второй источник (аудит 5b).
 pub fn register_definitions(source: &'static dyn DefSource) {
     let _quiet = quiet();
     let mut list = SOURCES.lock().unwrap_or_else(PoisonError::into_inner);
     if !list
         .iter()
-        .any(|s| std::ptr::addr_eq(*s as *const dyn DefSource, source as *const dyn DefSource))
+        .any(|s| std::ptr::eq(*s as *const dyn DefSource, source as *const dyn DefSource))
     {
         list.push(source);
     }
@@ -1375,6 +1383,36 @@ pub(crate) fn realloc_words(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Источники-статики нулевого размера разных типов могут лежать по
+    /// одному адресу — регистрируются оба; повтор того же — нет.
+    #[test]
+    fn zero_sized_sources_of_different_types_are_both_registered() {
+        struct A;
+        struct B;
+        impl DefSource for A {
+            fn definitions(&self, from: u64, _: &mut dyn FnMut(Definition<'_>)) -> u64 {
+                from
+            }
+        }
+        impl DefSource for B {
+            fn definitions(&self, from: u64, _: &mut dyn FnMut(Definition<'_>)) -> u64 {
+                from
+            }
+        }
+        static SA: A = A;
+        static SB: B = B;
+        register_definitions(&SA);
+        register_definitions(&SB);
+        register_definitions(&SA);
+        let count = |x: &'static dyn DefSource| {
+            def_sources()
+                .iter()
+                .filter(|s| std::ptr::eq(**s as *const dyn DefSource, x as *const dyn DefSource))
+                .count()
+        };
+        assert_eq!((count(&SA), count(&SB)), (1, 1));
+    }
 
     #[test]
     fn weights_are_unbiased_bounds() {

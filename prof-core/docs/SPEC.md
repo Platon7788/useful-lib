@@ -3239,6 +3239,10 @@ CHANGELOG `prof-symbols` («Hostile and broken files»), README `prof-cli`
   `unwind`. Переполнение стека не ловится — предотвращается: цикл
   областей `LF_FUNC_ID` в потоке IPI (рекурсия `pdb-addr2line` без
   защиты, найдено фаззингом) проверяется до разбора.
+- Найдено фаззингом и закрыто: цикл областей IPI (переполнение стека) и
+  заголовок TPI/IPI с числом записей больше, чем помещается в поток
+  (`pdb2` выделял под него таблицу — 540 МБ у PDB в 2 МБ). Проверки
+  потоков типов — около +15 мс (release) на открытие PDB в 77 МБ (было 23 мс).
 - **Память — от длины файла, не от объявленных размеров.** Свой
   `pdb2::Source`: кусок за пределами файла, поток больше файла, сумма
   сверх `SymbolConfig::pdb_read_limit` (авто 4 × файл + 64 МиБ) — ошибка.
@@ -3280,10 +3284,94 @@ CHANGELOG `prof-symbols` («Hostile and broken files»), README `prof-cli`
 - **Проверки**: `tests/fuzz_pdb.rs` — 2000 мутаций настоящего PDB
   (подопытный `tests/data/fuzzee.rs` собирается `rustc` тулчейна; сид
   `0x5EED_0F5B_A0D1`; каждая четвёртая — через сервис): ни паники наружу,
-  ни зависания, ≤ 79 МБ выделено за итерацию (потолок 256 МиБ), ~2,5 %
-  мутаций — пойманные паники; 10 000 итераций с двумя другими сидами —
-  тоже. Плюс: детерминированная паника, MSF в 2 ГиБ, пересборка, LRU,
-  `Drop` < 50 мс; идентичность — в `tests/resolve.rs`.
+  ни зависания, ≤ 7 МБ выделено за итерацию (потолок 256 МиБ), ~2,5 %
+  мутаций — пойманные паники; исследовательские прогоны с другими сидами
+  (> 60 000 итераций) — чисто после двух исправлений выше. Плюс:
+  детерминированная паника, MSF в 2 ГиБ, заголовки TPI/IPI на 2^31
+  записей, пересборка, LRU, `Drop` < 50 мс; идентичность — в
+  `tests/resolve.rs`; `prof --all-frames` — в тестах prof-cli.
+
+### Аудит фазы 5b — `prof-stack`, `prof-core`, `prof-shm` (26.09.2026)
+
+Ветка `feat/prof-symbols` (useful-lib). Пир-видимые изменения — PROTOCOL
+§3.3, §3.4, §3.5, §3.6 п. 3 и журнал §14 (`PROTO_REV` = 2 и
+`FORMAT_MINOR` = 2 не подняты: всё — необязательные поля в конце payload,
+новая команда и уточнение поведения продюсера).
+
+**Идентичность сборки модуля** (согласованный API для `prof-symbols`):
+
+```text
+prof_core::ModuleIdentity { Unknown, Pdb { guid: [u8; 16], age: u32 }, BuildId(Arc<[u8]>) }
+  is_known(), symbol_key() -> Option<String> (symsrv: GUID + age hex; debuginfod: hex), Display
+prof_core::Module::identity; mem::Definition::Module { .., identity: &ModuleIdentity }
+format::Record::DefModule { .., identity }; BlockWriter::def_module_with(id, base, size, path, &identity)
+format::module_tag::{PDB = 1, BUILD_ID = 2}; format::MAX_BUILD_ID_BYTES = 64
+prof_stack::ModuleIdentity (та же раскладка); ModuleInfo::identity; Definition::Module::identity
+```
+
+GUID — 16 байт в порядке записи `RSDS` (`Data1` u32 LE, `Data2`/`Data3`
+u16 LE, `Data4`). Провод: хвост `DefModule` после `path` — поля `tag u8 ·
+len varint · data` (§3.4 таблица; правила чтения — PROTOCOL §3.5
+«Идентичность сборки»: первое годное поле выигрывает, неизвестное и
+неверной длины — пропуск, оборванное — конец хвоста, запись не
+портится). Продюсер — `prof-stack` `module_of`: каталог отладки
+загруженного образа в памяти (`sys::Image`: чтения в `[0, SizeOfImage)`,
+в заголовках и секциях с `IMAGE_SCN_MEM_READ`, модуль закреплён),
+первая запись CodeView `RSDS`; ELF build-id — вариант контракта (стеков
+на ELF-целях пока нет). Образец `tests/golden/v1_2_module_identity.prof`
+и эмуляция читателя до поля.
+
+**Исправления.**
+
+1. *(крит.)* Переполненная таблица стеков не захватывает слоты (флаг
+   `full`): `intern` после переполнения — проба до первого пустого, ≈ 20
+   нс в release, а не проход всей таблицы (93–137 мкс в хуке
+   `GlobalAlloc`).
+2. *(выс.)* Таблица стеков — `System::alloc_zeroed` (`prof-stack`
+   `src/zeroed.rs`), страницы по мере роста: заведение ≈ 20 мкс и
+   +≈ 30 КиБ рабочего набора вместо ≈ 4 мс и ≈ 19 МиБ.
+3. *(сред.)* `watch_modules` закрепляет модуль обработчика уведомлений
+   загрузчика (`LdrAddRefDll`, `LDR_ADDREF_DLL_PIN`) — отписки нет, и
+   обработчик не остаётся в выгруженной DLL; не закрепился — не
+   подписывается.
+4. *(сред.)* Модуль адреса стека — на момент захвата: поколение
+   загрузчика в записи стека + кольцо снимков уведомлений (64); DLL,
+   выгруженная между захватом и сливом, определяется из снимка, адрес,
+   куда DLL загрузили позже, ей не приписывается (`Stats::stale_modules`
+   — кольцо перезаписано).
+5. Второй проход источников определений после колец: стек, заведённый
+   во время слива, — в том же сливе (у `shutdown` раньше — никогда).
+6. `RecorderStats::collector_asleep` — наблюдаемый сон коллектора;
+   тесты «в простое ни одного пробуждения» ждут его (дедлайн 30 с), а не
+   «N мс без пробуждений» (`recording.rs`, `live_idle.rs`, `fast.rs`,
+   `fast_wake.rs`).
+7. Флак `prof-shm/tests/memory.rs` (`unknown_frees`, и на master): слив
+   с `FLAG_FLUSH_END` не включал кольца, заведённые потоками во время
+   слива, — «целый» слив нёс освобождения без выделений потока, дорожки
+   которого вьюер ещё не знал. Коллектор дочитывает такие кольца в тот
+   же слив (PROTOCOL §3.3 «Что значит „целый“»). Под нагрузкой (6
+   процессов теста параллельно): до — 6 падений на 318 прогонов, после —
+   0 на 240.
+
+**Документы.** Испорченный `callstack_id` (`ZoneBeginEx`, `LockWait`) —
+событие без стека, запись принимается (код приведён к тексту §3.6 п. 3:
+раньше оборванный varint терял запись); `CONTROL` kind 4 — стек колсайта
+из вьюера (`Control::CallsiteStack`, id проверяется как у kind 1); пределы
+стеков — таблица процесса `prof-stack` (≤ 62 кадра захвата, ≤ 2^17
+стеков); PROTOCOL §13 — «стеки сообщений уже хранил» неверно (вьюер фазы
+6 поле разбирал, но не хранил).
+
+**Проверки.** `cargo fmt --all --check`, `cargo clippy --workspace
+--all-targets --all-features -- -D warnings`, `cargo test --workspace
+--all-features` ×3 под нагрузкой (параллельная release-сборка), loom
+(`prof-stack` `loom_model`, `prof-core` `tests/loom.rs`), `cargo test -p
+prof-core --release --test callstack`. Новые тесты: `prof-stack`
+`tests/modules.rs`, `tests/module_journal.rs`, `tests/table_init.rs`,
+`overflowed_*`; `prof-core` `ring_registered_during_the_drain_is_drained_in_it`,
+`definitions_created_during_the_drain_land_in_the_same_drain`,
+`tail_callstack_tests`, `module_identity_tests`, golden
+`v1_2_module_identity`; `prof-shm` — kind 4 через транспорт
+(`tests/callstacks.rs`), идентичность в `DEFS` и у вьюера.
 
 ### Аудит фазы 5b — UI (26.09.2026)
 

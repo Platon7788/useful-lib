@@ -279,18 +279,18 @@ fn thread_exit_while_off(env: &Env) {
     ready_rx.recv().unwrap();
     let with_ring = p.recorder_stats();
     assert_eq!(with_ring.threads, base.threads + 1);
+    let before = p.recorder_stats().collector_wakeups;
     p.set_enabled(false);
-    // Коллектор паркуется (счётчик пробуждений замер).
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut last = p.recorder_stats().collector_wakeups;
+    // Коллектор уснул (наблюдаемо, `collector_asleep`) после пробуждения
+    // выключением.
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        std::thread::sleep(Duration::from_millis(100));
-        let now = p.recorder_stats().collector_wakeups;
-        if now == last {
+        let s = p.recorder_stats();
+        if s.collector_asleep && s.collector_wakeups > before {
             break;
         }
-        assert!(Instant::now() < deadline, "коллектор не паркуется");
-        last = now;
+        assert!(Instant::now() < deadline, "коллектор не уснул: {s:?}");
+        std::thread::sleep(Duration::from_millis(2));
     }
     go_tx.send(()).unwrap();
     worker.join().unwrap();

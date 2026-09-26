@@ -197,7 +197,9 @@ let profiler = Profiler::builder()
         ..CallstackConfig::DEFAULT
     })
     .build();
-// At run time (viewer, CLI): any callsite by id or by name mask.
+// At run time: any callsite by id or by name mask (in process); an external
+// viewer sets a callsite's stack over prof-shm (`Control::CallsiteStack`,
+// CONTROL kind 4: callsite id + depth).
 prof_core::set_callsite_stack_by_name("render::*", prof_core::CallsiteStack::Depth(16));
 # load(); upload(); drop(profiler);
 ```

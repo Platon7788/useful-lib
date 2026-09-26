@@ -8,8 +8,10 @@
 //! * **зоны** — колсайты со стеком: `profile_scope!("имя", callstack)` /
 //!   `profile_scope!("имя", callstack = 16)`, атрибут
 //!   `#[profile(callstack)]` / `#[profile(callstack = 16)]` или настройка
-//!   во время работы ([`crate::set_callsite_stack`],
-//!   [`crate::set_callsite_stack_by_name`] — вьюер, CLI);
+//!   во время работы: [`crate::set_callsite_stack`],
+//!   [`crate::set_callsite_stack_by_name`] в процессе, из внешнего вьюера
+//!   — команда `prof-shm` `CONTROL` kind 4 (`Control::CallsiteStack`: id
+//!   колсайта и глубина, PROTOCOL §3.4);
 //! * **сообщения** уровня не ниже [`CallstackConfig::messages`];
 //! * **ожидания блокировок** `prof_core::sync` (стек места ожидания) —
 //!   [`CallstackConfig::lock_waits`].

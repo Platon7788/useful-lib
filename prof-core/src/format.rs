@@ -2073,6 +2073,18 @@ impl BlockWriter {
 
 // ── Блок: чтение ────────────────────────────────────────────────────────
 
+/// `callstack_id` — последнее необязательное поле записи (`ZoneBeginEx`
+/// с флагом `callstack`, `LockWait`; PROTOCOL §3.6 п. 3): нет байтов,
+/// оборванный или слишком длинный varint, значение больше `u32` — 0
+/// («без стека»), запись не теряется.
+fn tail_callstack(c: &mut Cursor<'_>) -> u32 {
+    c.opt_varint()
+        .ok()
+        .flatten()
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0)
+}
+
 /// Необязательное поле-id в конце payload (нет — 0).
 fn opt_u32(c: &mut Cursor<'_>) -> Result<u32, FormatError> {
     match c.opt_varint()? {
@@ -2517,12 +2529,11 @@ impl<'a> BlockReader<'a> {
                 } else {
                     None
                 };
-                // Стек — последним полем: испорченный (усечённый) id — зона
-                // без стека, а не потеря записи.
+                // Стек — последним полем: испорченный (нет байтов,
+                // оборванный varint, больше u32) id — зона без стека, а не
+                // потеря записи (PROTOCOL §3.6 п. 3).
                 let callstack = if flags & zone_flags::CALLSTACK != 0 {
-                    c.opt_varint()?
-                        .and_then(|v| u32::try_from(v).ok())
-                        .unwrap_or(0)
+                    tail_callstack(&mut c)
                 } else {
                     0
                 };
@@ -2562,10 +2573,7 @@ impl<'a> BlockReader<'a> {
                 tick: self.time(&mut c)?,
                 lock: id(c.varint()?),
                 instance: c.varint_u32()?,
-                callstack: c
-                    .opt_varint()?
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(0),
+                callstack: tail_callstack(&mut c),
             },
             kind::LOCK_OBTAIN => Record::LockObtain {
                 tick: self.time(&mut c)?,
@@ -4304,5 +4312,61 @@ mod module_identity_tests {
         let mut p = head();
         p.extend_from_slice(&[module_tag::PDB, 0x80]);
         assert_eq!(read_module(&p).unwrap(), ModuleIdentity::Unknown);
+    }
+}
+
+/// `callstack_id` последним полем (PROTOCOL §3.6 п. 3): испорченный id —
+/// событие без стека, запись не теряется.
+#[cfg(test)]
+mod tail_callstack_tests {
+    use super::*;
+
+    /// Записи `ZoneBeginEx` (флаг `callstack`) и `LockWait` с хвостом
+    /// `tail` на месте `callstack_id`: `(стек зоны, стек ожидания)`.
+    fn read(tail: &[u8]) -> (u32, u32) {
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 1, 0, 0);
+        let mut zone = vec![1, zone_flags::CALLSTACK as u8];
+        zone.extend_from_slice(tail);
+        w.raw_timed(kind::ZONE_BEGIN_EX, 100, &zone);
+        let mut wait = vec![2, 7];
+        wait.extend_from_slice(tail);
+        w.raw_timed(kind::LOCK_WAIT, 110, &wait);
+        let block = w.finish();
+        let recs: Vec<Record<'_>> = BlockReader::new(&block)
+            .unwrap()
+            .map(|r| r.expect("запись не теряется"))
+            .collect();
+        let zone = match &recs[0] {
+            Record::ZoneBegin {
+                tick, callstack, ..
+            } => {
+                assert_eq!(*tick, 100);
+                *callstack
+            }
+            other => panic!("{other:?}"),
+        };
+        let wait = match &recs[1] {
+            Record::LockWait {
+                tick,
+                instance,
+                callstack,
+                ..
+            } => {
+                assert_eq!((*tick, *instance), (110, 7), "время цепочки не сбито");
+                *callstack
+            }
+            other => panic!("{other:?}"),
+        };
+        (zone, wait)
+    }
+
+    #[test]
+    fn broken_callstack_id_means_no_stack_not_a_lost_record() {
+        assert_eq!(read(&[5]), (5, 5));
+        assert_eq!(read(&[]), (0, 0), "нет байтов");
+        assert_eq!(read(&[0x85]), (0, 0), "оборванный varint");
+        assert_eq!(read(&[0x80, 0x80, 0x80, 0x80, 0x10]), (0, 0), "больше u32");
+        assert_eq!(read(&[0xFF; 11]), (0, 0), "varint длиннее u64");
     }
 }

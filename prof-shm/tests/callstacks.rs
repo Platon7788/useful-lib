@@ -119,5 +119,34 @@ fn zone_and_message_stacks_reach_a_late_viewer() {
         })
     });
     assert_eq!(session.stats().lost_messages, 0);
+
+    // Стек колсайта из вьюера (`CONTROL` kind 4): id — как у kind 1.
+    let site = cap
+        .locations()
+        .iter()
+        .position(|l| l.name == "shm_early")
+        .map(|i| prof_core::LocationId::from_raw(u32::try_from(i + 1).unwrap()))
+        .unwrap();
+    session
+        .send_control(prof_shm::Control::CallsiteStack(
+            site,
+            prof_core::CallsiteStack::Depth(3),
+        ))
+        .unwrap();
+    until(
+        "стек колсайта задан вьюером",
+        || prof_core::callsite_stack(site) == prof_core::CallsiteStack::Depth(3),
+    );
+    session
+        .send_control(prof_shm::Control::CallsiteStack(
+            prof_core::LocationId::from_raw(4_000_000),
+            prof_core::CallsiteStack::Default,
+        ))
+        .unwrap();
+    until(
+        "неизвестный колсайт отвергнут",
+        || producer.stats().rejected_controls == 1,
+    );
+    assert_eq!(producer.stats().controls, 1);
     drop(producer);
 }

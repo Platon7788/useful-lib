@@ -353,6 +353,15 @@ pub struct RecorderStats {
     /// (включена запись или нет) он спит без таймера: будит первая запись
     /// после сна.
     pub collector_wakeups: u64,
+    /// Фоновый коллектор спит без таймера: последнее его пробуждение
+    /// ([`RecorderStats::collector_wakeups`]) кончилось сном по воротам, и
+    /// бит «спит» стоит (запись, снявшая бит, будит его — флаг гаснет
+    /// сразу). Для проверок «в простое ни одного пробуждения» без
+    /// угадывания времени. Действие, будящее коллектор только `unpark`
+    /// (включение записи, новый синк), флаг не гасит, пока коллектор не
+    /// проснулся: ждите сна **после** пробуждения, следующего за
+    /// действием (`collector_wakeups` больше прежнего).
+    pub collector_asleep: bool,
 }
 
 static NEXT_PROFILER: AtomicU64 = AtomicU64::new(1);
@@ -437,6 +446,9 @@ struct Shared {
     filtered_total: AtomicU64,
     /// Пробуждений фонового коллектора.
     collector_wakeups: AtomicU64,
+    /// Номер пробуждения коллектора, кончившегося сном без таймера
+    /// (`u64::MAX` — не было): совпадает с `collector_wakeups` — спит.
+    collector_slept: AtomicU64,
     /// Кольца, зарегистрированные писателями и ещё не подхваченные
     /// коллектором.
     new_rings: Mutex<Vec<Arc<RingEntry>>>,
@@ -689,6 +701,7 @@ impl Profiler {
                 dropped_total: AtomicU64::new(0),
                 filtered_total: AtomicU64::new(0),
                 collector_wakeups: AtomicU64::new(0),
+                collector_slept: AtomicU64::new(u64::MAX),
                 new_rings: Mutex::new(Vec::new()),
                 app_info: Mutex::new(Vec::new()),
                 settings: Mutex::new(settings),
@@ -845,8 +858,18 @@ impl Profiler {
             filtered_zones: s.filtered_total.load(Ordering::Relaxed),
             muted_callsites: control::muted_callsites().len(),
             fast_path: self.uses_fast_path(),
-            collector_wakeups: s.collector_wakeups.load(Ordering::Relaxed),
+            collector_wakeups: s.collector_wakeups.load(Ordering::Acquire),
+            collector_asleep: self.collector_asleep(),
         }
+    }
+
+    /// Фоновый коллектор спит без таймера ([`RecorderStats::collector_asleep`]).
+    fn collector_asleep(&self) -> bool {
+        let s = &self.shared;
+        let before = s.collector_wakeups.load(Ordering::Acquire);
+        let slept = s.collector_slept.load(Ordering::Acquire);
+        let asleep = slept == before && s.hot.gate.is_sleeping();
+        asleep && s.collector_wakeups.load(Ordering::Acquire) == before && self.collector_running()
     }
 
     /// Все потери: учтённые коллектором плюс ещё не слитые из колец.
@@ -2436,7 +2459,7 @@ fn collector_loop(weak: &Weak<Shared>, stop: &AtomicBool, interval: Duration) {
     let mut empty = 0u32;
     loop {
         let Some(shared) = weak.upgrade() else { return };
-        shared.collector_wakeups.fetch_add(1, Ordering::Relaxed);
+        let wakeup = shared.collector_wakeups.fetch_add(1, Ordering::AcqRel) + 1;
         let drained = shared.drain_bytes();
         if stop.load(Ordering::Acquire) {
             return;
@@ -2475,6 +2498,11 @@ fn collector_loop(weak: &Weak<Shared>, stop: &AtomicBool, interval: Duration) {
                 }
             }
         };
+        if forever {
+            // Наблюдаемо (`RecorderStats::collector_asleep`): это
+            // пробуждение кончилось сном без таймера.
+            shared.collector_slept.store(wakeup, Ordering::Release);
+        }
         drop(shared);
         if forever {
             std::thread::park();
@@ -2864,6 +2892,28 @@ impl Shared {
         c.census_since = Some(now);
     }
 
+    /// Принять кольца, заведённые потоками с прошлого приёма: число
+    /// принятых.
+    fn adopt_new_rings(&self, c: &mut Consumer) -> usize {
+        let mut new = lock(&self.new_rings);
+        let n = new.len();
+        for entry in new.drain(..) {
+            let mut transcoder = Transcoder::new(entry.thread_id);
+            self.configure(&c.settings, &mut transcoder);
+            c.rings.push(RingState {
+                reader: RingReader::new(Arc::clone(&entry.ring)),
+                transcoder,
+                entry,
+                dropped_seen: 0,
+                filtered_seen: 0,
+                announced: None,
+                done: false,
+            });
+            c.threads_dirty = true;
+        }
+        n
+    }
+
     fn drain(&self, c: &mut Consumer, out: &mut Snapshot) {
         // Выделения слива (блоки, синки) — память профайлера, не
         // программы: их запись порождала бы новые события на каждом сливе.
@@ -2888,23 +2938,7 @@ impl Shared {
             }
         }
         // Новые кольца.
-        {
-            let mut new = lock(&self.new_rings);
-            for entry in new.drain(..) {
-                let mut transcoder = Transcoder::new(entry.thread_id);
-                self.configure(&c.settings, &mut transcoder);
-                c.rings.push(RingState {
-                    reader: RingReader::new(Arc::clone(&entry.ring)),
-                    transcoder,
-                    entry,
-                    dropped_seen: 0,
-                    filtered_seen: 0,
-                    announced: None,
-                    done: false,
-                });
-                c.threads_dirty = true;
-            }
-        }
+        self.adopt_new_rings(c);
         // Переименования.
         for r in &c.rings {
             let name = lock(&r.entry.name);
@@ -2913,15 +2947,7 @@ impl Shared {
             }
         }
         if c.threads_dirty {
-            c.threads = c
-                .rings
-                .iter()
-                .map(|r| ThreadDef {
-                    stream_id: r.entry.thread_id,
-                    os_tid: r.entry.os_tid,
-                    name: Arc::clone(&lock(&r.entry.name)),
-                })
-                .collect();
+            c.threads = thread_defs(c);
         }
         // Авто-приглушение по переписи прошлых сливов: изменения попадут
         // в этот же слив через журнал.
@@ -2947,15 +2973,7 @@ impl Shared {
         }
         c.plots_sent = c.plots_sent.max(plots.len());
         // Определения расширений (стеки, модули `prof-alloc`).
-        let sources = crate::mem::def_sources();
-        if c.def_cursors.len() < sources.len() {
-            c.def_cursors.resize(sources.len(), 0);
-        }
-        for (i, source) in sources.iter().enumerate() {
-            let from = c.def_cursors[i];
-            let to = source.definitions(from, &mut |d| write_definition(sys.writer(c, out), d));
-            c.def_cursors[i] = to;
-        }
+        define_new(c, out, &mut sys);
         // Учёт памяти перезапущен (после паузы или смены семплинга) —
         // отметка, если записи памяти уже были (иначе перезапускать нечего)
         // или включён семплинг (история узнаёт шаг).
@@ -2966,19 +2984,7 @@ impl Shared {
                 sys.writer(c, out).mem_sample_mark(epoch.tick, epoch.sample);
             }
         }
-        if c.threads_dirty {
-            for i in 0..c.rings.len() {
-                let name = Arc::clone(&lock(&c.rings[i].entry.name));
-                let (thread_id, os_tid) = (c.rings[i].entry.thread_id, c.rings[i].entry.os_tid);
-                match c.rings[i].announced.take() {
-                    Some(prev) if Arc::ptr_eq(&prev, &name) => {}
-                    Some(_) => sys.writer(c, out).thread_rename(thread_id, &name),
-                    None => sys.writer(c, out).def_thread(thread_id, os_tid, &name),
-                }
-                c.rings[i].announced = Some(name);
-            }
-            c.threads_dirty = false;
-        }
+        announce_threads(c, out, &mut sys);
         {
             let infos = lock(&self.app_info);
             for text in infos.iter().skip(c.app_info_sent) {
@@ -3016,23 +3022,43 @@ impl Shared {
         sys.finish(c, out);
 
         // Кольца потоков.
-        let mut finished = false;
-        let census = c.settings.auto_mute.is_some();
-        let mut filtered = 0;
-        for r in &mut c.rings {
-            finished |= drain_ring(r, out);
-            c.mem_seen |= r.transcoder.memory_records() > 0;
-            filtered += r.transcoder.filtered_zones() - r.filtered_seen;
-            r.filtered_seen = r.transcoder.filtered_zones();
-            if census {
-                let acc = &mut c.census;
-                r.transcoder.take_census(|id, n, ticks| {
-                    let e = acc.entry(id.raw()).or_insert((0, 0));
-                    e.0 += n;
-                    e.1 = e.1.saturating_add(ticks);
-                });
+        let (mut finished, mut filtered) = drain_rings(c, 0, out);
+        // Кольца, заведённые потоками уже во время слива (после приёма
+        // новых колец выше), — дочитать в этот же слив, пока новые не
+        // кончатся. Иначе слив «целый» только для известных потоков:
+        // событие уже прочитанного кольца может следовать за событием
+        // нового (выделение в новом потоке → освобождение в старом), и
+        // вьюер, получивший слив с флагом «конец слива», счёл бы
+        // освобождение «без выделения» (флак `prof-shm/tests/memory.rs`,
+        // аудит 5b). Кольцо заводится до первой публикации в нём, и
+        // заведение видно здесь под тем же замком — всё, что опубликовано
+        // до чтения прочитанных колец, дочитывается.
+        let mut adopted = false;
+        loop {
+            let first = c.rings.len();
+            if self.adopt_new_rings(c) == 0 {
+                break;
             }
+            adopted = true;
+            let (f, n) = drain_rings(c, first, out);
+            finished |= f;
+            filtered += n;
         }
+        // Второй проход определений: стеки, заведённые уже после первого
+        // (между сбором определений и чтением колец), чьи события только
+        // что слиты, — в этом же сливе, системным блоком после колец
+        // (читатель разрешает стеки лениво, PROTOCOL §3.5 п. 3). Иначе
+        // стек последнего события перед `shutdown` остался бы в файле без
+        // `DefCallstack`: следующего слива нет. Новых — ни блока. Потоки,
+        // чьи кольца дочитаны выше, объявляются здесь же.
+        let mut late = SysBlock::default();
+        define_new(c, out, &mut late);
+        if adopted {
+            c.threads = thread_defs(c);
+            out.threads = Arc::clone(&c.threads);
+            announce_threads(c, out, &mut late);
+        }
+        late.finish(c, out);
         self.filtered_total.fetch_add(filtered, Ordering::Relaxed);
         self.dropped_total
             .fetch_add(out.dropped_events, Ordering::Relaxed);
@@ -3041,15 +3067,7 @@ impl Shared {
             c.rings.retain(|r| !r.done);
             let removed = before - c.rings.len();
             self.threads.fetch_sub(removed, Ordering::Relaxed);
-            c.threads = c
-                .rings
-                .iter()
-                .map(|r| ThreadDef {
-                    stream_id: r.entry.thread_id,
-                    os_tid: r.entry.os_tid,
-                    name: Arc::clone(&lock(&r.entry.name)),
-                })
-                .collect();
+            c.threads = thread_defs(c);
             out.threads = Arc::clone(&c.threads);
         }
         // Калибровка часов (TSC ↔ ОС) — только вместе с данными: она
@@ -3227,6 +3245,74 @@ fn clip_path(path: &str) -> std::borrow::Cow<'_, str> {
         end -= 1;
     }
     std::borrow::Cow::Owned(format!("{}…", &path[..end]))
+}
+
+/// Слить кольца `c.rings[from..]`: `(поток завершён и слит, зон выброшено
+/// фильтром)`.
+fn drain_rings(c: &mut Consumer, from: usize, out: &mut Snapshot) -> (bool, u64) {
+    let mut finished = false;
+    let census = c.settings.auto_mute.is_some();
+    let mut filtered = 0;
+    for r in &mut c.rings[from..] {
+        finished |= drain_ring(r, out);
+        c.mem_seen |= r.transcoder.memory_records() > 0;
+        filtered += r.transcoder.filtered_zones() - r.filtered_seen;
+        r.filtered_seen = r.transcoder.filtered_zones();
+        if census {
+            let acc = &mut c.census;
+            r.transcoder.take_census(|id, n, ticks| {
+                let e = acc.entry(id.raw()).or_insert((0, 0));
+                e.0 += n;
+                e.1 = e.1.saturating_add(ticks);
+            });
+        }
+    }
+    (finished, filtered)
+}
+
+/// Таблица потоков потребителя по его кольцам.
+fn thread_defs(c: &Consumer) -> Arc<[ThreadDef]> {
+    c.rings
+        .iter()
+        .map(|r| ThreadDef {
+            stream_id: r.entry.thread_id,
+            os_tid: r.entry.os_tid,
+            name: Arc::clone(&lock(&r.entry.name)),
+        })
+        .collect()
+}
+
+/// Объявить новые потоки (`DefThread`) и переименования
+/// (`ThreadRename`) в системный блок `sys`, если таблица потоков менялась.
+fn announce_threads(c: &mut Consumer, out: &mut Snapshot, sys: &mut SysBlock) {
+    if !c.threads_dirty {
+        return;
+    }
+    for i in 0..c.rings.len() {
+        let name = Arc::clone(&lock(&c.rings[i].entry.name));
+        let (thread_id, os_tid) = (c.rings[i].entry.thread_id, c.rings[i].entry.os_tid);
+        match c.rings[i].announced.take() {
+            Some(prev) if Arc::ptr_eq(&prev, &name) => {}
+            Some(_) => sys.writer(c, out).thread_rename(thread_id, &name),
+            None => sys.writer(c, out).def_thread(thread_id, os_tid, &name),
+        }
+        c.rings[i].announced = Some(name);
+    }
+    c.threads_dirty = false;
+}
+
+/// Новые определения расширений всех источников (с позиции потребителя)
+/// — в системный блок `sys`.
+fn define_new(c: &mut Consumer, out: &mut Snapshot, sys: &mut SysBlock) {
+    let sources = crate::mem::def_sources();
+    if c.def_cursors.len() < sources.len() {
+        c.def_cursors.resize(sources.len(), 0);
+    }
+    for (i, source) in sources.iter().enumerate() {
+        let from = c.def_cursors[i];
+        let to = source.definitions(from, &mut |d| write_definition(sys.writer(c, out), d));
+        c.def_cursors[i] = to;
+    }
 }
 
 /// Определение расширения — в системный блок. Стек — не длиннее

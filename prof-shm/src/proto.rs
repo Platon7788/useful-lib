@@ -42,7 +42,7 @@
 //! Пульса нет: смерть пира xshm замечает сам (удерживаемый handle
 //! процесса, 1–4 мс) — никаких периодических сообщений в простое.
 
-use prof_core::{CallsiteState, LocationId};
+use prof_core::{CallsiteStack, CallsiteState, LocationId};
 
 /// Версия протокола (регистрация в лобби, `ClientRegistration::revision`).
 pub const PROTO_REV: u16 = 2;
@@ -240,6 +240,11 @@ pub enum Control {
     MinZoneNs(u64),
     /// Включить / выключить запись.
     Enabled(bool),
+    /// Стек колсайта (`prof_core::set_callsite_stack`): зона пишется со
+    /// стеком вызовов этой глубины (id — из определений этого продюсера).
+    /// На проводе — байт глубины: 0 — без стека, 1..=62 — кадров (больше
+    /// 62 — 62), `0xFF` — глубина профайлера (`CallsiteStack::to_raw`).
+    CallsiteStack(LocationId, CallsiteStack),
 }
 
 impl Control {
@@ -258,6 +263,11 @@ impl Control {
             Self::Enabled(on) => {
                 out.push(3);
                 out.push(u8::from(on));
+            }
+            Self::CallsiteStack(id, stack) => {
+                out.push(4);
+                out.extend_from_slice(&id.raw().to_le_bytes());
+                out.push(stack.to_raw());
             }
         }
     }
@@ -279,6 +289,14 @@ impl Control {
                 rest.get(0..8)?.try_into().ok()?,
             ))),
             3 => Some(Self::Enabled(*rest.first()? != 0)),
+            4 => {
+                let id = u32::from_le_bytes(rest.get(0..4)?.try_into().ok()?);
+                let depth = *rest.get(4)?;
+                Some(Self::CallsiteStack(
+                    LocationId::from_raw(id),
+                    CallsiteStack::from_raw(depth),
+                ))
+            }
             _ => None,
         }
     }
@@ -330,6 +348,9 @@ mod tests {
             Control::CallsiteState(LocationId::from_raw(7), CallsiteState::Off),
             Control::MinZoneNs(250),
             Control::Enabled(false),
+            Control::CallsiteStack(LocationId::from_raw(9), CallsiteStack::Depth(16)),
+            Control::CallsiteStack(LocationId::from_raw(9), CallsiteStack::Default),
+            Control::CallsiteStack(LocationId::from_raw(9), CallsiteStack::Off),
         ] {
             let mut p = Vec::new();
             c.encode(&mut p);
@@ -337,6 +358,16 @@ mod tests {
         }
         assert_eq!(Control::decode(&[9]), None);
         assert_eq!(Control::decode(&[1, 0]), None);
+        assert_eq!(Control::decode(&[4, 1, 0, 0, 0]), None, "нет байта глубины");
+        // Глубина больше 62 — 62 (как `set_callsite_stack`).
+        assert_eq!(
+            Control::decode(&[4, 1, 0, 0, 0, 100]).map(|c| {
+                let mut p = Vec::new();
+                c.encode(&mut p);
+                p
+            }),
+            Some(vec![4, 1, 0, 0, 0, 62])
+        );
     }
 
     #[test]

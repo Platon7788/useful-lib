@@ -12,19 +12,13 @@ use std::time::{Duration, Instant};
 
 use prof_core::{ChannelSink, Profiler, Snapshot};
 
-/// Дождаться, пока коллектор уснёт: счётчик пробуждений не меняется
-/// 150 мс подряд.
+/// Дождаться сна коллектора без таймера (`RecorderStats::collector_asleep`
+/// — наблюдаемый сон, а не «150 мс без пробуждений»).
 fn settle(p: &Profiler) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut last = p.recorder_stats().collector_wakeups;
-    loop {
-        std::thread::sleep(Duration::from_millis(150));
-        let now = p.recorder_stats().collector_wakeups;
-        if now == last {
-            return;
-        }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !p.recorder_stats().collector_asleep {
         assert!(Instant::now() < deadline, "коллектор не уснул");
-        last = now;
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 

@@ -325,18 +325,32 @@ impl Handler {
     /// Команда вьюера: id колсайта — только из таблицы последнего слива
     /// (иначе чужой или испорченный id раздувал бы таблицы состояний
     /// профайлера).
+    /// Id колсайта — в таблице последнего слива (`1..=N`).
+    fn known_callsite(&self, id: LocationId) -> bool {
+        let known = lock(&self.state.queue)
+            .tables
+            .as_ref()
+            .map_or(0, |t| t.locations.len());
+        let raw = id.raw() as usize;
+        raw != 0 && raw <= known
+    }
+
     fn apply(&self, c: Control) -> bool {
         match c {
             Control::CallsiteState(id, state) => {
-                let known = lock(&self.state.queue)
-                    .tables
-                    .as_ref()
-                    .map_or(0, |t| t.locations.len());
-                let raw = id.raw() as usize;
-                if raw == 0 || raw > known {
+                if !self.known_callsite(id) {
                     return false;
                 }
                 prof_core::set_callsite_state(id, state);
+            }
+            Control::CallsiteStack(id, stack) => {
+                if !self.known_callsite(id) {
+                    return false;
+                }
+                // Без фичи `callstack` у prof-core или на цели без стеков
+                // `set_callsite_stack` ничего не запоминает — команда
+                // принята и ничего не меняет (PROTOCOL §3.4).
+                prof_core::set_callsite_stack(id, stack);
             }
             Control::MinZoneNs(ns) => self.profiler.set_min_zone_ns(ns),
             Control::Enabled(on) => self.profiler.set_enabled(on),

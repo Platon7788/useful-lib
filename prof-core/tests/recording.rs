@@ -686,9 +686,11 @@ fn background_collector_sleeps_while_recording_is_off_and_wakes_on_enable() {
     let p = Profiler::builder().clock(ClockSource::Manual).build();
     assert!(!p.is_enabled());
     assert!(p.start_collector(Duration::from_millis(1)));
-    // Дождаться парковки (счётчик пробуждений замер), без угадывания
+    // Дождаться сна (наблюдаемого: `collector_asleep`), без угадывания
     // времени: перед сном коллектор делает пустые сливы и барьер процесса.
-    let parked = wait_parked(&p);
+    // Раньше «парковкой» считались 100 мс без пробуждений — под нагрузкой
+    // поток коллектора за них мог ещё не стартовать.
+    let parked = wait_asleep(&p, 0);
     std::thread::sleep(Duration::from_millis(200));
     assert!(
         p.recorder_stats().collector_wakeups == parked,
@@ -707,7 +709,7 @@ fn background_collector_sleeps_while_recording_is_off_and_wakes_on_enable() {
         );
         p.advance(10);
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut zones = 0;
     while zones == 0 {
         assert!(Instant::now() < deadline, "коллектор не проснулся");
@@ -720,19 +722,18 @@ fn background_collector_sleeps_while_recording_is_off_and_wakes_on_enable() {
     p.stop_collector();
 }
 
-/// Ждать, пока коллектор запаркуется: счётчик пробуждений не меняется
-/// 100 мс подряд. Возвращает его значение.
-fn wait_parked(p: &Profiler) -> u64 {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut last = p.recorder_stats().collector_wakeups;
+/// Ждать сна коллектора без таймера (`RecorderStats::collector_asleep`)
+/// после пробуждения номер `since` (действие, будившее коллектор, —
+/// раньше; 0 — после старта). Возвращает число пробуждений в момент сна.
+fn wait_asleep(p: &Profiler, since: u64) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        thread::sleep(Duration::from_millis(100));
-        let now = p.recorder_stats().collector_wakeups;
-        if now == last {
-            return now;
+        let s = p.recorder_stats();
+        if s.collector_asleep && s.collector_wakeups > since {
+            return s.collector_wakeups;
         }
-        assert!(Instant::now() < deadline, "коллектор не паркуется");
-        last = now;
+        assert!(Instant::now() < deadline, "коллектор не уснул: {s:?}");
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -764,8 +765,9 @@ fn thread_exit_while_recording_off_frees_ring() {
     assert_eq!(with_ring.threads, base.threads + 1);
     assert!(with_ring.memory_used > base.memory_used);
 
+    let before = p.recorder_stats().collector_wakeups;
     p.set_enabled(false);
-    let parked = wait_parked(&p);
+    let parked = wait_asleep(&p, before);
     let still = p.recorder_stats();
     assert_eq!(
         still.threads, with_ring.threads,
@@ -774,7 +776,7 @@ fn thread_exit_while_recording_off_frees_ring() {
 
     go_tx.send(()).unwrap();
     worker.join().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let s = p.recorder_stats();
         if s.threads == base.threads && s.memory_used < still.memory_used {
@@ -787,7 +789,7 @@ fn thread_exit_while_recording_off_frees_ring() {
         thread::sleep(Duration::from_millis(2));
     }
     assert!(!p.is_enabled(), "запись не включалась");
-    let settled = wait_parked(&p);
+    let settled = wait_asleep(&p, parked);
     assert!(
         settled - parked <= 3,
         "выход потока — не больше трёх пробуждений (было {parked}, стало {settled})"
@@ -850,4 +852,141 @@ fn thread_exit_in_paused_block_marks_lane_exited() {
         meta: format::BlockMeta::default(),
     });
     assert!(!c.ingest_paused(&again));
+}
+
+/// Стек, заведённый между сбором определений слива и чтением колец (его
+/// событие слито этим же сливом), получает определение в том же сливе —
+/// вторым проходом источников после колец. Раньше стек последнего
+/// события перед `shutdown` оставался в `.prof` без `DefCallstack`:
+/// следующего слива нет (аудит 5b).
+#[test]
+fn definitions_created_during_the_drain_land_in_the_same_drain() {
+    use prof_core::CallstackId;
+    use prof_core::mem::{DefSource, Definition};
+    use std::sync::Mutex;
+
+    /// Поток теста и число вызовов с начала журнала: первый вызов (первый
+    /// проход слива) — стека ещё нет, дальше — есть.
+    static ARMED: Mutex<Option<(thread::ThreadId, u32)>> = Mutex::new(None);
+    struct Late;
+    impl DefSource for Late {
+        fn definitions(&self, from: u64, emit: &mut dyn FnMut(Definition<'_>)) -> u64 {
+            let mut armed = ARMED.lock().unwrap();
+            let Some((owner, calls)) = armed.as_mut() else {
+                return from;
+            };
+            if *owner != thread::current().id() || from != 0 {
+                return from;
+            }
+            *calls += 1;
+            if *calls == 1 {
+                return 0;
+            }
+            emit(Definition::Callstack {
+                id: 777,
+                frames: &[0x1234, 0x5678],
+            });
+            1
+        }
+    }
+    static LATE: Late = Late;
+    prof_core::mem::register_definitions(&LATE);
+
+    let p = manual();
+    let (sink, rx) = ChannelSink::new();
+    p.add_sink(Box::new(sink));
+    // Преамбула синка — до взвода: она читает определения с начала.
+    p.drain_now();
+    *ARMED.lock().unwrap() = Some((thread::current().id(), 0));
+    p.shutdown();
+    let calls = ARMED.lock().unwrap().take().map(|(_, n)| n);
+    let mut c = Capture::new();
+    for snap in rx.try_iter() {
+        c.ingest(&snap);
+    }
+    assert_eq!(calls, Some(2), "два прохода источников за слив");
+    assert_eq!(
+        c.callstack(CallstackId(777)),
+        Some(&[0x1234, 0x5678][..]),
+        "определение второго прохода — в файле"
+    );
+}
+
+/// Кольцо, заведённое потоком уже во время слива (после приёма новых
+/// колец), дочитывается в тот же слив. Иначе слив «целый» лишь для
+/// известных потоков: освобождение в уже прочитанном кольце приходит без
+/// выделения в новом, и вьюер, принявший слив как целый, считает его
+/// освобождением неизвестного адреса (флак `prof-shm/tests/memory.rs`:
+/// `unknown_frees` у пары, чей выделяющий поток завёл кольцо посреди
+/// слива; аудит 5b).
+#[test]
+fn ring_registered_during_the_drain_is_drained_in_it() {
+    use prof_core::format::AllocRecord;
+    use prof_core::mem::{DefSource, Definition};
+    use std::sync::Mutex;
+
+    /// Взведённый крючок: поток слива и профайлер. Источник определений
+    /// зовётся сливом после приёма новых колец и до чтения колец —
+    /// ровно то окно, в котором новый поток заводит кольцо.
+    static HOOK: Mutex<Option<(thread::ThreadId, Profiler)>> = Mutex::new(None);
+    struct Hook;
+    impl DefSource for Hook {
+        fn definitions(&self, from: u64, _emit: &mut dyn FnMut(Definition<'_>)) -> u64 {
+            let mut hook = HOOK.lock().unwrap();
+            if hook
+                .as_ref()
+                .is_none_or(|(owner, _)| *owner != thread::current().id())
+            {
+                return from;
+            }
+            let (_, p) = hook.take().unwrap();
+            // Новый поток: первое событие заводит кольцо.
+            let q = p.clone();
+            thread::spawn(move || {
+                assert!(q.record_mem_alloc(&AllocRecord {
+                    ptr: 0xABC0_0000,
+                    size: 64,
+                    align: 8,
+                    ..AllocRecord::default()
+                }));
+            })
+            .join()
+            .unwrap();
+            // Освобождение — в кольце потока слива (уже известном).
+            assert!(p.record_mem_free(0xABC0_0000, 0));
+            from
+        }
+    }
+    static HOOKED: Hook = Hook;
+    prof_core::mem::register_definitions(&HOOKED);
+
+    let p = manual();
+    let (sink, rx) = ChannelSink::new();
+    p.add_sink(Box::new(sink));
+    // Кольцо потока теста — заведено и принято до проверяемого слива.
+    assert!(p.record_mem_alloc(&AllocRecord {
+        ptr: 0x1000,
+        size: 8,
+        align: 8,
+        ..AllocRecord::default()
+    }));
+    p.drain_now();
+    while rx.try_recv().is_ok() {}
+    *HOOK.lock().unwrap() = Some((thread::current().id(), p.clone()));
+    p.drain_now();
+    assert!(HOOK.lock().unwrap().is_none(), "крючок сработал в сливе");
+    // Ровно этот слив — целый: выделение нового потока в нём же.
+    let snap = rx.try_recv().expect("слив");
+    assert!(snap.whole_flush);
+    let mut c = Capture::new();
+    c.ingest(&snap);
+    let m = c.mem();
+    assert_eq!(
+        m.totals().allocs,
+        1,
+        "выделение нового потока — в этом сливе"
+    );
+    assert_eq!(m.totals().frees, 1);
+    assert_eq!(m.integrity().unknown_frees, 0, "{:?}", m.integrity());
+    assert_eq!(m.integrity().pre_start_frees, 0, "{:?}", m.integrity());
 }
