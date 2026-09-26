@@ -3,6 +3,7 @@ name                   = "disasm-knowledge"
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
+publish.workspace      = true
 license.workspace      = true
 authors.workspace      = true
 description            = "Headless x86/x86-64 disassembly knowledge: mnemonic explanations, idiom/boundary/anti-disasm/compiler-pattern detectors, ABI register roles, operand parser. EN/RU locales with three verbosity tiers. UI-agnostic."

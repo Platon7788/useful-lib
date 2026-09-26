@@ -3,6 +3,7 @@ name                   = "drv_enum"
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
+publish.workspace      = true
 license.workspace      = true
 authors.workspace      = true
 description            = "Headless Windows kernel-driver enumeration with delta-update support and SCM service join. UI-agnostic."

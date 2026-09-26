@@ -16,6 +16,9 @@ edition      = "2024"
 rust-version = "1.98"
 license      = "MIT OR Apache-2.0"
 authors      = ["Platon"]
+# Крейты — только path-зависимости (не crates.io): `publish = false`,
+# иначе `cargo deny bans` у потребителя считает path-dep «wildcard».
+publish      = false
 
 [workspace.dependencies]
 foldhash = "0.2"

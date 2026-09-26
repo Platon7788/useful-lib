@@ -3,6 +3,7 @@ name                   = "prof-symbols"
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
+publish.workspace      = true
 license.workspace      = true
 authors.workspace      = true
 description            = "Offline symbolization of prof-core call stacks: PDB (pdb-addr2line), DWARF in ELF/Mach-O/PE (addr2line + object), PE export fallback; LRU cache, event-driven background service, FrameNames adapter. No unsafe."

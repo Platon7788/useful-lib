@@ -3,6 +3,7 @@ name                   = "prof-stack"
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
+publish.workspace      = true
 license.workspace      = true
 authors.workspace      = true
 description            = "Call stack capture for the prof suite: cached x86-64 unwinder over image unwind tables (ntdll fallback), lock-free process-wide stack table with dedup, module journal. Leaf crate, minimal audited unsafe."

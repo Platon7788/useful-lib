@@ -3,6 +3,7 @@ name                   = "prof-cli"
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
+publish.workspace      = true
 license.workspace      = true
 authors.workspace      = true
 description            = "`prof` — command-line analysis of prof-core captures: info, stats, hitches, find-zone, diff, budgets check for CI, Chrome Trace export."

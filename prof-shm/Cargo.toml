@@ -3,6 +3,7 @@ name                   = "prof-shm"
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
+publish.workspace      = true
 license.workspace      = true
 authors.workspace      = true
 description            = "Live transport of prof-core captures over xshm shared memory: in-app producer and viewer-side server (lobby, sessions, live histories, control back to the app). Event-driven, lossless within a connection."

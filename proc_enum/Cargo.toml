@@ -3,6 +3,7 @@ name                   = "proc_enum"
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
+publish.workspace      = true
 license.workspace      = true
 authors.workspace      = true
 description            = "Headless Windows process enumeration with delta-update support, powered by direct NT syscalls (syscalls-rust). UI-agnostic."

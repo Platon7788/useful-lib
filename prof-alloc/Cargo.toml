@@ -3,6 +3,7 @@ name                   = "prof-alloc"
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
+publish.workspace      = true
 license.workspace      = true
 authors.workspace      = true
 description            = "Opt-in #[global_allocator] wrapper for prof-core memory accounting: allocation/free/realloc events, byte sampling, deduplicated call stacks (cached x64 unwinder, ntdll fallback), modules. Minimal audited unsafe."

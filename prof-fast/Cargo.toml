@@ -3,6 +3,7 @@ name                   = "prof-fast"
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
+publish.workspace      = true
 license.workspace      = true
 authors.workspace      = true
 description            = "Opt-in fast recording front-end for prof-core: thread-local lane without RefCell, unchecked ring stores, raw rdtsc. Minimal audited unsafe."
