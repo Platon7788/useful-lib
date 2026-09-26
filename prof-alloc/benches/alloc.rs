@@ -10,7 +10,15 @@
 //! помещается без слива: замер — путь записи, а не путь потери; потери
 //! печатаются в конце). Стеки: глубина 12 (быстрая раскрутка с кэшем
 //! рецептов, откат — `RtlCaptureStackBackTrace`; дедупликация —
-//! повторяющийся стек замера находится в таблице).
+//! повторяющийся стек замера находится в таблице). Калибровка пропуска
+//! кадров аллокатора здесь **не выходит** (и после нескольких попыток
+//! больше не повторяется): она выделяет через глобальный аллокатор
+//! процесса, а он в бенче — `System`, не обёртка; стеки замера начинаются
+//! с кадров хука, цена захвата та же. Таблица блоков (внутренние и
+//! образцы) заведена до замеров, как в программе с обёрткой глобальным
+//! аллокатором: освобождение платит пробу таблицы (одна строка кэша);
+//! `free_recorded_varied` — освобождения разных адресов (проба не из
+//! кэша L1).
 //!
 //! # Пороги (SPEC §12, фаза 6; x86-64, release)
 //!
@@ -70,6 +78,9 @@ fn profiler() -> &'static Profiler {
             .enabled(true)
             .build();
         let _ = prof_core::install(p);
+        // Таблица блоков — как в программе с обёрткой глобальным
+        // аллокатором (там её заводит первое же «тихое» выделение).
+        prof_core::mem::set_sample_bytes(0);
         // Прогрев: настройка обёрток (таблица стеков, калибровка) и кэш
         // рецептов раскрутки — вне замеров.
         for a in [&PLAIN, &STACKS] {
@@ -142,6 +153,34 @@ fn free_recorded(b: divan::Bencher<'_, '_>) {
         let p = unsafe { System.alloc(LAYOUT) };
         // SAFETY: `p` выделен `System` — внутренним аллокатором обёртки.
         unsafe { PLAIN.dealloc(black_box(p), LAYOUT) };
+    });
+}
+
+/// Записанное освобождение разных адресов (партия блоков `System`):
+/// проба таблицы блоков — не из кэша L1.
+#[divan::bench(sample_count = 200, sample_size = 2000)]
+fn free_recorded_varied(b: divan::Bencher<'_, '_>) {
+    let _ = profiler();
+    b.with_inputs(|| {
+        // SAFETY: макет ненулевой.
+        unsafe { System.alloc(LAYOUT) as usize }
+    })
+    .bench_values(|p| {
+        // SAFETY: `p` выделен `System` — внутренним аллокатором обёртки.
+        unsafe { PLAIN.dealloc(black_box(p as *mut u8), LAYOUT) };
+    });
+}
+
+/// База для `free_recorded_varied`: освобождение `System`.
+#[divan::bench(sample_count = 200, sample_size = 2000)]
+fn base_system_free_varied(b: divan::Bencher<'_, '_>) {
+    b.with_inputs(|| {
+        // SAFETY: макет ненулевой.
+        unsafe { System.alloc(LAYOUT) as usize }
+    })
+    .bench_values(|p| {
+        // SAFETY: `p` выделен `System`.
+        unsafe { System.dealloc(black_box(p as *mut u8), LAYOUT) };
     });
 }
 

@@ -59,12 +59,19 @@ message ≤ 65 535 bytes (`xshm::MAX_MESSAGE_SIZE`).
 Producer → viewer, in this order: `HELLO` (stream header; nothing is
 accepted before it, a broken `HELLO` is refused), `DEFS` × N (one
 system-stream block ≤ 60 KiB per message with call sites, threads, plots and
-extension definitions (`prof-alloc` modules and call stacks)
-from the latest drain tables — any number of call sites fits), `DATA` with
-the `BACKLOG` flag (history), `BACKLOG_END`, then live `DATA` (wire blocks,
-`len u32` + block, packed up to the message size; if a system block had to
-be dropped from the send queue, `DEFS` are sent again first), `BYE` (reason
-`Normal`) on a clean stop.
+extension definitions (`prof-alloc` modules and call stacks, ≤ 255 frames)
+from the latest drain tables — any number of call sites fits — and, last,
+the memory restart mark `MemSampleMark` if memory accounting has recorded
+anything), `DATA` with the `BACKLOG` flag (history), `BACKLOG_END`, then
+live `DATA` (wire blocks, `len u32` + block, packed up to the message
+size; the message holding the last block of a producer drain is closed and
+carries `FLAG_FLUSH_END` — the viewer hands the ingest a whole drain
+(`Snapshot::whole_flush`) only at that boundary; if a system block had to
+be dropped from the send queue, `DEFS` are sent again first), `BYE`
+(reason `Normal`) on a clean stop. The transport threads — the producer's
+own and the xshm worker threads of both sides — are internal for memory
+accounting (`prof_core::mem::spawn_internal`,
+`xshm::set_thread_start_hook`).
 
 Viewer → producer: `CONTROL` (call-site state, `min_zone_ns`,
 enable/disable; a call-site id outside the producer's table is rejected),
@@ -147,4 +154,7 @@ delivers the late-sink prelude, a foreign protocol revision gets `BYE` with
 reason and generation, a revision refusal sent from `on_client_connect` ends
 as a rejection (no re-registration until the generation ends), data before
 `HELLO` is refused and a lost first message is counted, a heavy stream is
-lossless under back-pressure. Crash detection is covered by xshm's own tests.
+lossless under back-pressure. Memory over the transport (`tests/memory.rs`):
+drains spanning many `DATA` messages, frees on another thread right after
+the allocation, reused addresses — no unknown or missed frees, no false
+leaks. Crash detection is covered by xshm's own tests.

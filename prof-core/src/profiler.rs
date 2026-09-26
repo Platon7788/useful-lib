@@ -713,6 +713,19 @@ impl Profiler {
         &self.shared.info
     }
 
+    /// Отметка перезапуска учёта памяти для определений транспорта
+    /// (`prof-shm`, сообщение `DEFS`, PROTOCOL §3.2 п. 4): `(тик, шаг
+    /// семплинга)` последнего перезапуска — если записи памяти уже были
+    /// или включён семплинг (как у отметки слива); `None` — учёт памяти
+    /// не писал ничего. Вьюер, подключившийся после среза истории, узнаёт
+    /// шаг семплинга и рубеж «неизвестной судьбы».
+    #[must_use]
+    pub fn memory_mark(&self) -> Option<(u64, u64)> {
+        let seen = lock(&self.shared.consumer).mem_seen;
+        let e = *lock(&self.shared.mem_epoch);
+        (e.generation > 0 && (seen || e.sample != 0)).then_some((e.tick, e.sample))
+    }
+
     /// Заголовок потока (общий `Arc`).
     #[inline]
     #[must_use]
@@ -1721,9 +1734,12 @@ impl Profiler {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_in = Arc::clone(&stop);
         let interval = interval.max(Duration::from_micros(50));
-        let spawned = std::thread::Builder::new()
-            .name("prof-collector".into())
-            .spawn(move || collector_loop(&weak, &stop_in, interval));
+        // Внутренний поток: служебные блоки запуска — внутренние (учёт
+        // памяти), сам поток «тихий» с первой строки.
+        let spawned = crate::mem::spawn_internal(
+            std::thread::Builder::new().name("prof-collector".into()),
+            move || collector_loop(&weak, &stop_in, interval),
+        );
         match spawned {
             Ok(handle) => {
                 let generation = self.shared.collector_gen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1876,7 +1892,7 @@ impl Profiler {
         // Выделения привязки полосы не пишутся: хук аллокатора иначе
         // вернулся бы сюда же (полоса ещё не привязана) под замками.
         let _quiet = crate::mem::quiet();
-        if crate::mem::quiet_internal_thread() {
+        if crate::mem::refuse_binding() {
             return false;
         }
         let id = self.id();
@@ -2254,6 +2270,9 @@ impl Shared {
         if on && (!e.on || e.sample != sample) {
             e.generation += 1;
             e.tick = self.hot.clock.now();
+            // Адреса блоков прежнего поколения учёта — устаревшие
+            // (освобождения в паузе не видны).
+            crate::mem::new_generation();
         }
         e.on = on;
         e.sample = sample;
@@ -2877,16 +2896,25 @@ fn clip_path(path: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(format!("{}…", &path[..end]))
 }
 
-/// Определение расширения — в системный блок.
+/// Определение расширения — в системный блок. Стек — не длиннее
+/// [`crate::mem::MAX_CALLSTACK_FRAMES`] кадров (ближние к событию): запись
+/// укладывается в запас системного блока (4 КиБ), каким бы ни был
+/// источник. Определение с id 0 (зарезервирован: «нет стека / модуля») не
+/// пишется.
 fn write_definition(w: &mut BlockWriter, d: crate::mem::Definition<'_>) {
     match d {
+        crate::mem::Definition::Module { id: 0, .. }
+        | crate::mem::Definition::Callstack { id: 0, .. } => {}
         crate::mem::Definition::Module {
             id,
             base,
             size,
             path,
         } => w.def_module(id, base, size, &clip_path(path)),
-        crate::mem::Definition::Callstack { id, frames } => w.def_callstack(id, frames),
+        crate::mem::Definition::Callstack { id, frames } => w.def_callstack(
+            id,
+            &frames[..frames.len().min(crate::mem::MAX_CALLSTACK_FRAMES)],
+        ),
     }
 }
 
@@ -3150,6 +3178,7 @@ pub fn install(profiler: Profiler) -> Result<Profiler, Profiler> {
     match GLOBAL.set(profiler) {
         Ok(()) => {
             let shared = &handle.shared;
+            remember_thread_name();
             #[cfg(all(feature = "fast", not(loom)))]
             if shared.fast_allowed {
                 // Обработчик ставится до включения быстрого пути: первая же
@@ -3164,6 +3193,20 @@ pub fn install(profiler: Profiler) -> Result<Profiler, Profiler> {
         }
         Err(rejected) => Err(rejected),
     }
+}
+
+/// Имя `std` потока установки (обычно `main`: у главного потока нет имени
+/// ОС) — меткой потока: кольцо, заведённое в пути хука аллокатора (где
+/// `std::thread::current` запрещён), получит его, а не «thread N».
+fn remember_thread_name() {
+    let _quiet = crate::mem::quiet();
+    let _ = LABEL.try_with(|label| {
+        if let Ok(mut label) = label.try_borrow_mut()
+            && label.is_none()
+        {
+            *label = std::thread::current().name().map(Arc::from);
+        }
+    });
 }
 
 /// Установленный профайлер.
@@ -3247,7 +3290,7 @@ impl Local {
     #[inline(never)]
     fn bind_slow(&mut self, profiler: &Profiler) -> Option<&mut Binding> {
         let _quiet = crate::mem::quiet();
-        if crate::mem::quiet_internal_thread() {
+        if crate::mem::refuse_binding() {
             return None;
         }
         let id = profiler.id();
@@ -3298,14 +3341,18 @@ fn unbind(id: u64) {
     });
 }
 
+/// Имя потока для его кольца: метка ([`set_thread_name`]), иначе имя
+/// потока — в пути хука аллокатора только от ОС (`std::thread::current`
+/// там запрещён: после `rt::thread_cleanup` он паникует, а на повторном
+/// входе в `init_current` — прерывает процесс; `crate::mem`).
 fn thread_label(thread_id: u32) -> Arc<str> {
-    if let Ok(Some(label)) = LABEL.try_with(|l| l.borrow().clone()) {
+    if let Ok(Ok(Some(label))) = LABEL.try_with(|l| l.try_borrow().map(|l| l.clone())) {
         return label;
     }
-    match std::thread::current().name() {
+    crate::mem::with_thread_name(|name| match name {
         Some(name) => Arc::from(name),
         None => Arc::from(format!("thread {thread_id}")),
-    }
+    })
 }
 
 /// Выполнить `body` на привязке текущего потока к `profiler`.

@@ -17,10 +17,20 @@
 //! Журнал определений — сами записи по id: коллектор (поток «тихий»)
 //! читает их по порядку до первой неопубликованной и отдаёт prof-core
 //! (`DefSource`), модули адресов — по требованию (`sys::module_of`).
+//! Запись, не опубликованная дольше [`GIVE_UP`] при опубликованных
+//! следующих (поток убит между выдачей id и публикацией), журнал
+//! помечает пропущенной (CAS `0 → пропуск`) и идёт дальше; опоздавший
+//! публикатор это видит (его CAS не проходит) и отдаёт событию «без
+//! стека» — id без определения в событиях не появляется.
+//!
+//! Модули различаются по базе **и** пути: поколение загрузчика
+//! (`sys::module_generation`) сбрасывает кэш диапазонов, и модуль,
+//! загруженный по базе выгруженного, получает новый id.
 
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
-use prof_core::mem::{CallstackId, DefSource, Definition};
+use prof_core::mem::{CallstackId, DefSource, Definition, MAX_CALLSTACK_FRAMES};
 
 use crate::atomics::{AtomicU32, AtomicU64, Ordering};
 use crate::sys;
@@ -35,6 +45,9 @@ const MAX_FRAMES: usize = 1 << 21;
 const SKIPPED: u64 = u64::MAX;
 /// Id в слоте: стек не поместился — не пишется.
 const FULL: u32 = u32::MAX;
+/// Запись, не опубликованная так долго при опубликованных следующих, —
+/// брошена (поток убит посреди публикации): журнал её пропускает.
+pub(crate) const GIVE_UP: Duration = Duration::from_secs(1);
 
 /// Таблица стеков (см. модуль).
 pub(crate) struct StackTable {
@@ -46,6 +59,8 @@ pub(crate) struct StackTable {
     next_id: AtomicU32,
     next_frame: AtomicU64,
     dropped: AtomicU64,
+    /// Записей брошено (журнал пропустил неопубликованную).
+    abandoned: AtomicU64,
 }
 
 fn atomics64(n: usize) -> Box<[AtomicU64]> {
@@ -76,13 +91,14 @@ impl StackTable {
             next_id: AtomicU32::new(0),
             next_frame: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            abandoned: AtomicU64::new(0),
         }
     }
 
     /// Id стека `frames` (завести, если нового). 0 — без стека (пусто,
     /// таблица полна, стек публикуется другим потоком прямо сейчас).
     pub(crate) fn intern(&self, frames: &[u64]) -> u32 {
-        if frames.is_empty() || frames.len() > 255 {
+        if frames.is_empty() || frames.len() > MAX_CALLSTACK_FRAMES {
             return 0;
         }
         let h = hash(frames);
@@ -135,7 +151,15 @@ impl StackTable {
         for (k, &f) in frames.iter().enumerate() {
             self.frames[off as usize + k].store(f, Ordering::Relaxed);
         }
-        entry.store((off << 8) | n, Ordering::Release);
+        if entry
+            .compare_exchange(0, (off << 8) | n, Ordering::Release, Ordering::Relaxed)
+            .is_err()
+        {
+            // Журнал счёл запись брошенной и прошёл дальше: определения не
+            // будет — событию без стека, слот — «не пишется».
+            self.ids[slot].store(FULL, Ordering::Release);
+            return 0;
+        }
         self.ids[slot].store(id, Ordering::Release);
         id
     }
@@ -200,17 +224,35 @@ impl StackTable {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// Записей журнала брошено (не опубликованы — поток убит).
+    pub(crate) fn abandoned(&self) -> u64 {
+        self.abandoned.load(Ordering::Relaxed)
+    }
+
     /// Журнал: опубликованные стеки с id после `from` по порядку до
     /// первого неопубликованного — `f(id, адреса)` (пропущенные — без
-    /// вызова). Возвращает последний пройденный id.
-    pub(crate) fn scan(&self, from: u32, mut f: impl FnMut(u32, &[u64])) -> u32 {
+    /// вызова). Неопубликованную запись, за которой уже заведены
+    /// следующие, `give_up(id)` может объявить брошенной — журнал её
+    /// пропускает. Возвращает последний пройденный id.
+    pub(crate) fn scan(
+        &self,
+        from: u32,
+        mut give_up: impl FnMut(u32) -> bool,
+        mut f: impl FnMut(u32, &[u64]),
+    ) -> u32 {
         let mut buf = Vec::new();
         let mut last = from;
         let end = self.len();
         while last < end {
             let id = last + 1;
             match self.state(id) {
-                None => break,
+                None => {
+                    if !give_up(id) || !self.abandon(id) {
+                        break;
+                    }
+                    // Брошена — или опубликована в этот миг: перечитать.
+                    continue;
+                }
                 Some(None) => {}
                 Some(Some(_)) => {
                     if self.read(id, &mut buf) {
@@ -221,6 +263,21 @@ impl StackTable {
             last = id;
         }
         last
+    }
+
+    /// Пометить неопубликованную запись `id` пропущенной. `true` — запись
+    /// больше не «в публикации» (пропущена или только что опубликована).
+    fn abandon(&self, id: u32) -> bool {
+        let Some(entry) = self.entries.get(id as usize) else {
+            return false;
+        };
+        match entry.compare_exchange(0, SKIPPED, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                self.abandoned.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(_) => true,
+        }
     }
 }
 
@@ -277,6 +334,26 @@ pub(crate) fn store_calibration(frames: &[u64]) {
         slot.store(f, StdOrdering::Relaxed);
     }
     CALIB_LEN.store(n as u32, StdOrdering::Release);
+}
+
+/// Попыток калибровки было.
+static CALIB_ATTEMPTS: StdU32 = StdU32::new(0);
+/// Попыток калибровки не больше: не вышла (нет таблиц раскрутки, прямой
+/// вызов хука мимо глобального аллокатора — бенч) — стеки с кадрами
+/// аллокатора наверху, без цены на каждом захвате.
+const CALIB_MAX_ATTEMPTS: u32 = 4;
+
+/// Калибровка, если её ещё нет и попытки не исчерпаны (настройка
+/// обёртки и захват стека — повтор, если прошлая не вышла: другой поток
+/// шёл калибровкой, учёт выключился). Звать внутри хука.
+pub(crate) fn calibrate_lazily() -> bool {
+    if calibrated().is_some() {
+        return true;
+    }
+    if CALIB_ATTEMPTS.fetch_add(1, StdOrdering::Relaxed) >= CALIB_MAX_ATTEMPTS {
+        return false;
+    }
+    calibrate()
 }
 
 /// Откалибровать пропуск кадров: выделение из известной функции через
@@ -359,15 +436,26 @@ pub(crate) fn capture_here(depth: usize) -> CallstackId {
 
 /// Модули, найденные для адресов стеков (коллектор).
 struct Modules {
-    /// По адресу загрузки: `(база, размер, id)`.
+    /// Кэш диапазонов по адресу загрузки: `(база, размер, id)`; сброс —
+    /// при смене поколения загрузчика.
     ranges: Vec<(u64, u64, u32)>,
-    /// По id: путь (для повторной отдачи с начала журнала).
+    /// По id: база, размер, путь (для повторной отдачи с начала журнала).
     list: Vec<(u64, u64, String)>,
+    /// Поколение загрузчика, при котором заполнен кэш диапазонов.
+    generation: u64,
 }
 
 impl Modules {
-    /// Модуль адреса (найти у ОС, если нового).
+    /// Модуль адреса (найти у ОС, если нового). Загрузка или выгрузка
+    /// модулей (поколение) сбрасывает кэш диапазонов: модуль по базе
+    /// выгруженного с другим путём или размером — новый id; тот же
+    /// модуль — прежний id.
     fn resolve(&mut self, addr: u64) {
+        let generation = sys::module_generation();
+        if generation != self.generation {
+            self.generation = generation;
+            self.ranges.clear();
+        }
         let i = self.ranges.partition_point(|r| r.0 <= addr);
         if let Some(&(base, size, _)) = i.checked_sub(1).map(|j| &self.ranges[j])
             && addr - base < size
@@ -377,20 +465,46 @@ impl Modules {
         let Some(m) = sys::module_of(addr) else {
             return;
         };
-        if self.ranges.iter().any(|r| r.0 == m.base) {
-            return;
-        }
-        let id = u32::try_from(self.list.len() + 1).unwrap_or(u32::MAX);
+        let known = self
+            .list
+            .iter()
+            .position(|(base, size, path)| *base == m.base && *size == m.size && *path == m.path);
+        let id = match known {
+            Some(k) => u32::try_from(k + 1).unwrap_or(u32::MAX),
+            None => {
+                self.list.push((m.base, m.size, m.path));
+                u32::try_from(self.list.len()).unwrap_or(u32::MAX)
+            }
+        };
+        // Прежний диапазон той же базы (выгруженный модуль) — заменить.
+        self.ranges.retain(|r| r.0 != m.base);
         let at = self.ranges.partition_point(|r| r.0 <= m.base);
         self.ranges.insert(at, (m.base, m.size, id));
-        self.list.push((m.base, m.size, m.path));
     }
 }
 
 static MODULES: Mutex<Modules> = Mutex::new(Modules {
     ranges: Vec::new(),
     list: Vec::new(),
+    generation: 0,
 });
+
+/// Неопубликованная запись журнала, замеченная первой: `(id, когда)`.
+static STUCK: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+
+/// Политика журнала: запись `id` брошена, если она неопубликована дольше
+/// [`GIVE_UP`] (замер — по сливам коллектора, без таймеров).
+fn give_up(id: u32) -> bool {
+    let now = Instant::now();
+    let mut stuck = STUCK.lock().unwrap_or_else(PoisonError::into_inner);
+    match *stuck {
+        Some((seen, since)) if seen == id => now.duration_since(since) >= GIVE_UP,
+        _ => {
+            *stuck = Some((id, now));
+            false
+        }
+    }
+}
 
 /// Источник определений стеков и модулей для prof-core.
 pub(crate) struct Stacks;
@@ -407,7 +521,9 @@ impl DefSource for Stacks {
         let (mods_sent, stacks_sent) = ((from >> 32) as usize, from as u32);
         // Новые стеки и модули их адресов (модули — раньше стеков).
         let mut fresh: Vec<(u32, Vec<u64>)> = Vec::new();
-        let last = table.scan(stacks_sent, |id, frames| fresh.push((id, frames.to_vec())));
+        let last = table.scan(stacks_sent, give_up, |id, frames| {
+            fresh.push((id, frames.to_vec()));
+        });
         let mut modules = MODULES.lock().unwrap_or_else(PoisonError::into_inner);
         for (_, frames) in &fresh {
             for &f in frames {
@@ -444,10 +560,10 @@ mod tests {
         assert_eq!(t.intern(&[1, 2, 3]), 1, "повтор — тот же id");
         assert_eq!(t.intern(&[]), 0);
         let mut seen = Vec::new();
-        let last = t.scan(0, |id, f| seen.push((id, f.to_vec())));
+        let last = t.scan(0, |_| false, |id, f| seen.push((id, f.to_vec())));
         assert_eq!(last, 2);
         assert_eq!(seen, [(1, vec![1, 2, 3]), (2, vec![4, 5])]);
-        assert_eq!(t.scan(2, |_, _| panic!("нового нет")), 2);
+        assert_eq!(t.scan(2, |_| false, |_, _| panic!("нового нет")), 2);
     }
 
     #[test]
@@ -461,9 +577,30 @@ mod tests {
         assert_eq!(t.intern(&[1, 2, 3]), 1, "заведённый стек находится");
         let mut ids = Vec::new();
         // Пропущенные id 2 и 3 журнал проходит, не вставая на них.
-        assert_eq!(t.scan(0, |id, _| ids.push(id)), 3);
+        assert_eq!(t.scan(0, |_| false, |id, _| ids.push(id)), 3);
         assert_eq!(ids, [1]);
         assert_eq!(t.dropped(), 2);
+    }
+
+    /// Поток убит между выдачей id и публикацией: журнал не встаёт
+    /// навсегда — после отказа ждать (`give_up`) запись пропущена, а
+    /// опоздавший публикатор отдаёт событию «без стека».
+    #[test]
+    fn abandoned_entry_does_not_stall_the_journal() {
+        let t = StackTable::new(64, 16, 64);
+        // «Убитый» поток: id 1 выдан, запись не опубликована.
+        let dead = t.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        assert_eq!(dead, 1);
+        assert_eq!(t.intern(&[4, 5]), 2);
+        let mut ids = Vec::new();
+        assert_eq!(t.scan(0, |_| false, |id, _| ids.push(id)), 0, "ждёт");
+        assert!(ids.is_empty());
+        assert_eq!(t.scan(0, |id| id == 1, |id, _| ids.push(id)), 2);
+        assert_eq!(ids, [2]);
+        assert_eq!(t.abandoned(), 1);
+        // Опоздавший публикатор той же записи: его CAS `0 → запись` не
+        // проходит — запись остаётся пропущенной.
+        assert_eq!(t.entries[1].load(Ordering::Relaxed), SKIPPED);
     }
 
     #[test]
@@ -508,7 +645,7 @@ mod loom_model {
                 let t = Arc::clone(&t);
                 thread::spawn(move || {
                     let mut seen = Vec::new();
-                    t.scan(0, |id, f| seen.push((id, f.to_vec())));
+                    t.scan(0, |_| false, |id, f| seen.push((id, f.to_vec())));
                     seen
                 })
             };
@@ -531,7 +668,7 @@ mod loom_model {
             assert!(seen.windows(2).all(|w| w[0].0 < w[1].0));
             // После всех — полный журнал.
             let mut all = Vec::new();
-            t.scan(0, |id, _| all.push(id));
+            t.scan(0, |_| false, |id, _| all.push(id));
             assert_eq!(all.len(), 2);
         });
     }

@@ -64,15 +64,38 @@ disabled, on-demand mode without a viewer).
 * **Byte sampling** — `sample_bytes = n`: each thread counts bytes down to
   the next sample drawn from an exponential distribution with mean `n`; a
   sample of size `s` weighs `s / (1 − e^(−s/n))` bytes (unbiased), large
-  allocations are almost always sampled with weight ≈ their size. Frees
-  are recorded only for sampled blocks (lock-free table of sampled
-  addresses, 2 MiB, allocated when sampling is enabled).
-* **Quiet code** — `prof_alloc::quiet()` (a guard) and
-  `prof_core::mem::quiet_thread()` exclude the profiler's own work on the
-  program's threads (a viewer panel, a transport);
-  `prof_core::mem::register_internal_thread(name)` makes threads with
-  that name quiet from their first allocation — before their own code can
-  call `quiet_thread` (`egui-prof` registers its analysis thread).
+  allocations are almost always sampled with weight ≈ their size. The
+  countdown of a thread is seeded before its first allocation (the first
+  allocation of a thread is a sample only with the same probability as
+  any other). Frees are recorded only for sampled blocks (their addresses
+  live in the block table below); a sample that finds its table bucket
+  full is not recorded (`stats().sample_table_full`) — the countdown is
+  not reset, so the next sample is not biased.
+* **Profiler-internal blocks** — `prof_alloc::quiet()` (a guard),
+  internal threads (`prof_core::mem::quiet_thread()` as the first line of
+  the thread, `prof_core::mem::spawn_internal` to create one) and nested
+  hook entries do not record their allocations; the addresses go to a
+  lock-free **block table** (4 MiB, cache-line buckets, generation in the
+  top bits of a slot; shared with the sampled addresses). **Frees are
+  recorded everywhere** — on internal threads and inside quiet sections
+  too — except for blocks found in the table, which are removed silently.
+  So a program object freed by a profiler thread (or inside a quiet
+  section) does not stay "alive", and a profiler block freed by a program
+  thread gives no "free of an unknown address". A program block
+  reallocated inside a quiet section: free of the old one, the new one is
+  internal; an internal block stays internal. The first align-2
+  allocation of a thread is internal too — `std`'s UTF-16 buffer for the
+  thread name, allocated and freed before the thread's own code. Cost for
+  the program: one table probe (one cache line) per free. The legacy
+  `prof_core::mem::register_internal_thread(name)` still works (checked
+  by the thread's OS name at its first record) but leaves `std`'s spawn
+  blocks of the parent live — prefer `spawn_internal`.
+* **No `std::thread::current` on the hook path** — it panics after
+  `rt::thread_cleanup` (a panic in `GlobalAlloc` is UB) and aborts
+  re-entering `init_current`: "internal thread" is a TLS flag, the thread
+  name of a ring created from the hook comes from the OS
+  (`NtQueryInformationThread`, `ThreadNameInformation`), and the thread
+  that installs the profiler (usually `main`) is labelled at `install`.
 * **Restarts** — pausing accounting (profiler disabled, `set_enabled`,
   changed sampling) loses frees; on resume the collector writes a
   `MemSampleMark`, and the analysis treats blocks live before it as
@@ -93,11 +116,30 @@ and one bounds-checked stack read — ≈ 6 ns per frame against ≈ 75 ns for
 fast path cannot handle — machine frame, frame register other than `RBP`
 — stops the walk; if the very first one fails, the OS walker is used) and
 the only walker on AArch64. `tests/unwind.rs` checks the fast walker
-against it frame for frame. Stacks start
+against it frame for frame, `tests/unwind_images.rs` checks the recipe of
+**every** function of `ntdll`, `kernelbase` and `kernel32` against
+`RtlVirtualUnwind` on a fake stack (unwind info versions 1 and 2; in
+version 2 an `UWOP_EPILOG` descriptor takes one slot). The recipe cache is
+reset when a module is loaded or unloaded (`LdrRegisterDllNotification`
+bumps a process-wide generation), and addresses outside loaded images
+(JIT code, dynamic function tables) are never looked up by the fast
+walker — it stops there. `RtlLookupFunctionEntry` takes loader locks only
+in shared mode, and their exclusive holders (the loader, function table
+registration) run no code that could enter this allocator, so the hook
+cannot deadlock against them; the one remaining case — a function-table
+*callback* that itself allocates through this allocator while the OS
+holds the shared lock — is avoided by not unwinding into non-image code
+(the OS fallback walker, used only when the very first frame fails and
+on AArch64, is not protected). Stacks start
 at the caller of `alloc::alloc::alloc` — the allocator machinery (hook,
-`GlobalAlloc`, `__rust_alloc`) is skipped by a one-time calibration that
+`GlobalAlloc`, `__rust_alloc`) is skipped by a calibration that
 allocates from a known function and locates it with
-`RtlLookupFunctionEntry`. The collector thread publishes `DefCallstack`
+`RtlLookupFunctionEntry` (retried lazily on later stack captures if the
+first attempt fails, at most 4 attempts). A journal entry whose publisher
+died between taking an id and publishing (a killed thread) is skipped
+after 1 s instead of stalling the journal forever
+(`stats().stacks_abandoned`); modules are keyed by base **and** path — a
+module loaded at the base of an unloaded one gets a new id. The collector thread publishes `DefCallstack`
 records and, for their addresses, `DefModule` records (base, size, full
 path via `RtlPcToFileHeader`, `RtlImageNtHeader`, `LdrGetDllFullName`,
 the module pinned with `LdrAddRefDll` meanwhile), so any viewer shows
@@ -117,8 +159,13 @@ On targets other than Windows x86-64 / AArch64 there are no stacks
   its first event, the stack and sample tables when enabled) go to the
   inner allocator on a "quiet" thread and are not recorded — no recursion.
 * The profiler's own threads (collector, live-capture ingest, `prof-shm`
-  transport) and its drain/ingest paths are quiet: their allocations are
-  not the program's and recording them would feed events back forever.
+  transport and the xshm worker threads it creates) and its drain/ingest
+  paths are internal: their allocations are not the program's and
+  recording them would feed events back forever; their frees of program
+  blocks are recorded.
+* An allocation whose record could not be written (ring full, the thread
+  inside the profiler's own record path) becomes an internal block — its
+  free is not recorded either (no "free without alloc").
 * Allocations before `install`, in thread-local destructors and during
   process exit pass straight through (no panics, no locks taken on the
   hot path).
@@ -145,6 +192,32 @@ base.
 | `capture12_rtl` (`RtlCaptureStackBackTrace`, 12 frames) | 880–960 ns | — | — |
 
 No events were lost in any run (`потеряно событий: 0`).
+
+After the phase 6 audit (internal-block table, frees recorded everywhere,
+per-thread sampling seeded before the first allocation) — A/B against the
+previous commit, interleaved runs on the same heavily loaded machine
+(`base_system_pair` 67–75 ns there instead of 28 ns idle; medians of five
+rounds). The bench now creates the block table before measuring, as a
+program with the wrapper as its global allocator has it, so every free
+pays the probe; `free_recorded_varied` frees different addresses (the
+probe is not an L1 hit):
+
+| Bench | Before | After | Δ (loaded) |
+|---|---|---|---|
+| `alloc_recorded` | 103–113 ns | 101–116 ns | ≈ 0 |
+| `alloc_recorded_stack12` | 290–337 ns | 215–337 ns | ≈ 0 |
+| `free_recorded` | 95–109 ns | 113–122 ns | +15–20 ns (≈ +6–8 ns at idle scale: the table probe) |
+| `pair_recorded` | 138–148 ns | 155–170 ns | +15–20 ns |
+| `realloc_recorded` | 173–188 ns | 185–213 ns | +10–20 ns |
+| `free_recorded_varied` vs `base_system_free_varied` | — | 77–121 vs 27–44 ns | — |
+
+Idle, before the table existed in the bench: `alloc_recorded` 44 ns
+(base 28), `alloc_recorded_stack12` 148 ns, `free_recorded` 38 ns,
+`capture12_fast` 68 ns, `capture12_rtl` 862 ns — the targets (≤ 50 ns
+without a stack, ≤ 300 ns with 12 frames) hold with margin. Calibration of
+the allocator-frame skip cannot succeed in the bench (the process global
+allocator is `System`, not the wrapper): it is retried a few times, then
+stacks keep the hook frames; the capture cost is the same.
 
 ## Example
 

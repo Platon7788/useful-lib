@@ -367,9 +367,11 @@ impl LiveCapture {
         });
         let thread = {
             let shared = Arc::clone(&shared);
-            std::thread::Builder::new()
-                .name("prof-ingest".into())
-                .spawn(move || {
+            // Поток приёма — внутренний для учёта памяти (создан «тихо»,
+            // сам «тихий» с первой строки).
+            crate::mem::spawn_internal(
+                std::thread::Builder::new().name("prof-ingest".into()),
+                move || {
                     let mut deadline: Option<Duration> = None;
                     while !shared.stop.load(Ordering::Acquire) {
                         // По событию; таймаут — только когда есть
@@ -383,7 +385,8 @@ impl LiveCapture {
                         }
                         deadline = shared.pump(false);
                     }
-                })?
+                },
+            )?
         };
         Ok(Self {
             shared,

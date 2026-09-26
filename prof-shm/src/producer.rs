@@ -49,7 +49,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use prof_core::format::{BlockWriter, MAX_BLOCK_BYTES, PlotDef};
-use prof_core::mem::Definition;
+use prof_core::mem::{Definition, MAX_CALLSTACK_FRAMES};
 use prof_core::{Location, LocationId, Profiler, Sink, SinkId, Snapshot, ThreadDef};
 use xshm::{
     Beacon, ClientRegistration, DisconnectReason, DispatchClient, DispatchClientHandler,
@@ -151,6 +151,9 @@ struct Block {
     id: u64,
     /// Блок системного потока (определения).
     system: bool,
+    /// Последний блок слива профайлера: сообщение `DATA` с ним
+    /// закрывается и несёт [`proto::FLAG_FLUSH_END`].
+    flush_end: bool,
     bytes: Arc<[u8]>,
 }
 
@@ -264,10 +267,12 @@ impl Sink for ShmSink {
             threads: Arc::clone(&snap.threads),
             plots: Arc::clone(&snap.plots),
         });
-        for b in &snap.blocks {
+        let last = snap.blocks.len().saturating_sub(1);
+        for (i, b) in snap.blocks.iter().enumerate() {
             let block = Block {
                 id: q.next_id,
                 system: b.stream_id == 0,
+                flush_end: i == last,
                 bytes: Arc::from(&b.bytes[..]),
             };
             q.next_id += 1;
@@ -429,9 +434,12 @@ impl ShmProducer {
         }
         let spawned = {
             let (state, profiler, sink) = (Arc::clone(&state), profiler.clone(), Arc::clone(&sink));
-            std::thread::Builder::new()
-                .name("prof-shm".into())
-                .spawn(move || run(&state, &profiler, &sink, &lobby))
+            // Поток транспорта — внутренний для учёта памяти: создан «тихо»,
+            // «тихий» с первой строки (`prof_core::mem::spawn_internal`).
+            prof_core::mem::spawn_internal(
+                std::thread::Builder::new().name("prof-shm".into()),
+                move || run(&state, &profiler, &sink, &lobby),
+            )
         };
         let thread = match spawned {
             Ok(t) => t,
@@ -561,8 +569,10 @@ enum Outcome {
 fn run(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>, lobby: &Beacon) {
     // Поток транспорта — внутренний: его выделения (сообщения, история)
     // не память программы, их учёт порождал бы новые события на каждой
-    // отправке (`prof_core::mem`).
+    // отправке (`prof_core::mem`). Рабочие потоки xshm, которые создаст
+    // клиент этого потока (канал), — тоже: хук старта xshm наследуется.
     prof_core::mem::quiet_thread();
+    xshm::set_thread_start_hook(Some(prof_core::mem::quiet_thread));
     let mut backoff = Backoff::new();
     let mut skip_wait = false;
     loop {
@@ -862,7 +872,7 @@ fn stream(
     profiler.stream_info_arc().encode(&mut payload);
     send(state, client, proto::HELLO, 0, &payload)?;
     if let Some(t) = &start.tables {
-        send_defs(state, client, t)?;
+        send_defs(state, client, t, profiler.memory_mark())?;
     }
 
     // История — порциями: память не удваивается, остановка не ждёт всей
@@ -938,7 +948,7 @@ fn stream(
             (chunk, defs)
         };
         if let Some(t) = &defs {
-            send_defs(state, client, t)?;
+            send_defs(state, client, t, profiler.memory_mark())?;
         }
         send_blocks(state, client, 0, &chunk)?;
     }
@@ -980,8 +990,19 @@ fn clipped(loc: &Location) -> std::borrow::Cow<'_, Location> {
 /// преамбула профайлера): сколько бы ни было колсайтов, каждое сообщение
 /// укладывается в лимит xshm. Место под запись считается по её длине
 /// (строки + 64 байта полей), сверхдлинные строки обрезаются
-/// (`MAX_DEF_STR`) — определение не теряется.
-fn defs_blocks(t: &Tables) -> Vec<Vec<u8>> {
+/// (`MAX_DEF_STR`), стек — до `MAX_CALLSTACK_FRAMES` кадров — определение
+/// не теряется. Последней записью — отметка перезапуска учёта памяти
+/// `mark` (`MemSampleMark`: тик, шаг семплинга), если учёт что-то писал.
+fn defs_blocks(t: &Tables, mark: Option<(u64, u64)>) -> Vec<Vec<u8>> {
+    defs_blocks_from(t, mark, &prof_core::mem::def_sources())
+}
+
+/// [`defs_blocks`] с явным списком источников определений расширений.
+fn defs_blocks_from(
+    t: &Tables,
+    mark: Option<(u64, u64)>,
+    sources: &[&'static dyn prof_core::mem::DefSource],
+) -> Vec<Vec<u8>> {
     struct Roll {
         w: BlockWriter,
         out: Vec<Vec<u8>>,
@@ -1032,8 +1053,10 @@ fn defs_blocks(t: &Tables) -> Vec<Vec<u8>> {
     // Определения расширений (стеки и модули `prof-alloc`): их нет в
     // таблицах слива — источник отдаёт все с начала. Без них вьюер,
     // подключившийся после среза истории, видел бы id стеков без адресов.
-    for source in prof_core::mem::def_sources() {
+    for source in sources {
         source.definitions(0, &mut |d| match d {
+            // Id 0 — «нет модуля / стека»: не определяется.
+            Definition::Module { id: 0, .. } | Definition::Callstack { id: 0, .. } => {}
             Definition::Module {
                 id,
                 base,
@@ -1045,18 +1068,28 @@ fn defs_blocks(t: &Tables) -> Vec<Vec<u8>> {
                 r.w.def_module(id, base, size, &path);
             }
             Definition::Callstack { id, frames } => {
+                let frames = &frames[..frames.len().min(MAX_CALLSTACK_FRAMES)];
                 r.before_record(FIXED + frames.len() * 10);
                 r.w.def_callstack(id, frames);
             }
         });
+    }
+    if let Some((tick, sample_bytes)) = mark {
+        r.before_record(FIXED);
+        r.w.mem_sample_mark(tick, sample_bytes);
     }
     r.finish();
     r.out
 }
 
 /// Отправить определения (`DEFS` на блок).
-fn send_defs(state: &State, client: &DispatchClient, t: &Tables) -> Result<(), Interrupt> {
-    for block in defs_blocks(t) {
+fn send_defs(
+    state: &State,
+    client: &DispatchClient,
+    t: &Tables,
+    mark: Option<(u64, u64)>,
+) -> Result<(), Interrupt> {
+    for block in defs_blocks(t, mark) {
         // Строки обрезаны (`MAX_DEF_STR`), место считано по длине записи.
         debug_assert!(block.len() <= proto::MAX_PAYLOAD, "{}", block.len());
         send(state, client, proto::DEFS, 0, &block)?;
@@ -1064,31 +1097,64 @@ fn send_defs(state: &State, client: &DispatchClient, t: &Tables) -> Result<(), I
     Ok(())
 }
 
-/// Упаковать блоки в сообщения `DATA` (сколько влезет в одно) и отправить.
+/// Упаковать блоки в сообщения `DATA` (сколько влезет в одно) и
+/// отправить. Сообщение с последним блоком слива профайлера закрывается и
+/// несёт [`proto::FLAG_FLUSH_END`] (граница целых сливов для приёма
+/// вьюера): блоки двух сливов в одно сообщение не попадают.
 fn send_blocks(
     state: &State,
     client: &DispatchClient,
     flags: u8,
     blocks: &[Block],
 ) -> Result<(), Interrupt> {
-    let max = proto::MAX_PAYLOAD;
-    let mut payload = Vec::with_capacity(max);
-    for b in blocks {
-        if proto::framed_len(b.bytes.len()) > max {
-            // Блок потока ≤ 60 КиБ — сюда не попасть; не молча.
-            lock(&state.stats).dropped_blocks += 1;
-            continue;
+    let mut payload = Vec::with_capacity(proto::MAX_PAYLOAD);
+    let mut result = Ok(());
+    let dropped = pack_blocks(flags, blocks, &mut payload, |flags, p| {
+        if result.is_ok() {
+            result = send(state, client, proto::DATA, flags, p);
         }
-        if payload.len() + proto::framed_len(b.bytes.len()) > max {
-            send(state, client, proto::DATA, flags, &payload)?;
+    });
+    if dropped > 0 {
+        // Блок потока ≤ 60 КиБ — сюда не попасть; не молча.
+        lock(&state.stats).dropped_blocks += dropped;
+    }
+    result
+}
+
+/// Нарезка блоков на payload-ы `DATA` (`emit(флаги, payload)` на
+/// сообщение): сколько влезет в одно, конец слива закрывает сообщение
+/// флагом [`proto::FLAG_FLUSH_END`]. Возвращает число блоков, не
+/// поместившихся и в пустое сообщение (выброшены).
+fn pack_blocks(
+    flags: u8,
+    blocks: &[Block],
+    payload: &mut Vec<u8>,
+    mut emit: impl FnMut(u8, &[u8]),
+) -> u64 {
+    let max = proto::MAX_PAYLOAD;
+    let mut dropped = 0u64;
+    payload.clear();
+    for b in blocks {
+        let fits = proto::framed_len(b.bytes.len()) <= max;
+        if fits {
+            if payload.len() + proto::framed_len(b.bytes.len()) > max {
+                emit(flags, payload);
+                payload.clear();
+            }
+            proto::push_block(payload, &b.bytes);
+        } else {
+            dropped += 1;
+        }
+        if b.flush_end && !payload.is_empty() {
+            emit(flags | proto::FLAG_FLUSH_END, payload);
             payload.clear();
         }
-        proto::push_block(&mut payload, &b.bytes);
     }
     if !payload.is_empty() {
-        send(state, client, proto::DATA, flags, &payload)?;
+        emit(flags, payload);
+        payload.clear();
     }
-    Ok(())
+    dropped
 }
 
 /// Сообщение с заголовком и очередным номером.
@@ -1175,6 +1241,7 @@ mod tests {
         Block {
             id,
             system,
+            flush_end: false,
             bytes: Arc::from(vec![0u8; len]),
         }
     }
@@ -1203,7 +1270,7 @@ mod tests {
             threads: Arc::from(Vec::new()),
             plots: Arc::from(Vec::new()),
         };
-        let blocks = defs_blocks(&t);
+        let blocks = defs_blocks(&t, None);
         assert!(!blocks.is_empty());
         for b in &blocks {
             assert!(b.len() <= MAX_BLOCK_BYTES, "блок {} байт", b.len());
@@ -1259,7 +1326,7 @@ mod tests {
             threads: Arc::from(Vec::new()),
             plots: Arc::from(Vec::new()),
         };
-        let blocks = defs_blocks(&t);
+        let blocks = defs_blocks(&t, None);
         assert!(blocks.len() > 1, "3000 колсайтов — несколько блоков");
         let mut defs = 0usize;
         for b in &blocks {
@@ -1270,5 +1337,108 @@ mod tests {
             defs += reader.filter(Result::is_ok).count();
         }
         assert_eq!(defs, 3000, "все определения на месте");
+    }
+
+    /// Аудит фазы 6: `DEFS` несёт отметку перезапуска учёта памяти
+    /// (`MemSampleMark`) последней записью, стек обрезается до
+    /// `MAX_CALLSTACK_FRAMES` кадров, определения с id 0 не пишутся.
+    #[test]
+    fn defs_carry_the_memory_mark_and_bounded_callstacks() {
+        use prof_core::format::Record;
+        use prof_core::mem::{DefSource, Definition};
+
+        struct Source;
+        impl DefSource for Source {
+            fn definitions(&self, from: u64, emit: &mut dyn FnMut(Definition<'_>)) -> u64 {
+                let frames: Vec<u64> = (1..=300).collect();
+                emit(Definition::Module {
+                    id: 0,
+                    base: 0x1000,
+                    size: 0x100,
+                    path: "zero.dll",
+                });
+                emit(Definition::Module {
+                    id: 1,
+                    base: 0x10_0000,
+                    size: 0x1000,
+                    path: "app.exe",
+                });
+                emit(Definition::Callstack {
+                    id: 0,
+                    frames: &frames,
+                });
+                emit(Definition::Callstack {
+                    id: 1,
+                    frames: &frames,
+                });
+                from + 1
+            }
+        }
+        static SOURCE: Source = Source;
+        let t = Tables {
+            locations: Arc::from(Vec::new()),
+            threads: Arc::from(Vec::new()),
+            plots: Arc::from(Vec::new()),
+        };
+        let blocks = defs_blocks_from(&t, Some((12_345, 4096)), &[&SOURCE]);
+        let records: Vec<Record<'_>> = blocks
+            .iter()
+            .flat_map(|b| BlockReader::new(b).expect("блок").filter_map(Result::ok))
+            .collect();
+        let modules: Vec<u32> = records
+            .iter()
+            .filter_map(|r| match r {
+                Record::DefModule { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(modules, [1], "модуль с id 0 не пишется");
+        let stacks: Vec<(u32, usize)> = records
+            .iter()
+            .filter_map(|r| match r {
+                Record::DefCallstack { id, frames } => Some((*id, frames.iter().count())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stacks,
+            [(1, MAX_CALLSTACK_FRAMES)],
+            "стек обрезан, id 0 не пишется"
+        );
+        assert!(
+            matches!(
+                records.last(),
+                Some(Record::MemSampleMark {
+                    tick: 12_345,
+                    sample_bytes: 4096
+                })
+            ),
+            "отметка перезапуска — последней записью"
+        );
+    }
+
+    /// Граница слива: сообщение с последним блоком слива закрывается и
+    /// несёт `FLAG_FLUSH_END`; блоки двух сливов в одно сообщение не
+    /// попадают.
+    #[test]
+    fn flush_end_closes_the_data_message() {
+        let mut blocks = vec![block(0, true, 100), block(1, false, 40_000)];
+        blocks[1].flush_end = true;
+        blocks.push(block(2, false, 40_000));
+        blocks.push(block(3, false, 40_000));
+        blocks[3].flush_end = true;
+        let mut sent = Vec::new();
+        let mut payload = Vec::new();
+        pack_blocks(proto::FLAG_BACKLOG, &blocks, &mut payload, |flags, p| {
+            sent.push((flags, proto::blocks(p).count()));
+        });
+        assert_eq!(
+            sent,
+            [
+                (proto::FLAG_BACKLOG | proto::FLAG_FLUSH_END, 2),
+                (proto::FLAG_BACKLOG, 1),
+                (proto::FLAG_BACKLOG | proto::FLAG_FLUSH_END, 1),
+            ]
+        );
     }
 }

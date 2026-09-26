@@ -80,6 +80,9 @@ struct Inbox {
     info: Option<Arc<StreamInfo>>,
     /// Байт блоков в `snapshot`.
     bytes: usize,
+    /// Последнее принятое сообщение `DATA` закрыло слив продюсера
+    /// ([`proto::FLAG_FLUSH_END`]): всё во входящем — целые сливы.
+    flush_end: bool,
 }
 
 /// Источник живой истории сессии — входящий слив.
@@ -96,6 +99,9 @@ impl LiveSource for InboxSource {
         std::mem::swap(&mut inbox.snapshot, into);
         inbox.bytes = 0;
         into.info = info;
+        // Граница целых сливов — только по флагу продюсера; без него (или
+        // посреди слива) — часть потока: приём ждёт отстающие потоки.
+        into.whole_flush = inbox.flush_end;
     }
 }
 
@@ -284,6 +290,7 @@ impl Session {
                     for block in proto::blocks(payload) {
                         accept(block, false);
                     }
+                    inbox.flush_end = h.flags & proto::FLAG_FLUSH_END != 0;
                 }
                 drop(inbox);
                 if dropped > 0 {
@@ -487,6 +494,19 @@ impl ShmServer {
     /// Лобби с этим именем уже занято другим вьюером (маяк при этом не
     /// трогается), ошибка ОС.
     pub fn start(lobby: &str) -> Result<Self, ShmError> {
+        // Вьюер — не программа: его выделения «тихие» (учёт памяти
+        // процесса вьюера, `prof_core::mem`), а рабочие потоки xshm,
+        // созданные отсюда (лобби, каналы сессий), — внутренние с первой
+        // строки (хук старта xshm; прежний хук потока возвращается).
+        let _quiet = prof_core::mem::quiet();
+        let hook = xshm::thread_start_hook();
+        xshm::set_thread_start_hook(Some(prof_core::mem::quiet_thread));
+        let started = Self::start_quiet(lobby);
+        xshm::set_thread_start_hook(hook);
+        started
+    }
+
+    fn start_quiet(lobby: &str) -> Result<Self, ShmError> {
         let generation = random_generation();
         let generation_end = Beacon::open(&proto::generation_name(lobby, generation))?;
         generation_end.lower()?;
@@ -595,5 +615,32 @@ impl Drop for ShmServer {
         // Поколение кончилось: продюсеры, которым этот вьюер отказал, снова
         // ждут маяк.
         let _ = self.generation_end.raise();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Граница целых сливов (`FLAG_FLUSH_END`): вход, кончающийся
+    /// сообщением с флагом, отдаётся приёму с `whole_flush = true`;
+    /// посреди слива и без флага (продюсер до 26.09.2026) — `false`.
+    #[test]
+    fn inbox_marks_whole_flushes_only_at_the_producer_flush_end() {
+        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let mut source = InboxSource(Arc::clone(&inbox));
+        let mut stats = CollectorStats::default();
+        let mut out = Snapshot::new();
+        lock(&inbox).info = Some(Arc::new(StreamInfo::default()));
+        for (flags, whole) in [
+            (0, false),
+            (proto::FLAG_FLUSH_END, true),
+            (proto::FLAG_BACKLOG | proto::FLAG_FLUSH_END, true),
+            (proto::FLAG_BACKLOG, false),
+        ] {
+            lock(&inbox).flush_end = flags & proto::FLAG_FLUSH_END != 0;
+            source.take(&mut out, &mut stats);
+            assert_eq!(out.whole_flush, whole, "флаги {flags}");
+        }
     }
 }

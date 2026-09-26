@@ -19,7 +19,29 @@
 //! кадра не `RBP`, машинный кадр, смещения вне кэшируемого диапазона),
 //! разбирается без кэша; не разбирается — раскрутка останавливается,
 //! вызывающий откатывается на `RtlCaptureStackBackTrace`. Тест
-//! `tests/unwind.rs` сверяет результат с ним кадр в кадр.
+//! `tests/unwind.rs` сверяет результат с ним кадр в кадр, а
+//! `tests/unwind_images.rs` — рецепт каждой функции системных DLL
+//! (`ntdll`, `kernelbase`, `kernel32`, версии `UNWIND_INFO` 1 и 2) с
+//! `RtlVirtualUnwind` на подставном стеке.
+//!
+//! Версия 2 `UNWIND_INFO` (MSVC, `/d2epilogunwind`): в начале массива
+//! кодов — описатели эпилогов `UWOP_EPILOG` (код 6), **по одному слоту**
+//! (16 бит: смещение эпилога и флаги; для раскрутки из точки после `call`
+//! не нужны — пропускаются). В версии 1 код 6 — `UWOP_SAVE_XMM` (2
+//! слота). Рецепты всех функций версии 2 системных DLL сверены с
+//! `RtlVirtualUnwind` (`tests/unwind_images.rs`, Windows 11 26200: 103
+//! функции `ntdll`, расхождений нет). Оговорка: у всех них описателей
+//! ровно два, а при чётном числе чтение по 1 и по 2 слота совпадает —
+//! тест считает функции с нечётным числом (`version2_odd_epilogs`), и на
+//! них сверка различит толкования, как только они появятся.
+//!
+//! Кэш рецептов сбрасывается при загрузке и выгрузке модулей (поколение
+//! из `LdrRegisterDllNotification`, `crate::sys::module_generation`):
+//! рецепт кода выгруженного модуля не переживает загрузку другого по тому
+//! же адресу. Адреса вне загруженных образов (JIT, динамические таблицы
+//! функций) не разбираются — раскрутка на них останавливается (см.
+//! `crate::sys`, блокировки в пути аллокатора): перезаписанный JIT-код
+//! не оставляет устаревших рецептов.
 
 use core::arch::asm;
 use core::cell::Cell;
@@ -103,6 +125,8 @@ thread_local! {
     /// Кэш «адрес → рецепт» потока (только `Cell`, без деструктора:
     /// доступен и в деструкторах TLS), 8 КиБ.
     static RECIPES: Cache = const { [const { Cell::new(0) }; SETS * SET_WORDS] };
+    /// Поколение модулей, при котором кэш потока заполнен.
+    static RECIPES_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Первое слово набора адреса `pc`.
@@ -138,7 +162,16 @@ fn image_u32(addr: u64) -> u32 {
 /// `None` — функции в таблицах нет (лист/не образ) или коды вне быстрого
 /// пути (регистр кадра не `RBP`, машинный кадр).
 fn parse(pc: u64) -> Option<Recipe> {
+    // Вне образов (JIT) — не спрашивать динамические таблицы (см. модуль).
+    if !sys::in_image(pc) {
+        return None;
+    }
     let (image, entry) = sys::lookup_function(pc)?;
+    parse_entry(image, entry)
+}
+
+/// Рецепт функции по её записи `RUNTIME_FUNCTION` `entry` образа `image`.
+fn parse_entry(image: u64, entry: u64) -> Option<Recipe> {
     // `RUNTIME_FUNCTION` x64: `BeginAddress, EndAddress, UnwindData`.
     let mut unwind_rva = image_u32(entry + 8);
     // Текущая опора RSP и смещение от неё; опора фрейма (establisher).
@@ -151,7 +184,8 @@ fn parse(pc: u64) -> Option<Recipe> {
         // «индирект»; выравнивание UNWIND_INFO — 4.
         let info = image + u64::from(unwind_rva & !3);
         let ver_flags = image_u8(info);
-        if !matches!(ver_flags & 7, 1 | 2) {
+        let version = ver_flags & 7;
+        if !matches!(version, 1 | 2) {
             return None;
         }
         let flags = ver_flags >> 3;
@@ -218,10 +252,12 @@ fn parse(pc: u64) -> Option<Recipe> {
                     }
                     i += if op == 4 { 2 } else { 3 };
                 }
-                // UWOP_EPILOG (v2; в v1 — SAVE_XMM): 2 слота; SPARE_CODE
-                // (v1 — SAVE_XMM_FAR): 3; SAVE_XMM128: 2; SAVE_XMM128_FAR:
-                // 3 (таблица слотов ReactOS/Windows).
-                6 | 8 => i += 2,
+                // Версия 2: UWOP_EPILOG — один слот (описатель эпилога, см.
+                // модуль). Версия 1: UWOP_SAVE_XMM — два.
+                6 => i += if version == 2 { 1 } else { 2 },
+                // UWOP_SAVE_XMM128: 2 слота; SAVE_XMM128_FAR и v1
+                // SAVE_XMM_FAR: 3. XMM на адрес возврата и RBP не влияют.
+                8 => i += 2,
                 7 | 9 => i += 3,
                 // UWOP_PUSH_MACHFRAME и неизвестные — вне быстрого пути.
                 _ => return None,
@@ -338,12 +374,148 @@ pub(crate) fn capture(skip: u32, out: &mut [u64]) -> Option<usize> {
         );
     }
     let bounds = stack_bounds();
+    // Модули загружались или выгружались — рецепты потока устарели.
+    let generation = sys::module_generation();
+    if RECIPES_GEN.try_with(Cell::get).ok() != Some(generation) {
+        reset_cache(generation);
+    }
     // Кэш — `Cell` без деструктора: доступ не отказывает и в деструкторах
     // TLS; один доступ на захват.
     RECIPES
         .try_with(|cache| walk(cache, (rip, rsp, rbp), bounds, skip, out))
         .ok()
         .flatten()
+}
+
+/// Сбросить кэш рецептов потока (новое поколение модулей).
+#[cold]
+#[inline(never)]
+fn reset_cache(generation: u64) {
+    let _ = RECIPES.try_with(|cache| {
+        for c in cache {
+            c.set(0);
+        }
+    });
+    let _ = RECIPES_GEN.try_with(|g| g.set(generation));
+}
+
+/// Кэш рецептов потока заполнен при поколении модулей (тесты).
+pub(crate) fn cache_generation() -> u64 {
+    RECIPES_GEN.try_with(Cell::get).unwrap_or(0)
+}
+
+/// Итог сверки рецептов образа с `RtlVirtualUnwind` ([`check_image`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageCheck {
+    /// Записей `RUNTIME_FUNCTION` в образе.
+    pub functions: u32,
+    /// Из них с `UNWIND_INFO` версии 2.
+    pub version2: u32,
+    /// Функций версии 2 с нечётным числом описателей `UWOP_EPILOG` (на
+    /// них чтение описателя как 1 или 2 слотов даёт разные рецепты).
+    pub version2_odd_epilogs: u32,
+    /// Сверено (рецепт разобран, кадр в подставном стеке).
+    pub compared: u32,
+    /// Сверено функций версии 2.
+    pub compared_v2: u32,
+    /// Не разобрано быстрым путём (машинный кадр, регистр кадра не RBP).
+    pub unsupported: u32,
+    /// Расхождений с `RtlVirtualUnwind`.
+    pub mismatched: u32,
+    /// Первые расхождения: `(RVA функции, версия)`.
+    pub first_mismatches: [(u32, u8); 8],
+}
+
+/// Сверить рецепт каждой функции образа `base` (таблица исключений из
+/// заголовка) с `RtlVirtualUnwind`: точка — сразу после пролога,
+/// подставной стек с узнаваемыми словами, `RSP` и `RBP` внутри него.
+/// Совпасть должны адрес возврата, `RSP` и `RBP` вызывающего.
+pub(crate) fn check_image(base: u64) -> ImageCheck {
+    let mut r = ImageCheck::default();
+    let Some((table, count)) = sys::exception_table(base) else {
+        return r;
+    };
+    // Подставной стек: 4 МиБ, слово i = метка | i.
+    const WORDS: usize = 1 << 19;
+    let stack: Vec<u64> = (0..WORDS as u64)
+        .map(|i| 0x5A5A_0000_0000_0000 | i)
+        .collect();
+    let lo = stack.as_ptr() as u64;
+    let hi = lo + (WORDS as u64) * 8;
+    for k in 0..count {
+        let entry = table + u64::from(k) * 12;
+        let begin = image_u32(entry);
+        let end = image_u32(entry + 4);
+        let unwind = image_u32(entry + 8);
+        r.functions += 1;
+        if unwind & 1 != 0 {
+            continue;
+        }
+        let info = base + u64::from(unwind);
+        let version = image_u8(info) & 7;
+        if version == 2 {
+            r.version2 += 1;
+            // Описателей эпилогов в начале массива кодов: при нечётном
+            // числе чтение по 1 и по 2 слота расходится — сверка различает.
+            let count = u64::from(image_u8(info + 2));
+            let lead = (0..count)
+                .take_while(|&j| (image_u16(info + 4 + 2 * j) >> 8) & 0xF == 6)
+                .count();
+            if lead % 2 == 1 {
+                r.version2_odd_epilogs += 1;
+            }
+        }
+        let pc = base + u64::from(begin) + u64::from(image_u8(info + 1));
+        // Точка после пролога — сам `ret` (фрагменты функций): это эпилог,
+        // `RtlVirtualUnwind` считает кадр уже снятым. Адрес возврата на
+        // `ret` не указывает никогда (функция с кадром снимает его до
+        // `ret`), так что для раскрутки из точки после `call` сверять
+        // нечего.
+        if pc >= base + u64::from(end) || matches!(image_u8(pc), 0xC2 | 0xC3) {
+            continue;
+        }
+        let Some(recipe) = parse_entry(base, entry) else {
+            r.unsupported += 1;
+            continue;
+        };
+        // Регистры внутри стека: RSP — середина, RBP — выше на 64 КиБ.
+        let rsp = lo + (WORDS as u64 / 2) * 8;
+        let rbp = rsp + 0x1_0000;
+        let at = |(b, off): (Base, i64)| -> Option<u64> {
+            let v = match b {
+                Base::Rsp => rsp,
+                Base::Fp => rbp,
+            }
+            .checked_add_signed(off)?;
+            (v >= lo && v + 8 <= hi).then_some(v)
+        };
+        let Some(ra_slot) = at(recipe.ra) else {
+            continue;
+        };
+        let rbp_slot = match recipe.rbp {
+            Some(s) => match at(s) {
+                Some(v) => Some(v),
+                None => continue,
+            },
+            None => None,
+        };
+        let word = |a: u64| stack[((a - lo) / 8) as usize];
+        let ours = (word(ra_slot), ra_slot + 8, rbp_slot.map_or(rbp, word));
+        let Some(os) = sys::virtual_unwind(base, pc, entry, rsp, rbp, (lo, hi)) else {
+            continue;
+        };
+        r.compared += 1;
+        if version == 2 {
+            r.compared_v2 += 1;
+        }
+        if ours != os {
+            if let Some(slot) = r.first_mismatches.get_mut(r.mismatched as usize) {
+                *slot = (begin, version);
+            }
+            r.mismatched += 1;
+        }
+    }
+    r
 }
 
 /// Раскрутка от состояния `(pc, sp, fp)` (см. [`capture`]).

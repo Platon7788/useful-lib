@@ -114,8 +114,8 @@ impl<A> ProfAlloc<A> {
     pub fn set_callstack_depth(&self, depth: u32) {
         let depth = depth.min(62);
         self.depth.store(depth, Ordering::Relaxed);
-        if depth > 0 && stacks::calibrated().is_none() {
-            // Калибровка — в пути записи (нужен включённый учёт).
+        if depth > 0 && stacks::table_if_ready().is_none() {
+            // Таблица и калибровка — в пути записи (нужен включённый учёт).
             self.state.store(UNCONFIGURED, Ordering::Release);
         }
     }
@@ -158,12 +158,14 @@ impl<A> ProfAlloc<A> {
         if sample != mem::sample_bytes() {
             mem::set_sample_bytes(sample);
         }
+        mem::set_thread_name_source(sys::thread_name);
         if self.depth.load(Ordering::Relaxed) > 0 && sys::SUPPORTED {
             let _ = stacks::table();
             mem::register_definitions(&stacks::STACKS);
-            if stacks::calibrated().is_none() {
-                let _ = stacks::calibrate();
-            }
+            sys::watch_modules();
+            // Калибровка; не вышла — повтор лениво при захвате стека
+            // (`stacks::calibrate_lazily`, не больше нескольких попыток).
+            let _ = stacks::calibrate_lazily();
         }
         self.state.store(READY, Ordering::Release);
     }
@@ -180,6 +182,10 @@ impl<A> ProfAlloc<A> {
         let Some(table) = stacks::table_if_ready() else {
             return CallstackId::NONE;
         };
+        if stacks::calibrated().is_none() {
+            // Калибровка не вышла при настройке — ещё попытка (холодно).
+            let _ = stacks::calibrate_lazily();
+        }
         let mut buf = [0u64; 64];
         let n = sys::capture(stacks::skip(), &mut buf[..depth.min(sys::MAX_FRAMES)]);
         CallstackId(table.intern(&buf[..n]))
@@ -191,9 +197,10 @@ impl<A> ProfAlloc<A> {
     fn on_alloc(&self, ptr: *mut u8, layout: Layout) {
         #[cfg(feature = "test-counters")]
         HOOK_ENTRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(e) = mem::enter() else {
-            // Поток «тихий»: вложенное выделение. Калибровка — сохранить
-            // сырой стек (тем же вызовом из этой функции, что и захват).
+        let Some(e) = mem::alloc_hook(ptr as usize, layout.align()) else {
+            // Внутренний блок (вложенный вход, «тихий» участок или поток) —
+            // уже в множестве внутренних. Калибровка — сохранить сырой стек
+            // (тем же вызовом из этой функции, что и захват).
             if stacks::calibrating_here() {
                 let mut buf = [0u64; 64];
                 let n = sys::capture(0, &mut buf);
@@ -212,14 +219,14 @@ impl<A> ProfAlloc<A> {
         let _ = e.alloc(ptr as usize, layout.size(), layout.align(), stack, sample);
     }
 
-    /// Записать освобождение (до освобождения блока аллокатором).
+    /// Записать освобождение (до освобождения блока аллокатором):
+    /// внутренний блок снимается молча, блок программы пишется на любом
+    /// потоке (`prof_core::mem`).
     #[inline(never)]
     fn on_free(&self, ptr: *mut u8) {
         #[cfg(feature = "test-counters")]
         HOOK_ENTRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(e) = mem::enter() {
-            let _ = e.free(ptr as usize);
-        }
+        let _ = mem::free_hook(ptr as usize);
     }
 }
 
@@ -235,29 +242,27 @@ impl<A: GlobalAlloc> ProfAlloc<A> {
     unsafe fn realloc_hooked(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         #[cfg(feature = "test-counters")]
         HOOK_ENTRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(e) = mem::enter() else {
-            // SAFETY: контракт `GlobalAlloc::realloc` вызывающего передаётся
-            // внутреннему аллокатору без изменений.
-            return unsafe { self.inner.realloc(ptr, layout, new_size) };
-        };
-        if self.state.load(Ordering::Acquire) != READY {
+        // План: внутренний блок остаётся внутренним; блок программы на
+        // «тихом» участке — освобождение и новый внутренний; иначе запись.
+        let plan = mem::realloc_hook(ptr as usize);
+        if plan.is_recorded() && self.state.load(Ordering::Acquire) != READY {
             self.configure();
         }
-        let start = e.realloc_begin(ptr as usize);
-        // SAFETY: как выше.
+        // SAFETY: контракт `GlobalAlloc::realloc` вызывающего передаётся
+        // внутреннему аллокатору без изменений.
         let new = unsafe { self.inner.realloc(ptr, layout, new_size) };
         if new.is_null() {
             // Прежний блок жив.
-            e.realloc_failed(start);
+            plan.failed();
             return new;
         }
-        let sample = e.sample(new_size);
+        let sample = plan.sample(new_size);
         let stack = if sample.is_recorded() {
             self.stack()
         } else {
             CallstackId::NONE
         };
-        let _ = e.realloc_end(start, new as usize, new_size, layout.align(), stack, sample);
+        let _ = plan.finish(new as usize, new_size, layout.align(), stack, sample);
         new
     }
 }
@@ -356,8 +361,16 @@ pub struct AllocStats {
     /// Калибровка: кадров аллокатора, пропускаемых в стеке (`None` — не
     /// калибровано).
     pub calibration_skip: Option<u32>,
-    /// Образцов семплинга пропущено (таблица образцов полна).
+    /// Образцов семплинга не записано (корзина таблицы блоков полна).
     pub sample_table_full: u64,
+    /// Внутренних блоков не поставлено на учёт (корзина таблицы полна).
+    pub internal_table_full: u64,
+    /// Стеков журнала пропущено: поток, заводивший стек, не опубликовал
+    /// его (убит посреди записи) — журнал не встаёт.
+    pub stacks_abandoned: u64,
+    /// Загрузок и выгрузок модулей замечено (`LdrRegisterDllNotification`):
+    /// кэш рецептов раскрутки и кэш модулей потоков сбрасываются.
+    pub module_changes: u64,
 }
 
 /// Счётчики `prof-alloc`.
@@ -370,6 +383,9 @@ pub fn stats() -> AllocStats {
         stacks_dropped: t.map_or(0, stacks::StackTable::dropped),
         calibration_skip: stacks::calibrated(),
         sample_table_full: mem::stats().sample_table_full,
+        internal_table_full: mem::stats().internal_table_full,
+        stacks_abandoned: t.map_or(0, stacks::StackTable::abandoned),
+        module_changes: sys::module_generation(),
     }
 }
 
@@ -398,6 +414,46 @@ pub mod __unwind {
     #[must_use]
     pub fn capture_os(out: &mut [u64]) -> usize {
         crate::sys::capture_os(1, out)
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub use crate::unwind::ImageCheck;
+
+    /// Сверить рецепты всех функций образа, содержащего адрес `addr`, с
+    /// `RtlVirtualUnwind` (тест `tests/unwind_images.rs`).
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[must_use]
+    pub fn check_image_of(addr: u64) -> Option<ImageCheck> {
+        let base = crate::sys::module_of(addr)?.base;
+        Some(crate::unwind::check_image(base))
+    }
+
+    /// Подписаться на загрузку и выгрузку модулей и вернуть поколение
+    /// модулей и поколение кэша рецептов текущего потока (после захвата).
+    #[must_use]
+    pub fn module_generations() -> (u64, u64) {
+        crate::sys::watch_modules();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let mut buf = [0u64; 4];
+            let _ = crate::unwind::capture(0, &mut buf);
+            (
+                crate::sys::module_generation(),
+                crate::unwind::cache_generation(),
+            )
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            (crate::sys::module_generation(), 0)
+        }
+    }
+
+    /// Имя потока ОС (источник имени для пути хука).
+    #[must_use]
+    pub fn os_thread_name() -> String {
+        let mut buf = [0u8; 256];
+        let n = crate::sys::thread_name(&mut buf);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
     }
 }
 
