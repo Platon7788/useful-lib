@@ -9,6 +9,7 @@
 mod check;
 mod commands;
 mod load;
+mod symbols;
 mod table;
 
 use std::io::{self, Write};
@@ -16,6 +17,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::symbols::SymbolArgs;
 
 /// Анализ захватов prof-core (`.prof`): сводка, статистика, фризы, поиск
 /// зон, сравнение, проверка бюджетов для CI, экспорт в Chrome Trace.
@@ -90,6 +93,16 @@ enum Command {
         /// JSON вместо таблиц.
         #[arg(long)]
         json: bool,
+        /// Символизировать стеки памяти: PDB по пути из модуля и рядом с
+        /// ним, каталоги `--symbol-path`, локальные каталоги
+        /// `_NT_SYMBOL_PATH` (сеть не используется).
+        #[arg(long)]
+        symbols: bool,
+        /// Каталог символов или `;`-список в формате `_NT_SYMBOL_PATH`
+        /// (раскладка symbol store поддерживается); можно несколько раз.
+        /// Включает `--symbols`.
+        #[arg(long, value_name = "PATHS")]
+        symbol_path: Vec<String>,
     },
     /// Статистика колсайтов (всё время или окно).
     Stats {
@@ -114,6 +127,16 @@ enum Command {
         /// JSON вместо таблиц.
         #[arg(long)]
         json: bool,
+        /// Символизировать стеки памяти: PDB по пути из модуля и рядом с
+        /// ним, каталоги `--symbol-path`, локальные каталоги
+        /// `_NT_SYMBOL_PATH` (сеть не используется).
+        #[arg(long)]
+        symbols: bool,
+        /// Каталог символов или `;`-список в формате `_NT_SYMBOL_PATH`
+        /// (раскладка symbol store поддерживается); можно несколько раз.
+        /// Включает `--symbols`.
+        #[arg(long, value_name = "PATHS")]
+        symbol_path: Vec<String>,
     },
     /// Фризы набора кадров и их виновники.
     Hitches {
@@ -262,7 +285,12 @@ impl Output {
 
 fn run(cli: Cli) -> Result<Output, Fail> {
     match cli.command {
-        Command::Info { file, json } => commands::info(&file, json),
+        Command::Info {
+            file,
+            json,
+            symbols,
+            symbol_path,
+        } => commands::info(&file, json, &SymbolArgs::new(symbols, symbol_path)),
         Command::Stats {
             file,
             top,
@@ -271,6 +299,8 @@ fn run(cli: Cli) -> Result<Output, Fail> {
             frame,
             range,
             json,
+            symbols,
+            symbol_path,
         } => commands::stats(&commands::StatsArgs {
             file,
             top,
@@ -279,6 +309,7 @@ fn run(cli: Cli) -> Result<Output, Fail> {
             frame,
             range,
             json,
+            symbols: SymbolArgs::new(symbols, symbol_path),
         }),
         Command::Hitches {
             file,

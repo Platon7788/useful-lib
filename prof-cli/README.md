@@ -40,6 +40,28 @@ capture, baseline or budgets could not be read or parsed, or bad arguments.
 A capture cut by a crash (no footer, torn tail) is still read up to the last
 whole frame.
 
+## Symbols (`--symbols`)
+
+`prof info` and `prof stats` accept `--symbols` and
+`--symbol-path PATHS` (a directory or a `;`-list in `_NT_SYMBOL_PATH`
+syntax, repeatable; implies `--symbols`). Memory stacks are then shown as
+`function (file:line)` (the physical function; frames without symbols
+stay `module+0xoffset`) and a `symbols` line names every module of the
+stacks and where its symbols came from, or why there are none:
+
+```text
+symbols    2 module(s): 2 with symbols, 0 without; app.exe (pdb), ntdll.dll (exports) — PDB not found
+  96.0 KiB      12  cli.leak  heap  alloc::boxed::box_new_uninit (boxed.rs:248) ← app::leak (leak.rs:28) ← app::main (main.rs:45) ← … +10
+```
+
+Symbols are local only ([`prof-symbols`](../prof-symbols)): the PDB at the
+module's CodeView path and next to the module, `--symbol-path`
+directories (flat or symbol-store layout `name.pdb/GUIDAGE/name.pdb`), the
+local directories of `_NT_SYMBOL_PATH` — no network. A PDB whose GUID/age
+does not match the module is not used. `--json` adds `symbols` (modules,
+state, source, error) and, per leak group, `symbolized` frames (function,
+file, line, inline frames, precision) next to the raw `frames`.
+
 ## Examples
 
 ```text
@@ -182,6 +204,6 @@ max_hold_us = 2000        # any hold longer than 2 ms (Error above)
 ## Verification
 
 ```text
-cargo test -p prof-cli                         # golden text outputs, exit codes, JSON, export
+cargo test -p prof-cli                         # golden text outputs, exit codes, JSON, export, --symbols
 UPDATE_SNAPSHOTS=1 cargo test -p prof-cli      # regenerate tests/snapshots after an intended change
 ```

@@ -1,0 +1,63 @@
+[package]
+name                   = "prof-symbols"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+description            = "Offline symbolization of prof-core call stacks: PDB (pdb-addr2line), DWARF in ELF/Mach-O/PE (addr2line + object), PE export fallback; LRU cache, event-driven background service, FrameNames adapter. No unsafe."
+
+# Символизация адресов стеков на стороне вьюера (SPEC §2, фаза 5b):
+# адрес → функция (demangle Rust/C++), файл:строка:столбец, инлайн-цепочка.
+#
+# * PE: CodeView (GUID + age, путь PDB) из debug directory → PDB по пути из
+#   PE, рядом с модулем, в каталогах конфигурации (плоско и в раскладке
+#   symbol store `name.pdb/GUIDAGE/name.pdb`), в локальном кэше; GUID/age
+#   проверяются. Без PDB — таблица экспорта (ближайший экспорт снизу, с
+#   пометкой точности).
+# * ELF / Mach-O / PE с DWARF: `addr2line::Loader` (+ отдельный файл
+#   отладочной информации по build-id / .gnu_debuglink).
+# * Сеть — только фича `symbol-server` и явный список серверов в
+#   конфигурации (по умолчанию пуст).
+#
+# Крейт `forbid(unsafe_code)`; `unsafe` внутри зависимостей (отображение
+# файлов в addr2line, самоссылка self_cell) — их зона ответственности.
+
+[features]
+default       = []
+# Загрузка PDB с symbol server (HTTP, раскладка symstore) в локальный кэш.
+# Даже с фичей сеть не используется, пока `SymbolConfig::servers` пуст.
+symbol-server = ["dep:ureq"]
+
+[dependencies]
+addr2line      = "0.27.1"
+cpp_demangle   = "0.5.1"
+foldhash       = { workspace = true }
+lru            = "0.18.5"
+msvc-demangler = "0.11.0"
+object         = { version = "0.40.0", default-features = false, features = ["read", "std", "compression"] }
+pdb-addr2line  = "0.12.1"
+prof-core      = { path = "../prof-core", default-features = false }
+rustc-demangle = "0.1.28"
+self_cell      = "1.3.0"
+ureq           = { version = "3.4.2", optional = true }
+
+[dev-dependencies]
+backtrace  = "0.3.76"
+divan      = "0.1.21"
+prof-alloc = { path = "../prof-alloc" }
+prof-core  = { path = "../prof-core", features = ["fast", "tsc"] }
+
+[[bench]]
+name    = "symbolize"
+harness = false
+
+[lints.rust]
+unsafe_code  = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all                = { level = "warn", priority = -1 }
+must_use_candidate = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"

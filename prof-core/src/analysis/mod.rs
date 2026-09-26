@@ -57,7 +57,7 @@ pub use memory::{
     DEFAULT_LEAK_FRAMES, FrameMem, FrameNames, Growth, LeakGroup, MemOrder, MemSummary,
     MemoryCacheStats, MemoryQuery, MemoryReport, MemoryReportCache, NO_STACK_NODE, NoSymbols,
     PoolMemRow, StackMemRow, StackNode, StackTree, StackTreeOptions, alloc_list, callstack_text,
-    fmt_bytes, memory_report, pool_name, write_frame_label,
+    callstack_text_with, fmt_bytes, memory_report, pool_name, write_frame_label,
 };
 pub use overhead::{
     CallsiteOverhead, DataLoss, OverheadFlag, OverheadOptions, OverheadReport, PairSource,

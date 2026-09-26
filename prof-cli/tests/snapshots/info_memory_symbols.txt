@@ -1,0 +1,37 @@
+file       memory.prof (443.2 KiB)
+app        synth 1.0 (pid 4242)
+system     synthetic, 8 logical cores
+clock      manual, 1.000 ns/tick
+overhead   zone pair 20.0 ns; instrumentation ~0.033 % of busy time (940 us), 1 flagged callsite(s)
+span       3.40 s
+zones      47000 in 3 threads, 12 zone callsites, max depth 3
+other      2 messages, 1 series, 0 annotations
+integrity  complete
+memory     5200 allocations (50.7 MiB), 4999 frees (50.3 MiB), net 456 KiB; live 456 KiB at end, peak 456 KiB at 3.381 s; 2 pool(s), 2 leak group(s) (456 KiB)
+symbols    2 module(s): 0 with symbols, 2 without; synth.exe — module file not found, ntdll.dll — module file differs from the recorded one
+
+frame sets
+  name   kind        frames     mean      p50      p95      p99      max  hitches
+  frame  continuous     200  17.0 ms  16.7 ms  16.7 ms  16.7 ms  48.4 ms        2
+
+threads
+  id  name      zones    busy    util  dropped  state
+  1   main      46200  1.89 s  55.6 %        0  alive
+  2   worker 0    400  502 ms  14.8 %        0  exited
+  3   worker 1    400  499 ms  14.7 %        0  exited
+
+memory by zone (top 3 of 3 by bytes)
+  zone     allocs     bytes  frees      net     live  max/frame
+  decode      200  50.0 MiB    199  256 KiB  256 KiB          1
+  physics    4800   562 KiB   4800      0 B      0 B         24
+  ai          200   200 KiB      0  200 KiB  200 KiB          1
+
+live at end (top 2 of 2 groups, 456 KiB in 201 blocks)
+  bytes    blocks  zone    pool      stack
+  256 KiB       1  decode  textures  synth.exe+0x50300 ← synth.exe+0x60040 ← synth.exe+0x30100 ← … +1
+  200 KiB     200  ai      heap      synth.exe+0x12340 ← synth.exe+0x20010 ← synth.exe+0x30100 ← … +1
+
+pools
+  pool         live     peak  allocs  frees
+  textures  256 KiB  256 KiB     200    199
+  heap      200 KiB  200 KiB    5000   4800

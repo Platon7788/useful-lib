@@ -1454,9 +1454,11 @@ fn growth(capture: &Capture, frames: &[FrameMem], query: &MemoryQuery, end: u64)
 
 // ── Дерево стеков выделений ────────────────────────────────────────────
 
-/// Имена кадров стека по адресу (символизация — фаза 5b). `None` — имени
-/// нет: кадр подписывается `модуль+0xсмещение`. Любое замыкание
-/// `Fn(u64) -> Option<Arc<str>>` — резолвер; без символов — [`NoSymbols`].
+/// Имена кадров стека по адресу. `None` — имени нет: кадр подписывается
+/// `модуль+0xсмещение`. Любое замыкание `Fn(u64) -> Option<Arc<str>>` —
+/// резолвер; без символов — [`NoSymbols`]. Символизация PDB/DWARF —
+/// крейт `prof-symbols` (`CaptureSymbols` — синхронно, `ServiceNames` —
+/// фоновым потоком для UI); адреса стеков — адреса возврата.
 pub trait FrameNames {
     /// Имя кадра по адресу.
     fn name(&self, addr: u64) -> Option<Arc<str>>;
@@ -1889,25 +1891,41 @@ pub fn alloc_list(capture: &Capture, query: &AllocListQuery) -> AllocList {
     }
 }
 
-/// Строка стека для людей: адреса как `модуль+0xсмещение` (символизация —
-/// вьюер, фаза 5b); первые `max` кадров.
+/// Строка стека для людей: адреса как `модуль+0xсмещение`; первые `max`
+/// кадров. С символами — [`callstack_text_with`].
 #[must_use]
 pub fn callstack_text(capture: &Capture, stack: u32, max: usize) -> String {
-    let m = capture.mem();
-    let Some(frames) = m.callstack(stack) else {
+    callstack_text_with(capture, stack, max, &NoSymbols)
+}
+
+/// Строка стека для людей с резолвером имён (`prof-symbols`:
+/// `функция (файл:строка)`); кадр без имени — `модуль+0xсмещение`, вне
+/// модулей — `0xадрес`; первые `max` кадров через ` ← `.
+#[must_use]
+pub fn callstack_text_with(
+    capture: &Capture,
+    stack: u32,
+    max: usize,
+    names: &dyn FrameNames,
+) -> String {
+    let Some(frames) = capture.mem().callstack(stack) else {
         return String::new();
     };
-    let mut out = Vec::new();
-    for &addr in frames.iter().take(max) {
-        out.push(match m.module_of(addr) {
-            Some((module, off)) => format!("{}+0x{off:X}", module.file_name()),
-            None => format!("0x{addr:X}"),
-        });
+    let mut out = String::new();
+    for (i, &addr) in frames.iter().take(max).enumerate() {
+        if i > 0 {
+            out.push_str(" ← ");
+        }
+        write_frame_label(&mut out, capture, addr, names);
     }
     if frames.len() > max {
-        out.push(format!("… +{}", frames.len() - max));
+        use std::fmt::Write as _;
+        if !out.is_empty() {
+            out.push_str(" ← ");
+        }
+        let _ = write!(out, "… +{}", frames.len() - max);
     }
-    out.join(" ← ")
+    out
 }
 
 /// Имя пула (`0` — «heap»).

@@ -378,6 +378,45 @@ fn memory_in_info_stats_and_check() {
     );
 }
 
+/// `--symbols` на записи, чьих модулей нет на машине (`C:\games\synth.exe`)
+/// или они другой сборки (`ntdll.dll` с другим размером образа): стеки
+/// остаются `модуль+смещение`, строка `symbols` называет причины. Эталон
+/// не зависит от путей машины (печатаются только имена модулей); на
+/// Windows — `ntdll.dll` есть, но не тот.
+#[cfg(windows)]
+#[test]
+fn memory_symbols_without_module_files() {
+    snapshot(
+        "info_memory_symbols",
+        &ok(&["info", "memory.prof", "--symbols"]),
+    );
+    let plain = ok(&["stats", "memory.prof", "--top", "4"]);
+    let sym = ok(&[
+        "stats",
+        "memory.prof",
+        "--top",
+        "4",
+        "--symbol-path",
+        "nowhere",
+    ]);
+    // Та же таблица, плюс строка `symbols`.
+    let without: Vec<&str> = sym
+        .lines()
+        .filter(|l| !l.starts_with("symbols: "))
+        .collect();
+    assert_eq!(without, plain.lines().collect::<Vec<_>>());
+    let v: Value =
+        serde_json::from_str(&ok(&["info", "memory.prof", "--json", "--symbols"])).unwrap();
+    let mods = v["symbols"]["modules"].as_array().unwrap();
+    assert_eq!(mods.len(), 2);
+    assert_eq!(mods[0]["module"], "synth.exe");
+    assert_eq!(mods[0]["state"], "failed");
+    let leak = &v["memory"]["leaks"][0];
+    assert_eq!(leak["symbolized"][0]["module"], "synth.exe");
+    assert_eq!(leak["symbolized"][0]["error"], "module file not found");
+    assert!(leak["frames"][0].as_str().unwrap().starts_with("0x"));
+}
+
 #[test]
 fn locks_in_info_and_stats() {
     // Без блокировок — ни строки, ни таблицы, ни ключа JSON.

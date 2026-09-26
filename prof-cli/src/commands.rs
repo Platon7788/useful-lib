@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use prof_core::analysis::{
     CompareMetric, CompareOptions, DiffRow, FindQuery, FrameAnalysis, FrameOptions, FrameTable,
     GroupBy, GroupKey, LockSummary, MemOrder, MemoryQuery, MemoryReport, OverheadOptions,
-    PairSource, ZoneMatcher, analyze_frames, callstack_text, compare, data_loss, find_zones,
+    PairSource, ZoneMatcher, analyze_frames, callstack_text_with, compare, data_loss, find_zones,
     fmt_bytes, frame_set_name, lock_report, memory_report, overhead, per_frame_stats, pool_name,
     resolve_frame_set, thread_usage,
 };
 use prof_core::{Capture, LocationId, ScopeStats, StatsOrder, StatsQuery, StatsScratch, TimeRange};
 use serde_json::{Value, json};
 
+use crate::symbols::{Names, SymbolArgs, symbolized_json, symbols_line};
 use crate::table::{Table, at, bar, bytes, fmt_ns, kv, pct, signed_ns};
 use crate::{Fail, Group, Metric, Output, SortBy, load};
 
@@ -244,6 +245,15 @@ fn memory_overview(c: &Capture, range: TimeRange) -> Option<MemoryReport> {
     ))
 }
 
+/// Символизатор для стеков памяти (`--symbols`); без записей памяти —
+/// `None`.
+fn memory_symbols(c: &Capture, args: &SymbolArgs) -> Option<prof_symbols::Symbolizer> {
+    if c.mem().is_empty() {
+        return None;
+    }
+    args.symbolizer(c)
+}
+
 fn mem_site(c: &Capture, id: LocationId) -> String {
     if id.is_none() {
         "(outside zones)".to_owned()
@@ -321,7 +331,7 @@ fn memory_line(c: &Capture, r: &MemoryReport) -> String {
 }
 
 /// Таблицы: колсайты по байтам, утечки, пулы (если их больше одного).
-fn memory_tables(c: &Capture, r: &MemoryReport, top: usize, out: &mut String) {
+fn memory_tables(c: &Capture, r: &MemoryReport, top: usize, names: &Names<'_>, out: &mut String) {
     let rows = r.top_callsites(MemOrder::Bytes, top);
     if !rows.is_empty() {
         let _ = writeln!(
@@ -374,7 +384,7 @@ fn memory_tables(c: &Capture, r: &MemoryReport, top: usize, out: &mut String) {
                 if g.stack == 0 {
                     "-".to_owned()
                 } else {
-                    callstack_text(c, g.stack, 3)
+                    callstack_text_with(c, g.stack, 3, names)
                 },
             ]);
         }
@@ -397,7 +407,13 @@ fn memory_tables(c: &Capture, r: &MemoryReport, top: usize, out: &mut String) {
     }
 }
 
-fn memory_json(c: &Capture, r: &MemoryReport, top: usize) -> Value {
+fn memory_json(
+    c: &Capture,
+    r: &MemoryReport,
+    top: usize,
+    sym: Option<&prof_symbols::Symbolizer>,
+) -> Value {
+    let names = Names::new(c, sym);
     let s = &r.summary;
     let peak = |p: Option<(u64, u64)>| p.map(|(bytes, ns)| json!({ "bytes": bytes, "at_ns": ns }));
     json!({
@@ -434,7 +450,8 @@ fn memory_json(c: &Capture, r: &MemoryReport, top: usize) -> Value {
             "bytes": g.bytes, "blocks": g.count, "callsite": callsite_json(c, g.callsite),
             "pool": pool_name(c, g.pool), "stack": g.stack,
             "frames": c.mem().callstack(g.stack).map(|f| f.iter().map(|a| format!("0x{a:X}")).collect::<Vec<_>>()),
-            "where": callstack_text(c, g.stack, 8),
+            "where": callstack_text_with(c, g.stack, 8, &names),
+            "symbolized": sym.and_then(|sym| symbolized_json(c, sym, g.stack)),
             "oldest_ns": g.oldest_ns, "newest_ns": g.newest_ns,
         })).collect::<Vec<_>>(),
         "pools": r.pools.iter().map(|p| json!({
@@ -513,8 +530,9 @@ fn recording_json(c: &Capture) -> Value {
     })
 }
 
-pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
+pub(crate) fn info(path: &Path, as_json: bool, symbols: &SymbolArgs) -> Result<Output, Fail> {
     let (c, size) = load::capture(path)?;
+    let sym = memory_symbols(&c, symbols);
     let header = c.info().cloned().unwrap_or_default();
     let usage = thread_usage(&c, TimeRange::all());
     let loss = data_loss(&c);
@@ -592,7 +610,10 @@ pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
             v["locks"] = locks_json(&c, o, INFO_TOP_LOCKS);
         }
         if let Some(r) = &memory {
-            v["memory"] = memory_json(&c, r, INFO_TOP_MEMORY);
+            v["memory"] = memory_json(&c, r, INFO_TOP_MEMORY, sym.as_ref());
+            if let Some(sym) = &sym {
+                v["symbols"] = crate::symbols::symbols_json(sym);
+            }
         }
         return Ok(Output::ok(to_json(&v)));
     }
@@ -714,6 +735,9 @@ pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
     if let Some(r) = &memory {
         kv(&mut out, "memory", memory_line(&c, r));
     }
+    if let Some(sym) = &sym {
+        kv(&mut out, "symbols", symbols_line(sym));
+    }
     if !frames.is_empty() {
         out.push_str("\nframe sets\n");
         let mut t = Table::new(
@@ -765,7 +789,13 @@ pub(crate) fn info(path: &Path, as_json: bool) -> Result<Output, Fail> {
         locks_table(&c, o, INFO_TOP_LOCKS, &mut out);
     }
     if let Some(r) = &memory {
-        memory_tables(&c, r, INFO_TOP_MEMORY, &mut out);
+        memory_tables(
+            &c,
+            r,
+            INFO_TOP_MEMORY,
+            &Names::new(&c, sym.as_ref()),
+            &mut out,
+        );
     }
     Ok(Output::ok(out))
 }
@@ -780,6 +810,7 @@ pub(crate) struct StatsArgs {
     pub frame: String,
     pub range: Option<String>,
     pub json: bool,
+    pub symbols: SymbolArgs,
 }
 
 /// Окно `START..END` в мс от начала захвата.
@@ -927,6 +958,7 @@ pub(crate) fn stats(a: &StatsArgs) -> Result<Output, Fail> {
     };
     let locks = lock_overview(&c, range);
     let memory = memory_overview(&c, range);
+    let sym = memory_symbols(&c, &a.symbols);
     if a.json {
         let mut v = if a.thread {
             json!({
@@ -953,7 +985,10 @@ pub(crate) fn stats(a: &StatsArgs) -> Result<Output, Fail> {
             v["locks"] = locks_json(&c, o, a.top);
         }
         if let Some(r) = &memory {
-            v["memory"] = memory_json(&c, r, a.top);
+            v["memory"] = memory_json(&c, r, a.top, sym.as_ref());
+            if let Some(sym) = &sym {
+                v["symbols"] = crate::symbols::symbols_json(sym);
+            }
         }
         return Ok(Output::ok(to_json(&v)));
     }
@@ -994,7 +1029,10 @@ pub(crate) fn stats(a: &StatsArgs) -> Result<Output, Fail> {
     }
     if let Some(r) = &memory {
         let _ = writeln!(out, "\nmemory: {}", memory_line(&c, r));
-        memory_tables(&c, r, a.top, &mut out);
+        if let Some(sym) = &sym {
+            let _ = writeln!(out, "symbols: {}", symbols_line(sym));
+        }
+        memory_tables(&c, r, a.top, &Names::new(&c, sym.as_ref()), &mut out);
     }
     Ok(Output::ok(out))
 }

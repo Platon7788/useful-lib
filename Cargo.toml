@@ -8,7 +8,7 @@
 
 [workspace]
 resolver = "2"
-members = ["proc_enum", "drv_enum", "disasm-knowledge", "prof-alloc", "prof-core", "prof-core-macros", "prof-cli", "prof-fast", "prof-shm"]
+members = ["proc_enum", "drv_enum", "disasm-knowledge", "prof-alloc", "prof-core", "prof-core-macros", "prof-cli", "prof-fast", "prof-shm", "prof-symbols"]
 
 [workspace.package]
 version      = "0.1.0"
@@ -41,3 +41,13 @@ lto           = "fat"
 codegen-units = 1
 strip         = "symbols"
 panic         = "abort"
+
+# Release с PDB/DWARF: приёмка символизации (SPEC §12, фаза 5b —
+# «стеки символизируются offline для release-сборки с PDB»). Оптимизации
+# как у release (инлайн, LTO), но символы не вырезаются и строки пишутся:
+# `cargo test -p prof-symbols --profile release-pdb`.
+[profile.release-pdb]
+inherits = "release"
+debug    = "limited"
+strip    = "none"
+panic    = "unwind"
