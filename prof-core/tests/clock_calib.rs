@@ -30,10 +30,10 @@ fn build_does_not_wait_and_zone_times_agree_with_instant() {
     let t = Instant::now();
     let p = Profiler::builder().enabled(true).build();
     let build = t.elapsed();
-    assert!(
-        build < Duration::from_millis(5),
-        "создание ждало: {build:?}"
-    );
+    // Доказательство «не ждало» — флаг калибровки ниже (при TSC). Порог по
+    // настенному времени — окно калибровки: ожидание заняло бы не меньше
+    // него, а жёсткий порог (было 5 мс) падал на загруженной машине.
+    assert!(build < CALIBRATION_WINDOW, "создание ждало: {build:?}");
     if p.clock_kind() == ClockKind::Tsc {
         assert!(
             !p.is_clock_calibrated() && !clock_calibrated(),
