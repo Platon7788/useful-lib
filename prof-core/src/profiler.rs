@@ -2858,6 +2858,25 @@ impl Drop for Shared {
     }
 }
 
+/// Путь модуля в системном блоке — не длиннее стольких байт: запас блока
+/// под запись — 4 КиБ (`SysBlock::writer`, преамбула), запись `DefModule`
+/// с таким путём в него укладывается, блок остаётся ≤ `MAX_BLOCK_BYTES`
+/// (а значит, проходит транспорт одним сообщением). Пути Windows длиннее
+/// бывают только теоретически (до 32 767 символов).
+const MAX_MODULE_PATH: usize = 4000;
+
+/// Путь не длиннее [`MAX_MODULE_PATH`] байт (по границе символа, с «…»).
+fn clip_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.len() <= MAX_MODULE_PATH {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let mut end = MAX_MODULE_PATH - '…'.len_utf8();
+    while !path.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}…", &path[..end]))
+}
+
 /// Определение расширения — в системный блок.
 fn write_definition(w: &mut BlockWriter, d: crate::mem::Definition<'_>) {
     match d {
@@ -2866,7 +2885,7 @@ fn write_definition(w: &mut BlockWriter, d: crate::mem::Definition<'_>) {
             base,
             size,
             path,
-        } => w.def_module(id, base, size, path),
+        } => w.def_module(id, base, size, &clip_path(path)),
         crate::mem::Definition::Callstack { id, frames } => w.def_callstack(id, frames),
     }
 }
@@ -3784,5 +3803,27 @@ mod tests {
     #[test]
     fn guard_is_small() {
         assert!(std::mem::size_of::<Guard<'_>>() <= 16);
+    }
+
+    #[test]
+    fn huge_module_path_fits_the_system_block() {
+        assert_eq!(clip_path(r"C:pp.exe"), r"C:pp.exe");
+        let huge = "я".repeat(20_000);
+        let clipped = clip_path(&huge);
+        assert!(clipped.len() <= MAX_MODULE_PATH && clipped.ends_with('…'));
+        // Запись с таким путём — в запас системного блока (4 КиБ).
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 0, 0, 0);
+        let before = w.len();
+        write_definition(
+            &mut w,
+            crate::mem::Definition::Module {
+                id: 1,
+                base: u64::MAX,
+                size: u64::MAX,
+                path: &huge,
+            },
+        );
+        assert!(w.len() - before < 4096, "{}", w.len() - before);
     }
 }

@@ -183,8 +183,11 @@ stacks) or by hand — `prof_core::mem` has everything that needs no
 allocations of the thread, `record_alloc` / `record_free` /
 `record_realloc` for your own allocators and arenas), byte sampling
 (`mem::set_sample_bytes`, unbiased weights), `mem::quiet()` for code whose
-allocations are not the program's, and `Profiler::record_mem_*` for
-direct records. Records `MemAlloc` / `MemFree` / `MemRealloc` /
+allocations are not the program's (a viewer panel's frame, say),
+`mem::register_internal_thread(name)` for helper threads that must be quiet
+from their very first allocation (the start-up allocations of `std` run
+before any code of the thread), and `Profiler::record_mem_*` for direct
+records. The profiler's own call-site table is quiet too. Records `MemAlloc` / `MemFree` / `MemRealloc` /
 `MemSampleMark`, `DefModule` / `DefCallstack` — format minor 2 (SPEC §3.4).
 
 ```rust
@@ -219,7 +222,8 @@ assert_eq!(report.callsites[0].net(), 64);              // delta by zone
 reused address are ordered by time), every event attributed to the
 innermost open zone of its thread (a free keeps the allocation's zone
 too), usage series per pool and in total with a min/max pyramid
-(`envelope` for plots, `peak`, `value_at`), per-callsite alloc/free
+(`envelope` / `envelope_into` — one bucket per pixel, no allocation per
+frame — for plots, `peak`, `value_at`), per-callsite alloc/free
 counts and bytes, a size histogram, modules and stacks. A pause of
 accounting (profiler disabled, sampling changed) is a `MemSampleMark`:
 blocks live before it get an "unknown fate" and are neither leaks nor
@@ -227,7 +231,8 @@ live memory. Frees that arrive before their allocation (another thread
 drained earlier) wait in the batch until the ingest frontier; lost frees
 are counted (`MemTrack::integrity`). `analysis::memory_report` gives the
 summary, top callsites (`MemOrder`), pools, leaks grouped by stack (or
-zone), churn per frame, growth without return, and
+zone; `MemoryQuery::by_callsite` groups by the allocating zone even with
+stacks), churn per frame, growth without return, and
 `analysis::callstack_text` prints a stack as `module+offset`. Insights
 `alloc.churn` / `alloc.leak` use budgets `[alloc] per_frame_max,
 bytes_per_frame_max, leak_frames, leak_min_bytes,

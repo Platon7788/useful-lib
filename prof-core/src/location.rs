@@ -175,6 +175,10 @@ impl LocationSlot {
     #[cold]
     #[inline(never)]
     fn intern_cold(&self, make: impl FnOnce() -> Location) -> LocationId {
+        // Таблица колсайтов — память профайлера, не программы: без этого
+        // первое выполнение каждого колсайта оставляло бы в учёте памяти
+        // «живое» выделение (таблица не освобождается) в зоне программы.
+        let _quiet = crate::mem::quiet();
         let mut reg = registry();
         // Повторная проверка под блокировкой: соперник мог успеть.
         if let Some(id) = self.get() {
@@ -198,6 +202,7 @@ impl Default for LocationSlot {
 /// Каждый вызов даёт новый id — дедупликация на стороне вызывающего.
 #[must_use]
 pub fn intern(location: Location) -> LocationId {
+    let _quiet = crate::mem::quiet();
     registry().push(location)
 }
 

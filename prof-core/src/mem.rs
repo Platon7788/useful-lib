@@ -184,15 +184,41 @@ pub fn quiet_thread() {
 /// Имена внутренних потоков профайлера (prof-core, prof-shm).
 const INTERNAL_THREADS: [&str; 3] = ["prof-collector", "prof-ingest", "prof-shm"];
 
+/// Имена внутренних потоков расширений и вьюеров
+/// ([`register_internal_thread`]).
+static EXTRA_INTERNAL: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Объявить потоки с именем `name` внутренними (как потоки самого
+/// профайлера): поток становится «тихим» на первой же записи — раньше, чем
+/// его код успеет вызвать [`quiet_thread`]. Нужно для потоков, которые
+/// выделяют память до первой строки своего кода (`std` на старте потока:
+/// имя потока ОС, TLS), например потока фоновых расчётов панели
+/// (`egui-prof`): без этого его стартовые выделения попали бы в учёт
+/// программы, а в истории появилась бы его дорожка. Регистрировать до
+/// создания потока; повтор безвреден.
+pub fn register_internal_thread(name: &'static str) {
+    let _quiet = quiet();
+    let mut list = EXTRA_INTERNAL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !list.contains(&name) {
+        list.push(name);
+    }
+}
+
 /// Первая запись потока (привязка кольца): внутренний поток профайлера,
 /// ещё не ставший «тихим», — `std` выделяет память на старте потока (имя
 /// потока ОС) до первой строки его кода. Такой поток становится «тихим»
 /// сразу, и записи от него нет (иначе в истории появлялась бы дорожка
 /// внутреннего потока с одним выделением). Холодный путь.
 pub(crate) fn quiet_internal_thread() -> bool {
-    let internal = std::thread::current()
-        .name()
-        .is_some_and(|n| INTERNAL_THREADS.contains(&n));
+    let internal = std::thread::current().name().is_some_and(|n| {
+        INTERNAL_THREADS.contains(&n)
+            || EXTRA_INTERNAL
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&n)
+    });
     if internal {
         quiet_thread();
     }

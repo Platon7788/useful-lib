@@ -67,6 +67,12 @@ disabled, on-demand mode without a viewer).
   allocations are almost always sampled with weight ≈ their size. Frees
   are recorded only for sampled blocks (lock-free table of sampled
   addresses, 2 MiB, allocated when sampling is enabled).
+* **Quiet code** — `prof_alloc::quiet()` (a guard) and
+  `prof_core::mem::quiet_thread()` exclude the profiler's own work on the
+  program's threads (a viewer panel, a transport);
+  `prof_core::mem::register_internal_thread(name)` makes threads with
+  that name quiet from their first allocation — before their own code can
+  call `quiet_thread` (`egui-prof` registers its analysis thread).
 * **Restarts** — pausing accounting (profiler disabled, `set_enabled`,
   changed sampling) loses frees; on resume the collector writes a
   `MemSampleMark`, and the analysis treats blocks live before it as

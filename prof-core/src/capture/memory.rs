@@ -774,9 +774,18 @@ impl MemSeries {
     #[must_use]
     pub fn envelope(&self, range: TimeRange, buckets: usize) -> Vec<MemBucket> {
         let mut out = Vec::new();
+        self.envelope_into(range, buckets, &mut out);
+        out
+    }
+
+    /// [`MemSeries::envelope`] в переданный буфер (очищается): для
+    /// отрисовки на каждом кадре без аллокаций в установившемся режиме.
+    pub fn envelope_into(&self, range: TimeRange, buckets: usize, out: &mut Vec<MemBucket>) {
+        out.clear();
         if range.is_empty() || buckets == 0 {
-            return out;
+            return;
         }
+        out.reserve(buckets);
         let d = &*self.data;
         let points = d.points.view();
         let span = range.len();
@@ -803,7 +812,6 @@ impl MemSeries {
             });
             i0 = i1;
         }
-        out
     }
 
     fn add(&mut self, t: u64, delta: i64) {

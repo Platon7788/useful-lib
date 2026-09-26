@@ -204,11 +204,16 @@ fn memory_records_reach_the_viewer_with_stacks_and_modules() {
             p.advance(10);
         }
     }
-    // Вьюер подключается после записи: память — из истории.
+    // Вьюер подключается после записи: память — из истории. Ждать всю
+    // историю, а не «живых 60»: коллектор мог слить запись посреди цикла
+    // выделений (под нагрузкой — так и бывает), история тогда приходит
+    // несколькими блоками, и промежуточное состояние «60 выделений, ни
+    // одного освобождения» тоже даёт 60 живых.
     let server = ShmServer::start(&lobby).unwrap();
     let session = first_session(&server);
     until("память в истории вьюера", || {
-        session.live().read().mem().live_len() == 60
+        let totals = session.live().read().mem().totals();
+        totals.allocs == 100 && totals.frees == 40
     });
     let cap = session.live().read();
     let m = cap.mem();

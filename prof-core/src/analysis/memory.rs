@@ -51,6 +51,10 @@ pub struct MemoryQuery {
     pub leak_frames: usize,
     /// Групп утечек не больше (0 — все).
     pub max_leak_groups: usize,
+    /// Группировать утечки (и рост без возврата) по колсайту зоны
+    /// выделения даже при стеках (иначе — по стеку, без стека — по
+    /// колсайту); стек группы — у старейшего выделения.
+    pub by_callsite: bool,
 }
 
 impl MemoryQuery {
@@ -65,6 +69,7 @@ impl MemoryQuery {
             thread: None,
             leak_frames: DEFAULT_LEAK_FRAMES,
             max_leak_groups: 0,
+            by_callsite: false,
         }
     }
 }
@@ -184,12 +189,14 @@ pub struct PoolMemRow {
 }
 
 /// Группа утечек: выделения окна, живые на его конец, с одним стеком
-/// (или, без стеков, одним колсайтом зоны) и пулом.
+/// (или, без стеков либо при [`MemoryQuery::by_callsite`], одним
+/// колсайтом зоны) и пулом.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LeakGroup {
-    /// Стек выделения (0 — без стека: группа по колсайту).
+    /// Стек выделения (0 — без стека: группа по колсайту); у группы по
+    /// колсайту — стек старейшего выделения.
     pub stack: u32,
-    /// Колсайт зоны выделения (у группы по стеку — первого выделения).
+    /// Колсайт зоны выделения (у группы по стеку — старейшего выделения).
     pub callsite: LocationId,
     /// Пул.
     pub pool: u32,
@@ -201,9 +208,9 @@ pub struct LeakGroup {
     pub oldest_ns: u64,
     /// Самое позднее, нс.
     pub newest_ns: u64,
-    /// Адрес одного из блоков (для перехода и проверки).
+    /// Адрес старейшего блока группы (для перехода и проверки).
     pub sample_ptr: u64,
-    /// Поток одного из выделений.
+    /// Поток старейшего выделения.
     pub thread: u32,
 }
 
@@ -328,9 +335,18 @@ fn epoch_at(capture: &Capture, t: u64) -> u64 {
 #[derive(Default)]
 struct Groups {
     map: HashMap<(u32, u32, u32), LeakGroup>,
+    /// Ключ — колсайт зоны даже при стеке ([`MemoryQuery::by_callsite`]).
+    by_callsite: bool,
 }
 
 impl Groups {
+    fn new(by_callsite: bool) -> Self {
+        Self {
+            map: HashMap::new(),
+            by_callsite,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
@@ -342,7 +358,7 @@ impl Groups {
         ptr: u64,
         thread: u32,
     ) {
-        let key = if stack != 0 {
+        let key = if stack != 0 && !self.by_callsite {
             (stack, 0, pool)
         } else {
             (0, callsite.raw(), pool)
@@ -362,6 +378,9 @@ impl Groups {
         if time_ns < g.oldest_ns {
             g.oldest_ns = time_ns;
             g.callsite = callsite;
+            g.stack = stack;
+            g.sample_ptr = ptr;
+            g.thread = thread;
         }
         g.newest_ns = g.newest_ns.max(time_ns);
     }
@@ -541,7 +560,7 @@ pub fn memory_report(capture: &Capture, query: &MemoryQuery) -> MemoryReport {
     flush_frame(&mut per_frame, &mut rows);
 
     // Живые на конец окна: утечки и живые колсайтов.
-    let mut groups = Groups::default();
+    let mut groups = Groups::new(query.by_callsite);
     live_at(
         capture,
         (range.start_ns, range.end_ns),
@@ -658,7 +677,7 @@ fn growth(capture: &Capture, frames: &[FrameMem], query: &MemoryQuery) -> Growth
     // Причина роста — выделения прогона до его последнего кадра, живые
     // на конец: они держат «полы» кадров. Выделенное в последнем кадре
     // (ещё не прожившее ни одной границы кадра) — не рост.
-    let mut groups = Groups::default();
+    let mut groups = Groups::new(query.by_callsite);
     live_at(
         capture,
         (window.start_ns, last.range.start_ns),
@@ -833,6 +852,42 @@ mod tests {
         assert_eq!(w.leaks[0].count, 3);
         assert_eq!(w.summary.live_start, 200);
         assert_eq!(w.summary.live_end, 500);
+    }
+
+    #[test]
+    fn leaks_group_by_callsite_on_request() {
+        let mut c = capture(4, 1);
+        // Та же зона 3, другой стек: по стеку — две группы, по зоне — одна.
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 0, 1, 0);
+        w.def_callstack(2, &[0x30]);
+        c.ingest_block(&w.finish());
+        w.begin(Vec::new(), 1, 100, 0);
+        w.zone_begin(4_100, id(3));
+        w.mem_alloc(
+            4_101,
+            &AllocRecord {
+                ptr: 0x9000,
+                size: 50,
+                align: 8,
+                callstack: 2,
+                ..AllocRecord::default()
+            },
+        );
+        w.zone_end(4_200, false);
+        c.ingest_block(&w.finish());
+        let by_stack = memory_report(&c, &MemoryQuery::new(TimeRange::all()));
+        assert_eq!(by_stack.leaks.len(), 2);
+        let q = MemoryQuery {
+            by_callsite: true,
+            ..MemoryQuery::new(TimeRange::all())
+        };
+        let by_site = memory_report(&c, &q);
+        assert_eq!(by_site.leaks.len(), 1, "{:?}", by_site.leaks);
+        let g = &by_site.leaks[0];
+        assert_eq!((g.callsite, g.count, g.bytes), (id(3), 5, 450));
+        assert_eq!(g.stack, 1, "стек группы — у старейшего выделения");
+        assert_eq!(g.oldest_ns, 601);
     }
 
     #[test]
