@@ -6,6 +6,16 @@
 //! (или `diff --fail-on-regression` — регрессию), 2 — ошибка чтения,
 //! разбора бюджетов или аргументов.
 
+// Испорченный PDB не должен ронять CLI: паники разборщиков символов
+// (`pdb2` режет срезы по полям чужого файла) ловит `prof-symbols`
+// (`catch_unwind`), а при `panic = "abort"` ловить нечего — процесс
+// умер бы на первом битом PDB. Поэтому сборка с abort запрещена.
+#[cfg(panic = "abort")]
+compile_error!(
+    "prof-cli must be built with panic = \"unwind\": a corrupt PDB would abort the process \
+     (prof-symbols catches parser panics with catch_unwind)"
+);
+
 mod check;
 mod commands;
 mod load;
@@ -103,6 +113,10 @@ enum Command {
         /// Включает `--symbols`.
         #[arg(long, value_name = "PATHS")]
         symbol_path: Vec<String>,
+        /// Показывать служебные кадры профайлера в стеках (глобальный
+        /// аллокатор, захват стека, `prof_core::…`); по умолчанию скрыты.
+        #[arg(long)]
+        all_frames: bool,
     },
     /// Статистика колсайтов (всё время или окно).
     Stats {
@@ -137,6 +151,10 @@ enum Command {
         /// Включает `--symbols`.
         #[arg(long, value_name = "PATHS")]
         symbol_path: Vec<String>,
+        /// Показывать служебные кадры профайлера в стеках (глобальный
+        /// аллокатор, захват стека, `prof_core::…`); по умолчанию скрыты.
+        #[arg(long)]
+        all_frames: bool,
     },
     /// Фризы набора кадров и их виновники.
     Hitches {
@@ -290,7 +308,12 @@ fn run(cli: Cli) -> Result<Output, Fail> {
             json,
             symbols,
             symbol_path,
-        } => commands::info(&file, json, &SymbolArgs::new(symbols, symbol_path)),
+            all_frames,
+        } => commands::info(
+            &file,
+            json,
+            &SymbolArgs::new(symbols, symbol_path, all_frames),
+        ),
         Command::Stats {
             file,
             top,
@@ -301,6 +324,7 @@ fn run(cli: Cli) -> Result<Output, Fail> {
             json,
             symbols,
             symbol_path,
+            all_frames,
         } => commands::stats(&commands::StatsArgs {
             file,
             top,
@@ -309,7 +333,7 @@ fn run(cli: Cli) -> Result<Output, Fail> {
             frame,
             range,
             json,
-            symbols: SymbolArgs::new(symbols, symbol_path),
+            symbols: SymbolArgs::new(symbols, symbol_path, all_frames),
         }),
         Command::Hitches {
             file,

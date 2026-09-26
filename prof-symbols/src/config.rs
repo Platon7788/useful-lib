@@ -1,11 +1,23 @@
 //! Где искать символы. По умолчанию — только локальные файлы: путь PDB из
 //! модуля, каталог модуля, каталоги конфигурации, локальный кэш. Сеть —
 //! только явным списком [`SymbolConfig::servers`] и фичей `symbol-server`.
+//!
+//! Пути **из данных** (путь модуля в записи, путь PDB из CodeView, имя
+//! `.gnu_debuglink`) — чужие: `.prof` мог прийти откуда угодно. Сетевые
+//! (`\\host\share`, `//host`, `\\?\UNC\`, WebDAV) и пути устройств
+//! (`\\.\`, `CON`, …) из данных отвергаются до любого обращения к ФС
+//! (иначе — SMB-подключение и утечка NTLM-хеша, PE/PDB с чужого сервера),
+//! пока не включено [`SymbolConfig::allow_network_paths`]. Каталоги,
+//! заданные пользователем ([`SymbolConfig::search_paths`],
+//! [`SymbolConfig::cache_dir`]), могут быть сетевыми: это его явный выбор.
 
 use std::path::{Path, PathBuf};
 
 /// Размер кэша кадров по умолчанию, байт.
 pub const DEFAULT_CACHE_BYTES: usize = 64 << 20;
+
+/// Лимит памяти открытых контекстов PDB по умолчанию, байт (LRU модулей).
+pub const DEFAULT_MODULES_BYTES: u64 = 1 << 30;
 
 /// Настройки поиска символов и кэша.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +46,24 @@ pub struct SymbolConfig {
     /// **пусто по умолчанию**; работают только с фичей `symbol-server` и
     /// заданным [`SymbolConfig::cache_dir`].
     pub servers: Vec<String>,
+    /// Разрешить сетевые пути **из данных** (путь модуля в записи, путь
+    /// PDB из CodeView, `.gnu_debuglink`): `\\host\share\…`, `//host/…`,
+    /// `\\?\UNC\…`. По умолчанию `false`: чужой `.prof` не заставит вьюер
+    /// ходить по SMB/WebDAV. Пути устройств (`\\.\…`, `CON`, не обычный
+    /// файл) отвергаются всегда. Каталоги конфигурации не проверяются —
+    /// их задал пользователь.
+    pub allow_network_paths: bool,
+    /// Лимит памяти контекстов PDB (потоки, прочитанные в память), байт:
+    /// сверх него давно не использованные модули выгружаются (LRU) и
+    /// открываются заново по требованию. Кэш кадров — отдельно
+    /// ([`SymbolConfig::cache_bytes`]).
+    pub modules_bytes: u64,
+    /// Потолок суммарного объёма потоков, читаемых из одного PDB, байт.
+    /// `None` — автоматически: 4 × размер файла + 64 МиБ. Испорченный MSF
+    /// может объявить поток в гигабайты — чтение сверх потолка (и любой
+    /// поток больше файла или за его пределами) — ошибка разбора, а не
+    /// выделение памяти.
+    pub pdb_read_limit: Option<u64>,
 }
 
 impl Default for SymbolConfig {
@@ -46,6 +76,9 @@ impl Default for SymbolConfig {
             use_exports: true,
             cache_bytes: DEFAULT_CACHE_BYTES,
             servers: Vec::new(),
+            allow_network_paths: false,
+            modules_bytes: DEFAULT_MODULES_BYTES,
+            pdb_read_limit: None,
         }
     }
 }
@@ -82,6 +115,28 @@ impl SymbolConfig {
     #[must_use]
     pub const fn without_exports(mut self) -> Self {
         self.use_exports = false;
+        self
+    }
+
+    /// Разрешить сетевые пути из данных записи
+    /// ([`SymbolConfig::allow_network_paths`]).
+    #[must_use]
+    pub const fn with_network_paths(mut self, allow: bool) -> Self {
+        self.allow_network_paths = allow;
+        self
+    }
+
+    /// Лимит памяти контекстов PDB ([`SymbolConfig::modules_bytes`]).
+    #[must_use]
+    pub const fn with_modules_bytes(mut self, bytes: u64) -> Self {
+        self.modules_bytes = bytes;
+        self
+    }
+
+    /// Потолок чтения одного PDB ([`SymbolConfig::pdb_read_limit`]).
+    #[must_use]
+    pub const fn with_pdb_read_limit(mut self, bytes: u64) -> Self {
+        self.pdb_read_limit = Some(bytes);
         self
     }
 
@@ -179,6 +234,12 @@ mod tests {
     fn defaults_are_local() {
         let c = SymbolConfig::default();
         assert!(c.servers.is_empty() && c.use_pdb_path && c.search_module_dir && c.use_exports);
+        assert!(
+            !c.allow_network_paths,
+            "сетевые пути из данных — только явно"
+        );
+        assert_eq!(c.modules_bytes, DEFAULT_MODULES_BYTES);
+        assert_eq!(c.pdb_read_limit, None);
         assert_eq!(c.cache_bytes, DEFAULT_CACHE_BYTES);
     }
 }

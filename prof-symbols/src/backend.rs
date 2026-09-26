@@ -4,8 +4,9 @@
 //! попавшим в них) и кэшируются внутри контекстов.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use pdb_addr2line::{ContextPdbData, TypeFormatterFlags};
 
@@ -14,8 +15,9 @@ use crate::demangle::demangle;
 use crate::error::SymbolError;
 use crate::frame::{Frame, InlineFrame, ModuleInfo, Precision};
 use crate::locate::{self, Image, ImageKind, Pdb};
+use crate::source::{LimitedSource, Meter};
 
-type PdbData = ContextPdbData<'static, 'static, std::fs::File>;
+type PdbData = ContextPdbData<'static, 'static, LimitedSource>;
 type PdbContext<'a> = pdb_addr2line::Context<'a, 'static>;
 
 self_cell::self_cell!(
@@ -51,6 +53,36 @@ enum Primary {
     None,
 }
 
+/// Размер и время изменения файла, из которого взяты (или не взяты)
+/// символы: пересборка при открытом вьюере — другие размер или время
+/// (или файл появился / исчез), модуль перезагружается.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    path: PathBuf,
+    /// `None` — файла нет.
+    seen: Option<(u64, Option<SystemTime>)>,
+}
+
+impl Stamp {
+    fn probe(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+        let m = std::fs::metadata(path).ok()?;
+        Some((m.len(), m.modified().ok()))
+    }
+
+    /// Отметка файла (в том числе отсутствующего).
+    pub(crate) fn of(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            seen: Self::probe(path),
+        }
+    }
+
+    /// Файл изменился (появился, исчез) с момента отметки.
+    pub(crate) fn changed(&self) -> bool {
+        Self::probe(&self.path) != self.seen
+    }
+}
+
 /// Символы одного модуля (разделяются всеми потоками).
 pub(crate) struct Loaded {
     primary: Primary,
@@ -65,6 +97,8 @@ pub(crate) struct Loaded {
     pub note: Option<SymbolError>,
     /// Интернирование имён функций и файлов: одна копия строки на модуль.
     strings: Mutex<HashSet<Arc<str>>>,
+    /// Память контекста (прочитанные потоки PDB, строки) — для LRU.
+    pub meter: Arc<Meter>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -72,9 +106,17 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Loaded {
-    /// Открыть символы модуля.
-    pub(crate) fn open(cfg: &SymbolConfig, module: &ModuleInfo) -> Result<Self, SymbolError> {
+    /// Открыть символы модуля. В `stamps` — отметки файлов, из которых
+    /// взяты символы (и при ошибке — те, что успели найтись): по ним
+    /// видна пересборка.
+    pub(crate) fn open(
+        cfg: &SymbolConfig,
+        module: &ModuleInfo,
+        meter: Arc<Meter>,
+        stamps: &mut Vec<Stamp>,
+    ) -> Result<Self, SymbolError> {
         let image = locate::find_module(cfg, module)?;
+        stamps.push(Stamp::of(&image.path));
         let module_name: Arc<str> = module.file_name().into();
         let exports = if cfg.use_exports {
             image.exports.clone()
@@ -93,6 +135,8 @@ impl Loaded {
                 codeview.as_ref(),
                 *dwarf,
                 &exports,
+                &meter,
+                stamps,
             )?,
             ImageKind::Other {
                 svma_base,
@@ -106,6 +150,7 @@ impl Loaded {
                 *dwarf,
                 build_id.as_deref(),
                 debuglink.as_deref(),
+                stamps,
             )?,
         };
         Ok(Self {
@@ -115,6 +160,7 @@ impl Loaded {
             source,
             note,
             strings: Mutex::new(HashSet::new()),
+            meter,
         })
     }
 
@@ -140,6 +186,7 @@ impl Loaded {
         }
         let a: Arc<str> = s.into();
         set.insert(a.clone());
+        self.meter.add(s.len() as u64 + 16);
         a
     }
 
@@ -298,6 +345,7 @@ fn path_str(p: &Path) -> Arc<str> {
     p.display().to_string().into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_pe(
     cfg: &SymbolConfig,
     image: &Image,
@@ -305,11 +353,14 @@ fn open_pe(
     codeview: Option<&locate::CodeView>,
     dwarf: bool,
     exports: &[(u64, Arc<str>)],
+    meter: &Arc<Meter>,
+    stamps: &mut Vec<Stamp>,
 ) -> Result<Opened, SymbolError> {
     let mut note = None;
     if let Some(cv) = codeview {
-        match locate::find_pdb(cfg, &image.path, cv) {
+        match locate::find_pdb(cfg, &image.path, cv, meter) {
             Ok((path, pdb)) => {
+                stamps.push(Stamp::of(&path));
                 let cell = pdb_cell(&path, pdb)?;
                 return Ok((
                     Primary::Pdb(Mutex::new(cell)),
@@ -317,7 +368,17 @@ fn open_pe(
                     None,
                 ));
             }
-            Err(e) => note = Some(e),
+            Err(e) => {
+                // PDB не подошёл (испорчен, чужой, нет): отметки кандидатов —
+                // пересобранный или появившийся PDB будет замечен.
+                stamps.extend(
+                    locate::pdb_candidates(cfg, &image.path, cv)
+                        .0
+                        .iter()
+                        .map(|p| Stamp::of(p)),
+                );
+                note = Some(e);
+            }
         }
     }
     if dwarf && let Ok(loader) = addr2line::Loader::new(&image.path) {
@@ -340,7 +401,63 @@ fn open_pe(
     Err(note.unwrap_or(SymbolError::NoDebugInfo))
 }
 
-fn pdb_cell(path: &Path, pdb: Pdb) -> Result<PdbCell, SymbolError> {
+/// Самая длинная допустимая цепочка областей функций (`LF_FUNC_ID` →
+/// `scope` → …). Настоящие PDB (MSVC, LLVM) ставят областью строку
+/// пространства имён — цепочка из одного звена.
+const MAX_SCOPE_CHAIN: usize = 64;
+
+/// Проверка потока IPI до разбора: `pdb-addr2line` печатает имя
+/// встроенной функции рекурсией по `scope` без защиты от циклов —
+/// испорченный PDB с циклом областей переполнил бы стек (это не паника —
+/// процесс падает, `catch_unwind` не спасает). Цикл или слишком длинная
+/// цепочка — файл испорчен.
+fn check_id_scopes(path: &Path, pdb: &mut Pdb) -> Result<(), SymbolError> {
+    use pdb_addr2line::pdb::{FallibleIterator, IdData};
+    let ids = match pdb.id_information() {
+        Ok(ids) => ids,
+        // Нет потока IPI — нет и встроенных имён из него.
+        Err(_) => return Ok(()),
+    };
+    let mut scope_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut iter = ids.iter();
+    loop {
+        let item = match iter.next() {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(e) => return Err(SymbolError::format(path, e)),
+        };
+        if let Ok(IdData::Function(f)) = item.parse()
+            && let Some(scope) = f.scope
+        {
+            scope_of.insert(item.index().0, scope.0);
+        }
+    }
+    // Цепочки: только звенья «функция → функция» (область-строка —
+    // конец). Проверенные узлы запоминаются: всё за O(n).
+    let mut ok: HashSet<u32> = HashSet::new();
+    for &start in scope_of.keys() {
+        let mut chain = Vec::new();
+        let mut at = start;
+        while let Some(&next) = scope_of.get(&at) {
+            if ok.contains(&at) {
+                break;
+            }
+            if chain.len() >= MAX_SCOPE_CHAIN || chain.contains(&at) {
+                return Err(SymbolError::format(
+                    path,
+                    "cyclic or too deep function id scopes (IPI stream)",
+                ));
+            }
+            chain.push(at);
+            at = next;
+        }
+        ok.extend(chain);
+    }
+    Ok(())
+}
+
+fn pdb_cell(path: &Path, mut pdb: Pdb) -> Result<PdbCell, SymbolError> {
+    check_id_scopes(path, &mut pdb)?;
     let data = ContextPdbData::try_from_pdb(pdb).map_err(|e| SymbolError::format(path, e))?;
     // Имена без списка аргументов (как у DWARF и в Tracy).
     let flags = TypeFormatterFlags::default() | TypeFormatterFlags::NO_ARGUMENTS;
@@ -355,10 +472,12 @@ fn open_other(
     dwarf: bool,
     build_id: Option<&[u8]>,
     debuglink: Option<&str>,
+    stamps: &mut Vec<Stamp>,
 ) -> Result<Opened, SymbolError> {
     let (path, lines) = if dwarf {
         (image.path.clone(), true)
     } else if let Some(p) = locate::find_debug_file(cfg, &image.path, build_id, debuglink) {
+        stamps.push(Stamp::of(&p));
         (p, true)
     } else {
         (image.path.clone(), false)

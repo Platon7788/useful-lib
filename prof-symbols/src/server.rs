@@ -20,7 +20,8 @@ pub(crate) fn fetch_pdb(cfg: &SymbolConfig, cv: &CodeView) -> Option<PathBuf> {
     if cfg.servers.is_empty() {
         return None;
     }
-    let name = cv.pdb_name();
+    // Имя из данных модуля — в путь кэша и URL только простым именем.
+    let name = crate::locate::plain_name(cv.pdb_name())?;
     let key = cv.symstore_key();
     let dir = cache.join(name).join(&key);
     let dest = dir.join(name);

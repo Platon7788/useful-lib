@@ -14,6 +14,7 @@ mod names;
 #[cfg(feature = "symbol-server")]
 mod server;
 mod service;
+mod source;
 mod symbolizer;
 
 pub use backend::SymbolSource;

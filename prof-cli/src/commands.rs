@@ -8,14 +8,14 @@ use std::path::{Path, PathBuf};
 use prof_core::analysis::{
     CompareMetric, CompareOptions, DiffRow, FindQuery, FrameAnalysis, FrameOptions, FrameTable,
     GroupBy, GroupKey, LockSummary, MemOrder, MemoryQuery, MemoryReport, OverheadOptions,
-    PairSource, ZoneMatcher, analyze_frames, callstack_text_with, compare, data_loss, find_zones,
-    fmt_bytes, frame_set_name, lock_report, memory_report, overhead, per_frame_stats, pool_name,
+    PairSource, ZoneMatcher, analyze_frames, compare, data_loss, find_zones, fmt_bytes,
+    frame_set_name, lock_report, memory_report, overhead, per_frame_stats, pool_name,
     resolve_frame_set, thread_usage,
 };
 use prof_core::{Capture, LocationId, ScopeStats, StatsOrder, StatsQuery, StatsScratch, TimeRange};
 use serde_json::{Value, json};
 
-use crate::symbols::{Names, SymbolArgs, symbolized_json, symbols_line};
+use crate::symbols::{CliSymbols, Names, SymbolArgs, stack_text, symbolized_json, symbols_line};
 use crate::table::{Table, at, bar, bytes, fmt_ns, kv, pct, signed_ns};
 use crate::{Fail, Group, Metric, Output, SortBy, load};
 
@@ -247,7 +247,7 @@ fn memory_overview(c: &Capture, range: TimeRange) -> Option<MemoryReport> {
 
 /// Символизатор для стеков памяти (`--symbols`); без записей памяти —
 /// `None`.
-fn memory_symbols(c: &Capture, args: &SymbolArgs) -> Option<prof_symbols::Symbolizer> {
+fn memory_symbols(c: &Capture, args: &SymbolArgs) -> Option<CliSymbols> {
     if c.mem().is_empty() {
         return None;
     }
@@ -384,7 +384,7 @@ fn memory_tables(c: &Capture, r: &MemoryReport, top: usize, names: &Names<'_>, o
                 if g.stack == 0 {
                     "-".to_owned()
                 } else {
-                    callstack_text_with(c, g.stack, 3, names)
+                    stack_text(c, g.stack, 3, names)
                 },
             ]);
         }
@@ -407,12 +407,7 @@ fn memory_tables(c: &Capture, r: &MemoryReport, top: usize, names: &Names<'_>, o
     }
 }
 
-fn memory_json(
-    c: &Capture,
-    r: &MemoryReport,
-    top: usize,
-    sym: Option<&prof_symbols::Symbolizer>,
-) -> Value {
+fn memory_json(c: &Capture, r: &MemoryReport, top: usize, sym: Option<&CliSymbols>) -> Value {
     let names = Names::new(c, sym);
     let s = &r.summary;
     let peak = |p: Option<(u64, u64)>| p.map(|(bytes, ns)| json!({ "bytes": bytes, "at_ns": ns }));
@@ -450,7 +445,7 @@ fn memory_json(
             "bytes": g.bytes, "blocks": g.count, "callsite": callsite_json(c, g.callsite),
             "pool": pool_name(c, g.pool), "stack": g.stack,
             "frames": c.mem().callstack(g.stack).map(|f| f.iter().map(|a| format!("0x{a:X}")).collect::<Vec<_>>()),
-            "where": callstack_text_with(c, g.stack, 8, &names),
+            "where": stack_text(c, g.stack, 8, &names),
             "symbolized": sym.and_then(|sym| symbolized_json(c, sym, g.stack)),
             "oldest_ns": g.oldest_ns, "newest_ns": g.newest_ns,
         })).collect::<Vec<_>>(),

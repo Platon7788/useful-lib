@@ -40,7 +40,12 @@ opt-level     = 3
 lto           = "fat"
 codegen-units = 1
 strip         = "symbols"
-panic         = "abort"
+# unwind, не abort: единственный бинарь воркспейса — `prof` (prof-cli), и
+# испорченный PDB не должен его ронять — паники разборщика символов ловит
+# `catch_unwind` в prof-symbols (аудит фазы 5b). prof-cli не собирается
+# с abort (`compile_error!` в main.rs). Библиотеки воркспейса в чужих
+# сборках живут по профилю потребителя.
+panic         = "unwind"
 
 # Release с PDB/DWARF: приёмка символизации (SPEC §12, фаза 5b —
 # «стеки символизируются offline для release-сборки с PDB»). Оптимизации
@@ -50,4 +55,3 @@ panic         = "abort"
 inherits = "release"
 debug    = "limited"
 strip    = "none"
-panic    = "unwind"

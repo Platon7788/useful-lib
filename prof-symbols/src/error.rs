@@ -59,6 +59,13 @@ pub enum SymbolError {
     },
     /// Сервис символизации остановлен.
     Stopped,
+    /// Путь из данных записи (модуль, CodeView, `.gnu_debuglink`) отвергнут:
+    /// сетевой (без [`crate::SymbolConfig::allow_network_paths`]) или путь
+    /// устройства.
+    PathRejected {
+        /// Путь из данных.
+        path: Arc<str>,
+    },
 }
 
 /// Вид ошибки без подробностей — ключ статистики.
@@ -85,6 +92,8 @@ pub enum ErrorKind {
     Format,
     /// [`SymbolError::Stopped`].
     Stopped,
+    /// [`SymbolError::PathRejected`].
+    PathRejected,
 }
 
 impl SymbolError {
@@ -102,6 +111,7 @@ impl SymbolError {
             Self::Io { .. } => ErrorKind::Io,
             Self::Format { .. } => ErrorKind::Format,
             Self::Stopped => ErrorKind::Stopped,
+            Self::PathRejected { .. } => ErrorKind::PathRejected,
         }
     }
 
@@ -109,6 +119,12 @@ impl SymbolError {
         Self::Io {
             path: path.display().to_string().into(),
             message: e.to_string().into(),
+        }
+    }
+
+    pub(crate) fn rejected(path: impl fmt::Display) -> Self {
+        Self::PathRejected {
+            path: path.to_string().into(),
         }
     }
 
@@ -135,6 +151,7 @@ impl ErrorKind {
             Self::Io => "I/O error",
             Self::Format => "unreadable file",
             Self::Stopped => "symbol service stopped",
+            Self::PathRejected => "network or device path from the capture rejected",
         }
     }
 }
@@ -163,6 +180,11 @@ impl fmt::Display for SymbolError {
             }
             Self::Io { path, message } => write!(f, "{path}: {message}"),
             Self::Format { path, message } => write!(f, "{path}: unreadable: {message}"),
+            Self::PathRejected { path } => write!(
+                f,
+                "network or device path from the capture rejected: {path} \
+                 (SymbolConfig::allow_network_paths)"
+            ),
             other => f.write_str(other.kind().describe()),
         }
     }

@@ -4,6 +4,11 @@
 //!
 //! Файлы читаются по требованию (`object::ReadCache` поверх `File`):
 //! образ в сотни МБ целиком в память не грузится.
+//!
+//! Пути из данных (запись, CodeView, `.gnu_debuglink`) проверяются до
+//! обращения к ФС: сетевые — только с `allow_network_paths`, пути
+//! устройств — никогда ([`check_data_path`], [`plain_name`]). Открывается
+//! только обычный файл.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -17,6 +22,104 @@ use crate::config::SymbolConfig;
 use crate::demangle::demangle;
 use crate::error::SymbolError;
 use crate::frame::{ModuleInfo, file_name};
+use crate::source::{LimitedSource, Meter};
+
+/// Зарезервированные имена устройств Windows (последний компонент пути,
+/// до первой точки, без учёта регистра): `C:\x\NUL.pdb` — устройство.
+fn is_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', ':']);
+    let up = stem.to_ascii_uppercase();
+    if matches!(
+        up.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
+        return true;
+    }
+    match up.strip_prefix("COM").or_else(|| up.strip_prefix("LPT")) {
+        Some(n) => {
+            matches!(n, "¹" | "²" | "³") || (n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+fn is_sep(c: char) -> bool {
+    c == '\\' || c == '/'
+}
+
+/// Путь из данных записи (путь модуля, CodeView, `.gnu_debuglink`) можно
+/// открыть: не сетевой (`\\host\share`, `//host`, `\\?\UNC\`, WebDAV
+/// `\\host@SSL\…`) без `allow_network`, не путь устройства (`\\.\`,
+/// `\\?\GLOBALROOT`, `\??\`, `CON`, `NUL`, …). Проверка строки — до
+/// любого обращения к ФС (даже `metadata` на UNC-пути — уже SMB).
+///
+/// # Errors
+///
+/// [`SymbolError::PathRejected`].
+pub(crate) fn check_data_path(path: &str, allow_network: bool) -> Result<(), SymbolError> {
+    let reject = || Err(SymbolError::rejected(path));
+    if path.is_empty() || path.contains('\0') {
+        return reject();
+    }
+    let mut chars = path.chars();
+    let (a, b) = (chars.next(), chars.next());
+    // NT-путь `\??\…` Win32 передаёт как есть: `\??\UNC\host\…`, устройства.
+    if a.is_some_and(is_sep) && path.get(1..3) == Some("??") && path[3..].starts_with(is_sep) {
+        return reject();
+    }
+    if a.is_some_and(is_sep) && b.is_some_and(is_sep) {
+        let rest = &path[2..];
+        let mut it = rest.chars();
+        let (c, d) = (it.next(), it.next());
+        if matches!(c, Some('.' | '?')) && d.is_some_and(is_sep) {
+            // `\\.\` — устройство всегда; `\\?\C:\…` — локальный путь без
+            // разбора; `\\?\UNC\…` — сеть; остальное (`GLOBALROOT`, тома) —
+            // устройства.
+            let tail = &rest[2..];
+            let local = c == Some('?') && {
+                let t = tail.as_bytes();
+                t.len() >= 3 && t[0].is_ascii_alphabetic() && t[1] == b':' && is_sep(t[2] as char)
+            };
+            let unc = c == Some('?')
+                && tail.get(..3).is_some_and(|u| u.eq_ignore_ascii_case("UNC"))
+                && tail[3..].starts_with(is_sep);
+            if unc {
+                if !allow_network {
+                    return reject();
+                }
+            } else if !local {
+                return reject();
+            }
+        } else if !allow_network {
+            return reject();
+        }
+    }
+    if is_device_name(file_name(path)) {
+        return reject();
+    }
+    Ok(())
+}
+
+/// Имя файла из данных (имя PDB из CodeView, имя модуля, `.gnu_debuglink`)
+/// годится для склейки с каталогом: без разделителей, `:` (иначе
+/// `dir.join("C:x")` уходит из каталога), `..`, имён устройств.
+pub(crate) fn plain_name(name: &str) -> Option<&str> {
+    let bad = name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['\\', '/', ':', '\0'])
+        || is_device_name(name);
+    (!bad).then_some(name)
+}
+
+/// Обычный файл (не каталог, не устройство, не канал).
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
 
 /// Запись CodeView (RSDS) из debug directory PE.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,14 +200,20 @@ pub(crate) struct Image {
 /// файла, плоско и `name/*/name` не перебирается — только плоско). PE
 /// сверяется по размеру образа: другой файл с тем же именем — не тот.
 pub(crate) fn find_module(cfg: &SymbolConfig, module: &ModuleInfo) -> Result<Image, SymbolError> {
-    let mut candidates = vec![PathBuf::from(&*module.path)];
-    let name = module.file_name();
-    for dir in &cfg.search_paths {
-        candidates.push(dir.join(name));
+    let mut candidates = Vec::new();
+    let mut rejected = None;
+    match check_data_path(&module.path, cfg.allow_network_paths) {
+        Ok(()) => candidates.push(PathBuf::from(&*module.path)),
+        Err(e) => rejected = Some(e),
+    }
+    if let Some(name) = plain_name(module.file_name()) {
+        for dir in &cfg.search_paths {
+            candidates.push(dir.join(name));
+        }
     }
     let mut first_err: Option<SymbolError> = None;
     for path in candidates {
-        if !path.is_file() {
+        if !is_regular_file(&path) {
             continue;
         }
         match inspect(&path, module.size) {
@@ -120,9 +229,11 @@ pub(crate) fn find_module(cfg: &SymbolConfig, module: &ModuleInfo) -> Result<Ima
             }
         }
     }
-    Err(first_err.unwrap_or_else(|| SymbolError::ModuleNotFound {
-        path: module.path.clone(),
-    }))
+    Err(first_err
+        .or(rejected)
+        .unwrap_or_else(|| SymbolError::ModuleNotFound {
+            path: module.path.clone(),
+        }))
 }
 
 /// Разобрать заголовки файла. `expect_size` — размер образа из записи (PE;
@@ -221,11 +332,16 @@ fn other_image<'data, R: ReadRef<'data>>(path: &Path, obj: &object::File<'data, 
 }
 
 /// Где искать PDB модуля, по порядку: путь из CodeView, каталог модуля,
-/// каталоги символов (раскладка symbol store, затем плоско), кэш.
-pub(crate) fn pdb_candidates(cfg: &SymbolConfig, image: &Path, cv: &CodeView) -> Vec<PathBuf> {
-    let name = cv.pdb_name();
+/// каталоги символов (раскладка symbol store, затем плоско), кэш. Второе —
+/// отвергнутый путь CodeView (сетевой или устройство), если был.
+pub(crate) fn pdb_candidates(
+    cfg: &SymbolConfig,
+    image: &Path,
+    cv: &CodeView,
+) -> (Vec<PathBuf>, Option<SymbolError>) {
     let key = cv.symstore_key();
     let mut out: Vec<PathBuf> = Vec::new();
+    let mut rejected = None;
     let mut push = |p: PathBuf| {
         if !out.contains(&p) {
             out.push(p);
@@ -235,8 +351,15 @@ pub(crate) fn pdb_candidates(cfg: &SymbolConfig, image: &Path, cv: &CodeView) ->
     // одно имя файла, `/PDBALTPATH:%_PDB%`: относительный путь значил бы
     // «от текущего каталога» — не то).
     if cfg.use_pdb_path && Path::new(&cv.path).is_absolute() {
-        push(PathBuf::from(&cv.path));
+        match check_data_path(&cv.path, cfg.allow_network_paths) {
+            Ok(()) => push(PathBuf::from(&cv.path)),
+            Err(e) => rejected = Some(e),
+        }
     }
+    // Имя PDB из CodeView — из данных: только простое имя файла.
+    let Some(name) = plain_name(cv.pdb_name()) else {
+        return (out, rejected);
+    };
     if cfg.search_module_dir
         && let Some(dir) = image.parent()
     {
@@ -249,20 +372,33 @@ pub(crate) fn pdb_candidates(cfg: &SymbolConfig, image: &Path, cv: &CodeView) ->
     if let Some(cache) = &cfg.cache_dir {
         push(cache.join(name).join(&key).join(name));
     }
-    out
+    (out, rejected)
 }
 
 /// Открытый и проверенный PDB.
-pub(crate) type Pdb = pdb_addr2line::pdb::PDB<'static, File>;
+pub(crate) type Pdb = pdb_addr2line::pdb::PDB<'static, LimitedSource>;
 
-/// Открыть PDB и сверить GUID/age с CodeView. `Ok(None)` — файла нет.
-pub(crate) fn open_pdb(path: &Path, cv: &CodeView) -> Result<Option<Pdb>, SymbolError> {
+/// Открыть PDB и сверить GUID/age с CodeView. `Ok(None)` — файла нет (или
+/// это не обычный файл). Чтение — через [`LimitedSource`] (пределы
+/// объёма), байты считаются `meter`-ом.
+pub(crate) fn open_pdb(
+    cfg: &SymbolConfig,
+    path: &Path,
+    cv: &CodeView,
+    meter: &Arc<Meter>,
+) -> Result<Option<Pdb>, SymbolError> {
+    if !is_regular_file(path) {
+        return Ok(None);
+    }
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(SymbolError::io(path, &e)),
     };
-    let mut pdb = pdb_addr2line::pdb::PDB::open(file).map_err(|e| SymbolError::format(path, e))?;
+    let source = LimitedSource::new(file, cfg.pdb_read_limit, meter.clone())
+        .map_err(|e| SymbolError::io(path, &e))?;
+    let mut pdb =
+        pdb_addr2line::pdb::PDB::open(source).map_err(|e| SymbolError::format(path, e))?;
     let info = pdb
         .pdb_information()
         .map_err(|e| SymbolError::format(path, e))?;
@@ -288,11 +424,12 @@ pub(crate) fn find_pdb(
     cfg: &SymbolConfig,
     image: &Path,
     cv: &CodeView,
+    meter: &Arc<Meter>,
 ) -> Result<(PathBuf, Pdb), SymbolError> {
     let mut mismatch: Option<SymbolError> = None;
-    let mut other: Option<SymbolError> = None;
-    for path in pdb_candidates(cfg, image, cv) {
-        match open_pdb(&path, cv) {
+    let (candidates, mut other) = pdb_candidates(cfg, image, cv);
+    for path in candidates {
+        match open_pdb(cfg, &path, cv, meter) {
             Ok(Some(pdb)) => return Ok((path, pdb)),
             Ok(None) => {}
             Err(e @ SymbolError::PdbMismatch { .. }) => {
@@ -305,7 +442,7 @@ pub(crate) fn find_pdb(
     }
     #[cfg(feature = "symbol-server")]
     if let Some(path) = crate::server::fetch_pdb(cfg, cv) {
-        match open_pdb(&path, cv) {
+        match open_pdb(cfg, &path, cv, meter) {
             Ok(Some(pdb)) => return Ok((path, pdb)),
             Ok(None) => {}
             Err(e @ SymbolError::PdbMismatch { .. }) => {
@@ -348,7 +485,9 @@ pub(crate) fn find_debug_file(
             );
         }
     }
-    if let Some(link) = debuglink {
+    // Имя `.gnu_debuglink` — из данных: только простое имя файла (иначе
+    // `dir.join("\\host\x")` — сетевой путь).
+    if let Some(link) = debuglink.and_then(plain_name) {
         let module_dir = image.parent().unwrap_or(Path::new("."));
         if cfg.search_module_dir {
             candidates.push(module_dir.join(link));
@@ -361,7 +500,7 @@ pub(crate) fn find_debug_file(
         }
     }
     candidates.into_iter().find(|p| {
-        p.as_path() != image && p.is_file() && build_id.is_none_or(|id| same_build_id(p, id))
+        p.as_path() != image && is_regular_file(p) && build_id.is_none_or(|id| same_build_id(p, id))
     })
 }
 
@@ -397,6 +536,87 @@ mod tests {
     }
 
     #[test]
+    fn data_paths_network_and_devices_rejected() {
+        for p in [
+            r"\\host\share\app.exe",
+            r"\\host@SSL\DavWWWRoot\app.pdb",
+            r"\\host@80\x\app.pdb",
+            "//host/share/app.exe",
+            r"\/host\share\app.exe",
+            r"\\?\UNC\host\share\app.exe",
+            r"\\?\unc\host\share\app.exe",
+        ] {
+            assert_eq!(
+                check_data_path(p, false).unwrap_err().kind(),
+                crate::ErrorKind::PathRejected,
+                "{p}"
+            );
+            assert!(check_data_path(p, true).is_ok(), "с allow_network: {p}");
+        }
+        // Устройства — всегда.
+        for p in [
+            r"\\.\PhysicalDrive0",
+            r"\\.\pipe\x",
+            "//./pipe/x",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\a.pdb",
+            r"\\?\Volume{0}\a.pdb",
+            r"\??\UNC\host\share\a.pdb",
+            r"\??\C:\a.pdb",
+            r"C:\x\NUL",
+            r"C:\x\con.pdb",
+            r"C:\x\COM1.exe",
+            r"C:\x\lpt9",
+            "",
+        ] {
+            assert!(check_data_path(p, true).is_err(), "{p}");
+        }
+        for p in [
+            r"C:\build\app.pdb",
+            r"\\?\C:\build\app.pdb",
+            "/home/u/app",
+            "relative/app.exe",
+            r"C:\x\console.pdb",
+            r"C:\x\com10.exe",
+        ] {
+            assert!(check_data_path(p, false).is_ok(), "{p}");
+        }
+        assert_eq!(plain_name("app.pdb"), Some("app.pdb"));
+        for n in ["", ".", "..", "C:app.pdb", r"a\b", "a/b", "NUL", "aux.pdb"] {
+            assert_eq!(plain_name(n), None, "{n}");
+        }
+    }
+
+    #[test]
+    fn network_codeview_path_is_not_a_candidate() {
+        let cv = CodeView {
+            guid: [0; 16],
+            age: 1,
+            path: r"\\attacker\share\app.pdb".into(),
+        };
+        let cfg = SymbolConfig::new().with_search_path("syms");
+        let (c, rejected) = pdb_candidates(&cfg, Path::new("bin/app.exe"), &cv);
+        assert!(
+            c.iter().all(|p| !p.to_string_lossy().starts_with(r"\\")),
+            "{c:?}"
+        );
+        assert_eq!(rejected.unwrap().kind(), crate::ErrorKind::PathRejected);
+        let cfg = cfg.with_network_paths(true);
+        let (c, rejected) = pdb_candidates(&cfg, Path::new("bin/app.exe"), &cv);
+        assert_eq!(c[0], PathBuf::from(r"\\attacker\share\app.pdb"));
+        assert!(rejected.is_none());
+    }
+
+    #[test]
+    fn network_module_path_is_not_opened() {
+        let cfg = SymbolConfig::new();
+        let m = ModuleInfo::new(r"\\attacker\share\app.exe", 0x1000, 0x1000);
+        assert_eq!(
+            find_module(&cfg, &m).unwrap_err().kind(),
+            crate::ErrorKind::PathRejected
+        );
+    }
+
+    #[test]
     fn candidates_order() {
         let cfg = SymbolConfig::new()
             .with_search_path("syms")
@@ -406,7 +626,8 @@ mod tests {
             age: 1,
             path: r"C:\build\app.pdb".into(),
         };
-        let c = pdb_candidates(&cfg, Path::new("bin/app.exe"), &cv);
+        let (c, rejected) = pdb_candidates(&cfg, Path::new("bin/app.exe"), &cv);
+        assert!(rejected.is_none());
         let key = "000000000000000000000000000000001";
         assert_eq!(
             c,
