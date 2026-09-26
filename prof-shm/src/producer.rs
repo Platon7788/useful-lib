@@ -48,7 +48,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use prof_core::format::{BlockWriter, MAX_BLOCK_BYTES, PlotDef};
+use prof_core::format::{BlockWriter, MAX_BLOCK_BYTES, MAX_BUILD_ID_BYTES, PlotDef};
 use prof_core::mem::{Definition, MAX_CALLSTACK_FRAMES};
 use prof_core::{Location, LocationId, Profiler, Sink, SinkId, Snapshot, ThreadDef};
 use xshm::{
@@ -1033,6 +1033,8 @@ fn defs_blocks_from(
     };
     // Поля записи помимо строк (id, строка, цвет, роль, длины, заголовок).
     const FIXED: usize = 64;
+    // Хвост идентичности сборки `DefModule` (тег, длина, данные).
+    const MODULE_TAIL: usize = 2 + MAX_BUILD_ID_BYTES;
     for (i, loc) in t.locations.iter().enumerate() {
         let loc = clipped(loc);
         r.before_record(
@@ -1062,10 +1064,12 @@ fn defs_blocks_from(
                 base,
                 size,
                 path,
+                identity,
             } => {
                 let path = clip(path);
-                r.before_record(FIXED + path.len());
-                r.w.def_module(id, base, size, &path);
+                // Хвост идентичности — не больше `2 + MAX_BUILD_ID_BYTES`.
+                r.before_record(FIXED + MODULE_TAIL + path.len());
+                r.w.def_module_with(id, base, size, &path, identity);
             }
             Definition::Callstack { id, frames } => {
                 let frames = &frames[..frames.len().min(MAX_CALLSTACK_FRAMES)];
@@ -1370,6 +1374,7 @@ mod tests {
     /// `MAX_CALLSTACK_FRAMES` кадров, определения с id 0 не пишутся.
     #[test]
     fn defs_carry_the_memory_mark_and_bounded_callstacks() {
+        use prof_core::ModuleIdentity;
         use prof_core::format::Record;
         use prof_core::mem::{DefSource, Definition};
 
@@ -1382,12 +1387,17 @@ mod tests {
                     base: 0x1000,
                     size: 0x100,
                     path: "zero.dll",
+                    identity: &ModuleIdentity::Unknown,
                 });
                 emit(Definition::Module {
                     id: 1,
                     base: 0x10_0000,
                     size: 0x1000,
                     path: "app.exe",
+                    identity: &ModuleIdentity::Pdb {
+                        guid: [7; 16],
+                        age: 3,
+                    },
                 });
                 emit(Definition::Callstack {
                     id: 0,
@@ -1411,14 +1421,24 @@ mod tests {
             .iter()
             .flat_map(|b| BlockReader::new(b).expect("блок").filter_map(Result::ok))
             .collect();
-        let modules: Vec<u32> = records
+        let modules: Vec<(u32, &ModuleIdentity)> = records
             .iter()
             .filter_map(|r| match r {
-                Record::DefModule { id, .. } => Some(*id),
+                Record::DefModule { id, identity, .. } => Some((*id, identity)),
                 _ => None,
             })
             .collect();
-        assert_eq!(modules, [1], "модуль с id 0 не пишется");
+        assert_eq!(
+            modules,
+            [(
+                1,
+                &ModuleIdentity::Pdb {
+                    guid: [7; 16],
+                    age: 3
+                }
+            )],
+            "модуль с id 0 не пишется, идентичность сборки — в DEFS"
+        );
         let stacks: Vec<(u32, usize)> = records
             .iter()
             .filter_map(|r| match r {

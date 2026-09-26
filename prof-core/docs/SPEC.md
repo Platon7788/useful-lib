@@ -330,7 +330,7 @@ zigzag varint, 1 — u64 varint, 2 — f64 LE.
 | 0x44 | `DefFrameSet` | резерв (бюджет набора — Фаза 2) |
 | 0x45 | `DefPlot` | id (колсайт графика), format u8 (0 number, 1 memory, 2 percent, 3 duration), style u8 (0 line, 1 step, 2 fill), color u32, [value_type u8: 0 f64, 1 целые] |
 | 0x46, 0x47 | `DefLock`, `DefPool` | резерв (блокировки и пулы — колсайты с ролью 4 / 6) |
-| 0x48 | `DefModule` | id, base u64 LE, size varint, path: str — модуль образа процесса `[base, base + size)` (minor 2) |
+| 0x48 | `DefModule` | id, base u64 LE, size varint, path: str, [хвост: поля `tag u8, len varint, data` — идентичность сборки: 1 PDB (GUID 16 байт как в `RSDS` + age u32 LE), 2 build-id (1..=64 байт)] — модуль образа процесса `[base, base + size)` (minor 2; хвост — аудит 5b, без смены minor; правила чтения — PROTOCOL §3.5 «Идентичность сборки») |
 | 0x49 | `DefCallstack` | id, count varint, count × адрес varint — адреса возврата от места события наружу, абсолютные (модуль — по `DefModule`, показ «модуль+смещение»; символизация — вьюер, фаза 5b) (minor 2). Один журнал на процесс: id общие у выделений, зон, сообщений и ожиданий блокировок (таблица `prof-stack`); первый адрес — возврат в функцию события (место макроса, `lock`, вызвавший `alloc`) |
 | 0x4A, 0x4B, 0x4D | `DefSymbol`, `DefParam`, `DefGpuContext` | резерв |
 | 0x4C | `AppInfo` | text: str |

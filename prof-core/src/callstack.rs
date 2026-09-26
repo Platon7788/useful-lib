@@ -296,6 +296,7 @@ use counter::{count as count_capture, total as captures};
 mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use crate::format::ModuleIdentity;
     use crate::mem::{self, DefSource, Definition};
 
     // Id и длины стеков таблицы помещаются в пределы провода (PROTOCOL
@@ -319,16 +320,31 @@ mod imp {
                     base,
                     size,
                     path,
+                    identity,
                 } => emit(Definition::Module {
                     id,
                     base,
                     size,
                     path,
+                    identity: &identity_of(identity),
                 }),
                 prof_stack::Definition::Callstack { id, frames } => {
                     emit(Definition::Callstack { id, frames });
                 }
             })
+        }
+    }
+
+    /// Идентичность сборки `prof-stack` → `prof_core` (одна и та же
+    /// раскладка; крейт-лист от prof-core не зависит).
+    fn identity_of(i: &prof_stack::ModuleIdentity) -> ModuleIdentity {
+        match i {
+            prof_stack::ModuleIdentity::Unknown => ModuleIdentity::Unknown,
+            prof_stack::ModuleIdentity::Pdb { guid, age } => ModuleIdentity::Pdb {
+                guid: *guid,
+                age: *age,
+            },
+            prof_stack::ModuleIdentity::BuildId(id) => ModuleIdentity::BuildId(id.clone()),
         }
     }
 

@@ -848,3 +848,165 @@ fn legacy_records(block: &[u8]) -> Vec<String> {
     }
     out
 }
+
+/// Образец minor 2 с идентичностью сборки модулей (аудит фазы 5b, без
+/// смены minor — необязательный хвост `DefModule`, PROTOCOL §3.5): PDB,
+/// build-id, модуль без идентичности, хвост с неизвестным тегом перед
+/// PDB; стек в модуле с PDB.
+fn module_identity_blocks() -> Vec<(u32, Vec<u8>)> {
+    use prof_core::ModuleIdentity;
+    use prof_core::format::{kind, module_tag, put_str, put_varint};
+    let guid = [
+        0x78, 0x56, 0x34, 0x12, 0xBC, 0x9A, 0xF0, 0xDE, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD,
+        0xEF,
+    ];
+    let mut w = BlockWriter::new();
+    w.begin(Vec::new(), 0, 0, 0);
+    w.def_module_with(
+        1,
+        0x7FF6_1000_0000,
+        0x4_0000,
+        r"C:\golden\golden.exe",
+        &ModuleIdentity::Pdb { guid, age: 3 },
+    );
+    w.def_module_with(
+        2,
+        0x7FFA_0000_0000,
+        0x1_0000,
+        "/usr/lib/libgolden.so",
+        &ModuleIdentity::BuildId(std::sync::Arc::from(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01][..])),
+    );
+    w.def_module(3, 0x7FFB_0000_0000, 0x2_0000, r"C:\golden\old.dll");
+    // Будущий тег хвоста (0x7F) перед PDB: пропуск по `len`.
+    let mut p = Vec::new();
+    put_varint(&mut p, 4);
+    p.extend_from_slice(&0x7FFC_0000_0000u64.to_le_bytes());
+    put_varint(&mut p, 0x3000);
+    put_str(&mut p, r"C:\golden\future.dll");
+    p.extend_from_slice(&[0x7F, 2, 0xAA, 0xBB, module_tag::PDB, 20]);
+    p.extend_from_slice(&guid);
+    p.extend_from_slice(&9u32.to_le_bytes());
+    w.raw(kind::DEF_MODULE, &p);
+    w.def_callstack(1, &[0x7FF6_1000_1234, 0x7FFA_0000_0100]);
+    vec![(0, w.finish())]
+}
+
+fn build_v1_2_module_identity() -> Vec<u8> {
+    let info = StreamInfo { minor: 2, ..info() };
+    let mut rec = StreamRecorder::with_writer(
+        Vec::new(),
+        &info,
+        RecorderOptions {
+            compression: Compression::None,
+            flush_interval: std::time::Duration::MAX,
+        },
+    )
+    .unwrap();
+    for (stream, bytes) in module_identity_blocks() {
+        rec.write_block(stream, &bytes, format::BlockMeta::scan(&bytes));
+    }
+    rec.finish().unwrap()
+}
+
+#[test]
+fn golden_v1_2_module_identity() {
+    use prof_core::ModuleIdentity;
+    let fresh = build_v1_2_module_identity();
+    check("v1_2_module_identity", &fresh, true);
+    let c = load_capture(&fresh).unwrap();
+    assert_eq!(c.integrity().malformed_records, 0);
+    let identity = |addr: u64| c.module_of(addr).map(|(m, _)| m.identity.clone());
+    let pdb = identity(0x7FF6_1000_1234).unwrap();
+    assert_eq!(
+        pdb.symbol_key().as_deref(),
+        Some("123456789ABCDEF00123456789ABCDEF3")
+    );
+    assert_eq!(
+        identity(0x7FFA_0000_0100).and_then(|i| i.symbol_key()),
+        Some("deadbeef01".to_owned())
+    );
+    assert_eq!(identity(0x7FFB_0000_0000), Some(ModuleIdentity::Unknown));
+    let ModuleIdentity::Pdb { age, .. } = identity(0x7FFC_0000_0000).unwrap() else {
+        panic!("хвост с будущим тегом");
+    };
+    assert_eq!(age, 9);
+    // Перечитанная история пишет то же.
+    let mut saved = Vec::new();
+    prof_core::export::save_capture(&c, &mut saved).unwrap();
+    let back = load_capture(&saved).unwrap();
+    let mods: Vec<_> = back
+        .mem()
+        .modules()
+        .iter()
+        .map(|m| (m.id, m.identity.clone()))
+        .collect();
+    let orig: Vec<_> = c
+        .mem()
+        .modules()
+        .iter()
+        .map(|m| (m.id, m.identity.clone()))
+        .collect();
+    assert_eq!(mods, orig);
+}
+
+/// Читатель `DefModule` до поля идентичности: `id`, `base`, `size`,
+/// `path`, остаток — лишние байты (§3.1). На образце с хвостами он
+/// получает те же модули.
+#[test]
+fn pre_identity_reader_skips_the_module_tail() {
+    use prof_core::format::{BlockReader, Record, kind};
+    for (_, block) in module_identity_blocks() {
+        let current: Vec<(u32, u64, u64, String)> = BlockReader::new(&block)
+            .unwrap()
+            .filter_map(|r| match r.unwrap() {
+                Record::DefModule {
+                    id,
+                    base,
+                    size,
+                    path,
+                    ..
+                } => Some((id, base, size, path.to_owned())),
+                _ => None,
+            })
+            .collect();
+        // Разбор по байтам блока, как у читателя без хвоста.
+        let mut old = Vec::new();
+        let mut at = 0;
+        let varint = |b: &[u8], at: &mut usize| {
+            let (mut v, mut shift) = (0u64, 0);
+            loop {
+                let byte = b[*at];
+                *at += 1;
+                v |= u64::from(byte & 0x7F) << shift;
+                if byte & 0x80 == 0 {
+                    return v;
+                }
+                shift += 7;
+            }
+        };
+        let _ = varint(&block, &mut at);
+        let _ = varint(&block, &mut at);
+        at += 8;
+        let _ = varint(&block, &mut at);
+        while at < block.len() {
+            let k = block[at];
+            at += 1;
+            let len = varint(&block, &mut at) as usize;
+            let p = &block[at..at + len];
+            at += len;
+            if k != kind::DEF_MODULE {
+                continue;
+            }
+            let mut c = 0;
+            let id = varint(p, &mut c) as u32;
+            let base = u64::from_le_bytes(p[c..c + 8].try_into().unwrap());
+            c += 8;
+            let size = varint(p, &mut c);
+            let n = varint(p, &mut c) as usize;
+            let path = String::from_utf8(p[c..c + n].to_vec()).unwrap();
+            old.push((id, base, size, path));
+        }
+        assert_eq!(old, current);
+        assert_eq!(old.len(), 4);
+    }
+}

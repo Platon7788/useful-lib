@@ -1265,6 +1265,8 @@ pub enum Definition<'a> {
         size: u64,
         /// Путь к файлу.
         path: &'a str,
+        /// Идентичность сборки (PDB, build-id; `Unknown` — не известна).
+        identity: &'a crate::format::ModuleIdentity,
     },
     /// Стек вызовов (`DefCallstack`): адреса от места события наружу.
     Callstack {

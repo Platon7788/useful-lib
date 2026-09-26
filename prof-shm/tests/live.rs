@@ -171,6 +171,10 @@ fn memory_records_reach_the_viewer_with_stacks_and_modules() {
                     base: 0x7000_0000,
                     size: 0x1_0000,
                     path: "shm.exe",
+                    identity: &prof_core::ModuleIdentity::Pdb {
+                        guid: [0x5A; 16],
+                        age: 2,
+                    },
                 });
                 emit(Definition::Callstack {
                     id: 1,
@@ -223,6 +227,14 @@ fn memory_records_reach_the_viewer_with_stacks_and_modules() {
     assert_eq!(
         m.module_of(0x7000_1234).map(|(m, off)| (m.id, off)),
         Some((1, 0x1234))
+    );
+    // Идентичность сборки доходит до вьюера (хвост `DefModule`).
+    assert_eq!(
+        m.module_of(0x7000_1234).map(|(m, _)| m.identity.clone()),
+        Some(prof_core::ModuleIdentity::Pdb {
+            guid: [0x5A; 16],
+            age: 2
+        })
     );
     let zone_id = zone.get().unwrap();
     assert_eq!(m.callsite(zone_id).map(|c| c.allocs), Some(100));

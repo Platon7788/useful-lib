@@ -93,7 +93,7 @@ use super::chunked::{ChunkSlice, ChunkedVec};
 use super::cow::CowCell;
 use super::liveset::LiveSet;
 use super::{FastMap, TimeRange};
-use crate::format::{AllocRecord, ReallocRecord};
+use crate::format::{AllocRecord, ModuleIdentity, ReallocRecord};
 use crate::location::LocationId;
 
 /// Вид события памяти.
@@ -427,6 +427,11 @@ pub struct Module {
     pub size: u64,
     /// Путь.
     pub path: Arc<str>,
+    /// Идентичность сборки (PDB GUID/age, build-id) — необязательный хвост
+    /// `DefModule` (PROTOCOL §3.5): символы именно этой сборки.
+    /// [`ModuleIdentity::Unknown`] — продюсер её не знал (старый продюсер,
+    /// образ без записи отладки).
+    pub identity: ModuleIdentity,
 }
 
 impl Module {
@@ -1533,16 +1538,26 @@ impl MemTrack {
     }
 
     /// Модуль (`DefModule`). `id = 0` — «нет модуля», такое определение
-    /// мусорное и отбрасывается (PROTOCOL §3.5).
-    pub(super) fn define_module(&mut self, id: u32, base: u64, size: u64, path: &str) {
+    /// мусорное и отбрасывается (PROTOCOL §3.5). Повтор с теми же `id`,
+    /// `base`, `size` игнорируется, если не уточняет идентичность
+    /// (известная вместо неизвестной или другая известная).
+    pub(super) fn define_module(
+        &mut self,
+        id: u32,
+        base: u64,
+        size: u64,
+        path: &str,
+        identity: ModuleIdentity,
+    ) {
         if id == 0 {
             return;
         }
-        if self
-            .modules
-            .iter()
-            .any(|m| m.id == id && m.base == base && m.size == size)
-        {
+        if self.modules.iter().any(|m| {
+            m.id == id
+                && m.base == base
+                && m.size == size
+                && (!identity.is_known() || m.identity == identity)
+        }) {
             return;
         }
         let modules = Arc::make_mut(&mut self.modules);
@@ -1555,6 +1570,7 @@ impl MemTrack {
                 base,
                 size,
                 path: Arc::from(path),
+                identity,
             },
         );
     }
@@ -2230,9 +2246,9 @@ mod tests {
     fn garbage_definition_ids_are_rejected() {
         let mut m = MemTrack::default();
         // Модуль с id 0 — «нет модуля».
-        m.define_module(0, 0x1000, 0x100, "bad.dll");
+        m.define_module(0, 0x1000, 0x100, "bad.dll", ModuleIdentity::Unknown);
         assert!(m.modules().is_empty());
-        m.define_module(1, 0x1000, 0x100, "good.dll");
+        m.define_module(1, 0x1000, 0x100, "good.dll", ModuleIdentity::Unknown);
         assert_eq!(m.modules().len(), 1);
         // Стек: 0 и выше абсолютного потолка — мусор; граница — принимается.
         m.define_callstack(0, [0xAAu64].into_iter());

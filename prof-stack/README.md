@@ -46,7 +46,14 @@ deny`).
   one gets a new id.
 * `function_start(addr)` — start of the function containing a code
   address (`RtlLookupFunctionEntry`), for checks and "function + offset";
-  `module_of(addr)` — image of an address.
+  `module_of(addr)` — image of an address: base, size, path and **build
+  identity** (`ModuleIdentity::Pdb { guid, age }` from the CodeView
+  `RSDS` record of the loaded image's debug directory — read from the
+  mapped image in memory, within `SizeOfImage`, headers and readable
+  sections only, module pinned; not from the file on disk, which may
+  have been replaced since). It travels in the `DefModule` tail (prof-shm
+  PROTOCOL §3.5) so the symbolizer can fetch symbols of exactly this
+  build.
 
 All OS calls go straight to `ntdll` (`#[link(name = "ntdll")]`, and
 `raw-dylib` for `LdrRegisterDllNotification`), like `prof_fast::barrier`
@@ -63,7 +70,10 @@ let id = prof_stack::table().intern(&buf[..n]); // 0 — no stack
 
 // Collector side (quiet thread): definitions since `pos`.
 let pos = prof_stack::definitions(0, &mut |d| match d {
-    prof_stack::Definition::Module { id, base, size, path } => { /* DefModule */ }
+    prof_stack::Definition::Module { id, base, size, path, identity } => {
+        // DefModule; identity — PDB GUID/age from the loaded image's
+        // CodeView `RSDS` record (`ModuleIdentity::Unknown` if none).
+    }
     prof_stack::Definition::Callstack { id, frames } => { /* DefCallstack */ }
 });
 ```

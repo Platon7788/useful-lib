@@ -38,7 +38,7 @@ pub const SUPPORTED: bool = cfg!(all(
     any(target_arch = "x86_64", target_arch = "aarch64")
 ));
 
-/// Модуль образа: адрес загрузки, размер, путь.
+/// Модуль образа: адрес загрузки, размер, путь, идентичность сборки.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModuleInfo {
     /// Адрес загрузки.
@@ -47,6 +47,29 @@ pub struct ModuleInfo {
     pub size: u64,
     /// Полный путь к файлу образа.
     pub path: String,
+    /// Идентичность сборки (CodeView `RSDS` образа PE).
+    pub identity: ModuleIdentity,
+}
+
+/// Идентичность сборки модуля: по ней символизатор берёт символы именно
+/// этой сборки. Та же, что `prof_core::ModuleIdentity` (хвост `DefModule`,
+/// PROTOCOL §3.5) — крейт-лист от prof-core не зависит.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ModuleIdentity {
+    /// Не известна (образ без записи CodeView, цель без стеков).
+    #[default]
+    Unknown,
+    /// PDB образа PE (CodeView `RSDS`).
+    Pdb {
+        /// GUID — 16 байт в порядке записи `RSDS` (`Data1` u32 LE, `Data2`
+        /// u16 LE, `Data3` u16 LE, `Data4` 8 байт).
+        guid: [u8; 16],
+        /// Возраст PDB.
+        age: u32,
+    },
+    /// Build-id ELF (`NT_GNU_BUILD_ID`). Стеков на ELF-целях пока нет —
+    /// вариант для полноты контракта.
+    BuildId(std::sync::Arc<[u8]>),
 }
 
 #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -55,7 +78,7 @@ mod imp {
     use core::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    use super::ModuleInfo;
+    use super::{ModuleIdentity, ModuleInfo};
 
     /// `UNICODE_STRING`.
     #[repr(C)]
@@ -347,7 +370,9 @@ mod imp {
     }
 
     /// Модуль, содержащий `pc`: адрес загрузки, размер образа, полный
-    /// путь. На время чтения заголовков модуль закреплён (`LdrAddRefDll`):
+    /// путь, идентичность сборки (CodeView `RSDS` каталога отладки — из
+    /// заголовков загруженного образа, не из файла на диске). На время
+    /// чтения заголовков модуль закреплён (`LdrAddRefDll`):
     /// выгрузка другим потоком не превращает чтение в обращение к
     /// освобождённой памяти.
     #[must_use]
@@ -391,11 +416,179 @@ mod imp {
         // SAFETY: см. выше; выравнивание не гарантируем — невыровненное
         // чтение.
         let size = unsafe { field.cast::<u32>().read_unaligned() };
+        let nt_offset = (nt as usize).wrapping_sub(base as usize);
         Some(ModuleInfo {
             base: base as u64,
             size: u64::from(size),
             path: full_name(base).unwrap_or_default(),
+            identity: Image::new(base.cast::<u8>().cast_const(), nt_offset, size)
+                .map_or(ModuleIdentity::Unknown, |image| image.codeview()),
         })
+    }
+
+    /// Заголовки и секции **закреплённого** образа в памяти процесса: чтения
+    /// только внутри диапазонов, которые загрузчик отобразил читаемыми, —
+    /// заголовки (`[0, SizeOfHeaders)`) и секции с `IMAGE_SCN_MEM_READ` (в
+    /// пределах `VirtualSize`), всё — в `[0, SizeOfImage)`.
+    struct Image {
+        base: *const u8,
+        /// `SizeOfImage`.
+        size: usize,
+        /// Читаемые заголовки: `min(SizeOfHeaders, SizeOfImage)`.
+        headers: usize,
+        /// Смещение таблицы секций и их число.
+        sections: (usize, usize),
+        /// Смещение каталогов данных и их число.
+        dirs: (usize, usize),
+    }
+
+    /// `IMAGE_DIRECTORY_ENTRY_DEBUG`.
+    const DIR_DEBUG: usize = 6;
+    /// `IMAGE_DEBUG_TYPE_CODEVIEW`.
+    const DEBUG_CODEVIEW: u32 = 2;
+    /// Подпись `RSDS` (CodeView 7.0, PDB 7).
+    const RSDS: u32 = u32::from_le_bytes(*b"RSDS");
+    /// `IMAGE_SCN_MEM_READ`.
+    const SCN_MEM_READ: u32 = 0x4000_0000;
+    /// Записей каталога отладки смотрим не больше (обычно 1–4).
+    const MAX_DEBUG_ENTRIES: usize = 32;
+
+    impl Image {
+        /// Разметка образа по заголовкам (`nt` — смещение
+        /// `IMAGE_NT_HEADERS`, найденное `RtlImageNtHeader`, `size` —
+        /// `SizeOfImage`). `None` — заголовки не сходятся.
+        fn new(base: *const u8, nt: usize, size: u32) -> Option<Self> {
+            let size = size as usize;
+            // Сначала — первая страница: `RtlImageNtHeader` проверил
+            // подписи, заголовок PE — в ней.
+            let mut image = Self {
+                base,
+                size,
+                headers: size.min(0x1000),
+                sections: (0, 0),
+                dirs: (0, 0),
+            };
+            let opt = nt.checked_add(24)?;
+            let magic = image.u16_at(opt)?;
+            // PE32: каталоги с 96, их число — в 92; PE32+: 112 и 108.
+            let (count_at, dirs_at) = match magic {
+                0x10B => (92, 96),
+                0x20B => (108, 112),
+                _ => return None,
+            };
+            let headers = image.u32_at(opt + 60)? as usize;
+            let opt_size = usize::from(image.u16_at(nt + 20)?);
+            let sections = usize::from(image.u16_at(nt + 6)?);
+            let dirs = (image.u32_at(opt + count_at)? as usize).min(16);
+            image.headers = headers.min(size);
+            image.sections = (opt + opt_size, sections);
+            image.dirs = (opt + dirs_at, dirs);
+            // Таблицы — внутри заголовков.
+            let sections_end = image.sections.0.checked_add(sections.checked_mul(40)?)?;
+            let dirs_end = image.dirs.0.checked_add(dirs * 8)?;
+            (sections_end <= image.headers && dirs_end <= opt + opt_size).then_some(image)
+        }
+
+        /// Диапазон `[at, at + len)` отображён читаемым (см. тип).
+        fn readable(&self, at: usize, len: usize) -> bool {
+            let Some(end) = at.checked_add(len) else {
+                return false;
+            };
+            if end > self.size {
+                return false;
+            }
+            if end <= self.headers {
+                return true;
+            }
+            (0..self.sections.1).any(|i| {
+                let s = self.sections.0 + i * 40;
+                let (Some(vsize), Some(va), Some(flags)) =
+                    (self.u32_at(s + 8), self.u32_at(s + 12), self.u32_at(s + 36))
+                else {
+                    return false;
+                };
+                let (va, vsize) = (va as usize, vsize as usize);
+                flags & SCN_MEM_READ != 0 && at >= va && end <= va.saturating_add(vsize)
+            })
+        }
+
+        /// `N` байт образа по смещению `at` — только внутри заголовков
+        /// (разметка секций читается отсюда).
+        fn header_bytes<const N: usize>(&self, at: usize) -> Option<[u8; N]> {
+            (at.checked_add(N)? <= self.headers).then(|| self.copy(at))
+        }
+
+        /// `N` байт образа по смещению `at`, если диапазон читаем.
+        fn bytes<const N: usize>(&self, at: usize) -> Option<[u8; N]> {
+            self.readable(at, N).then(|| self.copy(at))
+        }
+
+        /// Скопировать `N` байт с `at` (диапазон проверен вызывающим).
+        fn copy<const N: usize>(&self, at: usize) -> [u8; N] {
+            let mut out = [0u8; N];
+            let src = self.base.wrapping_add(at);
+            // SAFETY: вызывающий проверил, что `[at, at + N)` — внутри
+            // `[0, SizeOfImage)` закреплённого (`LdrAddRefDll`) образа и
+            // отображено читаемым: заголовки (загрузчик отображает их
+            // только для чтения, `SizeOfHeaders` — в пределах образа) или
+            // секция с `IMAGE_SCN_MEM_READ` в пределах `VirtualSize`
+            // (загрузчик выставляет защиту секций по их флагам). Образ
+            // закреплён — не выгрузится посреди чтения. Копия
+            // побайтная — выравнивание не нужно. (Программа могла бы
+            // сама снять доступ к странице своего образа `VirtualProtect`
+            // — такого за образами, чьи адреса есть в стеках, не бывает.)
+            unsafe {
+                core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), N);
+            }
+            out
+        }
+
+        fn u16_at(&self, at: usize) -> Option<u16> {
+            self.header_bytes::<2>(at).map(u16::from_le_bytes)
+        }
+
+        fn u32_at(&self, at: usize) -> Option<u32> {
+            self.header_bytes::<4>(at).map(u32::from_le_bytes)
+        }
+
+        /// Идентичность PDB: первая запись CodeView `RSDS` каталога
+        /// отладки (данные — по `AddressOfRawData`, образ отображён).
+        fn codeview(&self) -> ModuleIdentity {
+            if self.dirs.1 <= DIR_DEBUG {
+                return ModuleIdentity::Unknown;
+            }
+            let dir = self.dirs.0 + DIR_DEBUG * 8;
+            let (Some(rva), Some(len)) = (self.u32_at(dir), self.u32_at(dir + 4)) else {
+                return ModuleIdentity::Unknown;
+            };
+            let entries = (len as usize / 28).min(MAX_DEBUG_ENTRIES);
+            for i in 0..entries {
+                // `IMAGE_DEBUG_DIRECTORY`: `Type` +12, `SizeOfData` +16,
+                // `AddressOfRawData` +20.
+                let Some(entry) = self.bytes::<28>(rva as usize + i * 28) else {
+                    return ModuleIdentity::Unknown;
+                };
+                let word = |at: usize| {
+                    u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]])
+                };
+                let (kind, size, data) = (word(12), word(16), word(20));
+                if kind != DEBUG_CODEVIEW || data == 0 || size < 24 {
+                    continue;
+                }
+                // `RSDS`: подпись u32, GUID 16, age u32, путь PDB.
+                let Some(cv) = self.bytes::<24>(data as usize) else {
+                    continue;
+                };
+                if u32::from_le_bytes([cv[0], cv[1], cv[2], cv[3]]) != RSDS {
+                    continue;
+                }
+                let mut guid = [0u8; 16];
+                guid.copy_from_slice(&cv[4..20]);
+                let age = u32::from_le_bytes([cv[20], cv[21], cv[22], cv[23]]);
+                return ModuleIdentity::Pdb { guid, age };
+            }
+            ModuleIdentity::Unknown
+        }
     }
 
     /// Полный путь модуля `base` (`LdrGetDllFullName`).

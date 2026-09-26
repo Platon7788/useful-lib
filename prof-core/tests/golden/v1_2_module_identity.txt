@@ -1,0 +1,11 @@
+header v1.2 clock=tsc tps=2000000000 epoch=1000 invariant_tsc=true zone_pair_ns=12.5
+  pid=4242 cores=8 wall=1700000000000000000 app="golden" version="1.0.0" info="phase=1"
+  exe="golden.exe" cmdline="golden.exe --record" host="host" os="windows-x86_64" cpu="Test CPU"
+block @158 stream=0 seq=0 base=0 dropped_before=0 bytes=221
+  def_module id=1 base=0x7FF610000000 size=262144 path="C:\\golden\\golden.exe" identity=pdb:123456789ABCDEF00123456789ABCDEF3
+  def_module id=2 base=0x7FFA00000000 size=65536 path="/usr/lib/libgolden.so" identity=build-id:deadbeef01
+  def_module id=3 base=0x7FFB00000000 size=131072 path="C:\\golden\\old.dll"
+  def_module id=4 base=0x7FFC00000000 size=12288 path="C:\\golden\\future.dll" identity=pdb:123456789ABCDEF00123456789ABCDEF9
+  def_callstack id=1 frames=[0x7FF610001234, 0x7FFA00000100]
+footer index@384 len=15 flags=0
+  idx block stream=0 @158 ticks=0..0 records=5

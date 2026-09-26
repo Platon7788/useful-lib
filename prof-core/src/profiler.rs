@@ -3243,7 +3243,8 @@ fn write_definition(w: &mut BlockWriter, d: crate::mem::Definition<'_>) {
             base,
             size,
             path,
-        } => w.def_module(id, base, size, &clip_path(path)),
+            identity,
+        } => w.def_module_with(id, base, size, &clip_path(path), identity),
         crate::mem::Definition::Callstack { id, frames } => w.def_callstack(
             id,
             &frames[..frames.len().min(crate::mem::MAX_CALLSTACK_FRAMES)],
@@ -4221,12 +4222,16 @@ mod tests {
         write_definition(
             &mut w,
             crate::mem::Definition::Module {
-                id: 1,
+                id: u32::MAX,
                 base: u64::MAX,
                 size: u64::MAX,
                 path: &huge,
+                // Самый длинный хвост идентичности.
+                identity: &crate::format::ModuleIdentity::BuildId(std::sync::Arc::from(
+                    vec![0xFF; crate::format::MAX_BUILD_ID_BYTES],
+                )),
             },
         );
-        assert!(w.len() - before < 4096, "{}", w.len() - before);
+        assert!(w.len() - before <= 4096, "{}", w.len() - before);
     }
 }

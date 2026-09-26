@@ -45,7 +45,8 @@ pub use control::{
     set_callsite_state, set_callsite_state_by_name,
 };
 pub use format::{
-    ClockKind, FormatError, Level, PlotDef, PlotFormat, PlotStyle, Role, StreamInfo, ZoneValue,
+    ClockKind, FormatError, Level, ModuleIdentity, PlotDef, PlotFormat, PlotStyle, Role,
+    StreamInfo, ZoneValue,
 };
 pub use live::{LiveCapture, LiveCollector, LiveSource, LiveWaker, LiveWrite};
 pub use location::{

@@ -131,6 +131,13 @@ fn assert_same_function(c: &Capture, what: &str, frames: &[u64], mark: Callstack
         "{what}: смещение {offset:#x} в образе"
     );
     assert_eq!(module.base + offset, frames[0]);
+    // Идентичность сборки дошла до истории (хвост `DefModule`): у
+    // тестового exe есть PDB.
+    assert!(
+        matches!(module.identity, prof_core::ModuleIdentity::Pdb { .. }),
+        "{what}: {:?}",
+        module.identity
+    );
 }
 
 /// Вызвать `f` на глубине `n` собственных кадров (стек заведомо глубже

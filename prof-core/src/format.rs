@@ -70,6 +70,11 @@ pub const FORMAT_MAJOR: u16 = 1;
 /// `LockWait` — лишние байты для читателя 1.2. Новых видов, сдвигов
 /// времени и смены смысла прежних полей нет; `DefCallstack` /
 /// `DefModule` — те же, что у памяти (minor 2).
+///
+/// Идентичность сборки модуля (аудит фазы 5b) — тоже без смены minor:
+/// необязательный хвост `DefModule` после `path` ([`module_tag`],
+/// [`ModuleIdentity`]), читатель 1.2 без его поддержки пропускает его как
+/// лишние байты; модуль без идентичности пишется байт в байт как раньше.
 pub const FORMAT_MINOR: u16 = 2;
 /// Потолок тела блока.
 pub const MAX_BLOCK_BYTES: usize = 60 * 1024;
@@ -161,9 +166,11 @@ pub mod kind {
     pub const DEF_FRAME_SET: u8 = 0x44;
     /// `id, format u8, style u8, color u32 LE, value_type u8`.
     pub const DEF_PLOT: u8 = 0x45;
-    /// `id, base u64 LE, size varint, path` — модуль образа процесса
-    /// (исполняемый файл, DLL): стеки ([`DEF_CALLSTACK`]) показываются как
-    /// «модуль + смещение», символизация — на стороне вьюера (фаза 5b).
+    /// `id, base u64 LE, size varint, path, [хвост]` — модуль образа
+    /// процесса (исполняемый файл, DLL): стеки ([`DEF_CALLSTACK`])
+    /// показываются как «модуль + смещение», символизация — на стороне
+    /// вьюера (фаза 5b). Хвост — идентичность сборки
+    /// ([`super::ModuleIdentity`], поля [`super::module_tag`]).
     pub const DEF_MODULE: u8 = 0x48;
     /// `id, count varint, count × адрес varint` — стек вызовов (адреса
     /// возврата, от места события наружу; абсолютные — модуль по
@@ -271,6 +278,149 @@ pub mod zone_flags {
     pub const COLOR: u64 = 4;
     /// Есть id стека вызовов.
     pub const CALLSTACK: u64 = 8;
+}
+
+/// Теги необязательных хвостовых полей `DefModule` (`0x48`, после
+/// `path`): поле = `tag u8 · len varint · data[len]` (PROTOCOL §3.5).
+/// Неизвестный тег читатель пропускает по `len`.
+pub mod module_tag {
+    /// Идентичность PDB (CodeView `RSDS` образа PE): `data` — 20 байт:
+    /// GUID (16 байт, как в `RSDS`) и `age` u32 LE.
+    pub const PDB: u8 = 1;
+    /// ELF / Mach-O build-id: `data` — байты id (1..=[`super::MAX_BUILD_ID_BYTES`]).
+    pub const BUILD_ID: u8 = 2;
+}
+
+/// Наибольшая длина build-id в `DefModule`, байт: длиннее — поле
+/// пропускается (идентичность неизвестна). GNU build-id — 20 байт (SHA-1),
+/// бывает 16 (MD5, UUID) и заданный вручную.
+pub const MAX_BUILD_ID_BYTES: usize = 64;
+
+/// Идентичность сборки модуля (`DefModule`, необязательный хвост;
+/// PROTOCOL §3.5): по ней символизатор берёт символы **именно этой**
+/// сборки (сервер символов, кэш), а не файла, лежащего по пути сейчас.
+///
+/// Продюсер (`prof-stack`, журнал модулей) заполняет её из загруженного
+/// образа: PE — запись CodeView `RSDS` каталога отладки, ELF — заметка
+/// `NT_GNU_BUILD_ID`. Нет записи (или цель без стеков) — [`Self::Unknown`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ModuleIdentity {
+    /// Не известна (старый продюсер, образ без записи отладки).
+    #[default]
+    Unknown,
+    /// PDB образа PE (CodeView `RSDS`).
+    Pdb {
+        /// GUID подписи PDB — 16 байт **в порядке записи `RSDS`** (как в
+        /// файле: `Data1` u32 LE, `Data2` u16 LE, `Data3` u16 LE, `Data4`
+        /// 8 байт). Ключ сервера символов — [`ModuleIdentity::symbol_key`].
+        guid: [u8; 16],
+        /// Возраст PDB (`age` записи `RSDS`).
+        age: u32,
+    },
+    /// Build-id ELF (`NT_GNU_BUILD_ID`) / UUID Mach-O: байты как в заметке.
+    BuildId(std::sync::Arc<[u8]>),
+}
+
+impl ModuleIdentity {
+    /// Идентичность известна.
+    #[must_use]
+    pub const fn is_known(&self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+
+    /// Ключ сервера символов: PDB — `GUID` (32 шестнадцатеричные цифры,
+    /// `Data1`–`Data3` как числа, прописные) и `age` (шестнадцатеричное,
+    /// без ведущих нулей) — каталог `имя.pdb/<ключ>/` протокола symsrv;
+    /// build-id — строчные шестнадцатеричные байты (debuginfod). `None` —
+    /// не известна.
+    #[must_use]
+    pub fn symbol_key(&self) -> Option<String> {
+        match self {
+            Self::Unknown => None,
+            Self::Pdb { guid, age } => {
+                let d1 = u32::from_le_bytes([guid[0], guid[1], guid[2], guid[3]]);
+                let d2 = u16::from_le_bytes([guid[4], guid[5]]);
+                let d3 = u16::from_le_bytes([guid[6], guid[7]]);
+                let mut key = format!("{d1:08X}{d2:04X}{d3:04X}");
+                for b in &guid[8..] {
+                    let _ = write!(key, "{b:02X}");
+                }
+                let _ = write!(key, "{age:X}");
+                Some(key)
+            }
+            Self::BuildId(id) => {
+                let mut key = String::with_capacity(id.len() * 2);
+                for b in id.iter() {
+                    let _ = write!(key, "{b:02x}");
+                }
+                Some(key)
+            }
+        }
+    }
+
+    /// Дописать хвостовое поле `DefModule` (ничего — для
+    /// [`Self::Unknown`] и build-id вне `1..=MAX_BUILD_ID_BYTES`).
+    fn put(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Unknown => {}
+            Self::Pdb { guid, age } => {
+                out.push(module_tag::PDB);
+                put_varint(out, 20);
+                out.extend_from_slice(guid);
+                out.extend_from_slice(&age.to_le_bytes());
+            }
+            Self::BuildId(id) => {
+                if id.is_empty() || id.len() > MAX_BUILD_ID_BYTES {
+                    return;
+                }
+                out.push(module_tag::BUILD_ID);
+                put_varint(out, id.len() as u64);
+                out.extend_from_slice(id);
+            }
+        }
+    }
+
+    /// Хвост `DefModule` после `path` (PROTOCOL §3.5): поля по порядку,
+    /// первое годное поле идентичности выигрывает; неизвестный тег, PDB
+    /// длиной не 20, build-id длиной 0 или больше
+    /// [`MAX_BUILD_ID_BYTES`] — пропуск по `len`; оборванное поле (`len`
+    /// или данные за концом payload) — конец хвоста. Хвост никогда не
+    /// портит запись: модуль принимается с тем, что прочитано.
+    fn read_tail(c: &mut Cursor<'_>) -> Self {
+        let mut found = Self::Unknown;
+        while c.has_more() {
+            let Ok(tag) = c.u8() else { break };
+            let Ok(len) = c.read_len() else { break };
+            let Ok(data) = c.bytes(len) else { break };
+            if found.is_known() {
+                continue;
+            }
+            found = match tag {
+                module_tag::PDB if len == 20 => {
+                    let mut guid = [0u8; 16];
+                    guid.copy_from_slice(&data[..16]);
+                    let age = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
+                    Self::Pdb { guid, age }
+                }
+                module_tag::BUILD_ID if (1..=MAX_BUILD_ID_BYTES).contains(&len) => {
+                    Self::BuildId(std::sync::Arc::from(data))
+                }
+                _ => Self::Unknown,
+            };
+        }
+        found
+    }
+}
+
+impl fmt::Display for ModuleIdentity {
+    /// `pdb:<ключ>`, `build-id:<hex>` или `unknown`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self, self.symbol_key()) {
+            (Self::Pdb { .. }, Some(k)) => write!(f, "pdb:{k}"),
+            (Self::BuildId(_), Some(k)) => write!(f, "build-id:{k}"),
+            _ => f.write_str("unknown"),
+        }
+    }
 }
 
 /// Причина `Gap`.
@@ -1885,12 +2035,28 @@ impl BlockWriter {
         self.emit(kind::MEM_SAMPLE_MARK);
     }
 
-    /// `DefModule`: модуль `id` образа процесса `[base, base + size)`.
+    /// `DefModule`: модуль `id` образа процесса `[base, base + size)`,
+    /// идентичность сборки не известна (без хвоста — байт в байт как до
+    /// поля идентичности).
     pub fn def_module(&mut self, id: u32, base: u64, size: u64, path: &str) {
+        self.def_module_with(id, base, size, path, &ModuleIdentity::Unknown);
+    }
+
+    /// `DefModule` с идентичностью сборки (необязательное хвостовое поле,
+    /// PROTOCOL §3.5; [`ModuleIdentity::Unknown`] — без хвоста).
+    pub fn def_module_with(
+        &mut self,
+        id: u32,
+        base: u64,
+        size: u64,
+        path: &str,
+        identity: &ModuleIdentity,
+    ) {
         put_varint(&mut self.scratch, u64::from(id));
         self.scratch.extend_from_slice(&base.to_le_bytes());
         put_varint(&mut self.scratch, size);
         put_str(&mut self.scratch, path);
+        identity.put(&mut self.scratch);
         self.emit(kind::DEF_MODULE);
     }
 
@@ -2189,6 +2355,8 @@ pub enum Record<'a> {
         size: u64,
         /// Путь к файлу.
         path: &'a str,
+        /// Идентичность сборки (необязательный хвост; нет — `Unknown`).
+        identity: ModuleIdentity,
     },
     /// Стек вызовов (`DefCallstack`).
     DefCallstack {
@@ -2621,6 +2789,7 @@ impl<'a> BlockReader<'a> {
                 base: c.u64_le()?,
                 size: c.varint()?,
                 path: c.str()?,
+                identity: ModuleIdentity::read_tail(&mut c),
             },
             kind::DEF_CALLSTACK => {
                 let id = c.varint_u32()?;
@@ -3541,10 +3710,17 @@ fn dump_record(out: &mut String, r: &Record<'_>) {
             base,
             size,
             path,
-        } => write!(
-            out,
-            "def_module id={id} base=0x{base:X} size={size} path={path:?}"
-        ),
+            identity,
+        } => {
+            let _ = write!(
+                out,
+                "def_module id={id} base=0x{base:X} size={size} path={path:?}"
+            );
+            if identity.is_known() {
+                let _ = write!(out, " identity={identity}");
+            }
+            Ok(())
+        }
         Record::DefCallstack { id, frames } => {
             let list: Vec<String> = frames.iter().map(|f| format!("0x{f:X}")).collect();
             write!(out, "def_callstack id={id} frames=[{}]", list.join(", "))
@@ -3877,7 +4053,8 @@ mod tests {
                 id: 1,
                 base: 0x7FF6_0000_0000,
                 size: 0x2_0000,
-                path: r"C:\app\app.exe"
+                path: r"C:\app\app.exe",
+                identity: ModuleIdentity::Unknown,
             }
         );
         let Record::DefCallstack { id: 3, frames } = recs[9] else {
@@ -3998,5 +4175,134 @@ mod tests {
         })
         .unwrap();
         assert!(corrupt <= 1);
+    }
+}
+
+/// Идентичность сборки в `DefModule` (PROTOCOL §3.5): хвост после `path`.
+#[cfg(test)]
+mod module_identity_tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// Записи блока с одной записью `DefModule` из сырого payload.
+    fn read_module(payload: &[u8]) -> Result<ModuleIdentity, FormatError> {
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 0, 0, 0);
+        w.raw(kind::DEF_MODULE, payload);
+        let block = w.finish();
+        let rec = BlockReader::new(&block)?.next().expect("запись")?;
+        match rec {
+            Record::DefModule { identity, .. } => Ok(identity),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Payload `DefModule` без хвоста: id 1, база, размер, путь.
+    fn head() -> Vec<u8> {
+        let mut p = Vec::new();
+        put_varint(&mut p, 1);
+        p.extend_from_slice(&0x7FF6_0000_0000u64.to_le_bytes());
+        put_varint(&mut p, 0x2_0000);
+        put_str(&mut p, r"C:\app\app.exe");
+        p
+    }
+
+    const GUID: [u8; 16] = [
+        0x78, 0x56, 0x34, 0x12, 0xBC, 0x9A, 0xF0, 0xDE, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD,
+        0xEF,
+    ];
+
+    #[test]
+    fn identity_round_trips_and_unknown_writes_no_tail() {
+        for identity in [
+            ModuleIdentity::Unknown,
+            ModuleIdentity::Pdb { guid: GUID, age: 7 },
+            ModuleIdentity::BuildId(Arc::from(&[0xDE, 0xAD, 0xBE, 0xEF][..])),
+        ] {
+            let mut w = BlockWriter::new();
+            w.begin(Vec::new(), 0, 0, 0);
+            w.def_module_with(3, 0x1000, 0x2000, "m.dll", &identity);
+            let block = w.finish();
+            let rec = BlockReader::new(&block).unwrap().next().unwrap().unwrap();
+            let Record::DefModule {
+                id, identity: got, ..
+            } = rec
+            else {
+                panic!("{rec:?}");
+            };
+            assert_eq!((id, &got), (3, &identity));
+        }
+        // Без идентичности — байт в байт прежняя запись.
+        let mut a = BlockWriter::new();
+        a.begin(Vec::new(), 0, 0, 0);
+        a.def_module(1, 0x7FF6_0000_0000, 0x2_0000, r"C:\app\app.exe");
+        let mut b = BlockWriter::new();
+        b.begin(Vec::new(), 0, 0, 0);
+        b.raw(kind::DEF_MODULE, &head());
+        assert_eq!(a.finish(), b.finish());
+    }
+
+    #[test]
+    fn symbol_keys_follow_symsrv_and_debuginfod() {
+        let pdb = ModuleIdentity::Pdb {
+            guid: GUID,
+            age: 0x1A,
+        };
+        assert_eq!(
+            pdb.symbol_key().as_deref(),
+            Some("123456789ABCDEF00123456789ABCDEF1A")
+        );
+        assert_eq!(pdb.to_string(), "pdb:123456789ABCDEF00123456789ABCDEF1A");
+        let elf = ModuleIdentity::BuildId(Arc::from(&[0x0A, 0xFF][..]));
+        assert_eq!(elf.symbol_key().as_deref(), Some("0aff"));
+        assert_eq!(ModuleIdentity::Unknown.symbol_key(), None);
+    }
+
+    #[test]
+    fn tail_fields_are_skipped_by_len_and_never_spoil_the_record() {
+        let pdb = |p: &mut Vec<u8>| {
+            p.push(module_tag::PDB);
+            put_varint(p, 20);
+            p.extend_from_slice(&GUID);
+            p.extend_from_slice(&5u32.to_le_bytes());
+        };
+        let want = ModuleIdentity::Pdb { guid: GUID, age: 5 };
+        // Неизвестный тег перед PDB — пропуск по `len`.
+        let mut p = head();
+        p.extend_from_slice(&[0x7F, 3, 1, 2, 3]);
+        pdb(&mut p);
+        assert_eq!(read_module(&p).unwrap(), want);
+        // PDB неверной длины — пропуск; build-id после него годен.
+        let mut p = head();
+        p.extend_from_slice(&[module_tag::PDB, 2, 0, 0]);
+        p.extend_from_slice(&[module_tag::BUILD_ID, 2, 0xAB, 0xCD]);
+        assert_eq!(
+            read_module(&p).unwrap(),
+            ModuleIdentity::BuildId(Arc::from(&[0xAB, 0xCD][..]))
+        );
+        // Первое годное поле выигрывает.
+        let mut p = head();
+        pdb(&mut p);
+        p.extend_from_slice(&[module_tag::BUILD_ID, 1, 0x11]);
+        assert_eq!(read_module(&p).unwrap(), want);
+        // Build-id пустой и длиннее предела — пропуск.
+        let mut p = head();
+        p.extend_from_slice(&[module_tag::BUILD_ID, 0]);
+        p.push(module_tag::BUILD_ID);
+        put_varint(&mut p, MAX_BUILD_ID_BYTES as u64 + 1);
+        p.extend_from_slice(&[0; MAX_BUILD_ID_BYTES + 1]);
+        assert_eq!(read_module(&p).unwrap(), ModuleIdentity::Unknown);
+        // Оборванный хвост (данные за концом, `len` без байтов, один тег)
+        // — модуль принят без идентичности.
+        for cut in [1, 2, 10, 21] {
+            let mut p = head();
+            pdb(&mut p);
+            p.truncate(p.len() - 22 + cut);
+            assert_eq!(read_module(&p).unwrap(), ModuleIdentity::Unknown, "{cut}");
+        }
+        let mut p = head();
+        p.extend_from_slice(&[module_tag::PDB, 0x80]);
+        assert_eq!(read_module(&p).unwrap(), ModuleIdentity::Unknown);
     }
 }

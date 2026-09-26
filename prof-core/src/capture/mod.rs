@@ -1569,7 +1569,8 @@ impl Capture {
                 base,
                 size,
                 path,
-            } => self.mem.define_module(id, base, size, path),
+                identity,
+            } => self.mem.define_module(id, base, size, path, identity),
             Record::DefCallstack { id, frames } => self.mem.define_callstack(id, frames.iter()),
             Record::ThreadExit { stream_id } => {
                 let lane = lane.unwrap_or_else(|| self.lane_index(stream_id, ""));

@@ -2,6 +2,22 @@
 
 ## Не выпущено
 
+### Аудит фазы 5b (26.09.2026)
+
+- **Идентичность сборки модуля** (согласованный API для `prof-symbols`):
+  `prof_core::ModuleIdentity { Unknown, Pdb { guid: [u8; 16], age: u32 },
+  BuildId(Arc<[u8]>) }` (`is_known`, `symbol_key` — ключ symsrv /
+  debuginfod, `Display`), поле `Module::identity` истории,
+  `mem::Definition::Module::identity`, `Record::DefModule::identity`,
+  `BlockWriter::def_module_with` (`def_module` — без идентичности, байты
+  прежние). Формат: необязательный хвост `DefModule` после `path` —
+  поля `tag u8 · len varint · data` (`format::module_tag`: 1 PDB — GUID
+  в порядке `RSDS` + age u32 LE, 2 build-id ≤ `MAX_BUILD_ID_BYTES` = 64),
+  без смены `FORMAT_MINOR` (правило §3.1). Хвост не портит запись:
+  неизвестный тег и неверная длина — пропуск, оборванное поле — конец
+  хвоста. Сохранение `.prof` пишет идентичность. Образец
+  `tests/golden/v1_2_module_identity.prof`, тест читателя до поля.
+
 ### Фаза 5b, этап D — скорость горячего пути после стеков
 
 - **Зона с текстом снова не дороже базы** (до этапа B). Регрессия этапа

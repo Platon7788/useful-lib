@@ -9,8 +9,8 @@ mod table;
 mod unwind;
 
 pub use sys::{
-    MAX_FRAMES, ModuleInfo, SUPPORTED, capture, capture_os, function_start, module_generation,
-    module_of, watch_modules,
+    MAX_FRAMES, ModuleIdentity, ModuleInfo, SUPPORTED, capture, capture_os, function_start,
+    module_generation, module_of, watch_modules,
 };
 pub use table::{
     Definition, GIVE_UP, MAX_STACK_FRAMES, MAX_STACKS, StackTable, definitions, table,

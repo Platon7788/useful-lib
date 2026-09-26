@@ -337,8 +337,8 @@ struct Modules {
     /// Кэш диапазонов по адресу загрузки: `(база, размер, id)`; сброс —
     /// при смене поколения загрузчика.
     ranges: Vec<(u64, u64, u32)>,
-    /// По id: база, размер, путь (для повторной отдачи с начала журнала).
-    list: Vec<(u64, u64, String)>,
+    /// По id: модуль (для повторной отдачи с начала журнала).
+    list: Vec<sys::ModuleInfo>,
     /// Поколение загрузчика, при котором заполнен кэш диапазонов.
     generation: u64,
 }
@@ -363,21 +363,19 @@ impl Modules {
         let Some(m) = sys::module_of(addr) else {
             return;
         };
-        let known = self
-            .list
-            .iter()
-            .position(|(base, size, path)| *base == m.base && *size == m.size && *path == m.path);
+        let known = self.list.iter().position(|k| *k == m);
+        let (base, size) = (m.base, m.size);
         let id = match known {
             Some(k) => u32::try_from(k + 1).unwrap_or(u32::MAX),
             None => {
-                self.list.push((m.base, m.size, m.path));
+                self.list.push(m);
                 u32::try_from(self.list.len()).unwrap_or(u32::MAX)
             }
         };
         // Прежний диапазон той же базы (выгруженный модуль) — заменить.
-        self.ranges.retain(|r| r.0 != m.base);
-        let at = self.ranges.partition_point(|r| r.0 <= m.base);
-        self.ranges.insert(at, (m.base, m.size, id));
+        self.ranges.retain(|r| r.0 != base);
+        let at = self.ranges.partition_point(|r| r.0 <= base);
+        self.ranges.insert(at, (base, size, id));
     }
 }
 
@@ -417,6 +415,8 @@ pub enum Definition<'a> {
         size: u64,
         /// Путь к файлу.
         path: &'a str,
+        /// Идентичность сборки (CodeView `RSDS`; `Unknown` — нет записи).
+        identity: &'a sys::ModuleIdentity,
     },
     /// Стек вызовов (`DefCallstack`): адреса возврата от места события
     /// наружу.
@@ -450,12 +450,13 @@ pub fn definitions(from: u64, emit: &mut dyn FnMut(Definition<'_>)) -> u64 {
             modules.resolve(f);
         }
     }
-    for (i, (base, size, path)) in modules.list.iter().enumerate().skip(mods_sent) {
+    for (i, m) in modules.list.iter().enumerate().skip(mods_sent) {
         emit(Definition::Module {
             id: u32::try_from(i + 1).unwrap_or(u32::MAX),
-            base: *base,
-            size: *size,
-            path,
+            base: m.base,
+            size: m.size,
+            path: &m.path,
+            identity: &m.identity,
         });
     }
     let mods = modules.list.len();

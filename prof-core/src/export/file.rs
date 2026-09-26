@@ -540,8 +540,13 @@ pub fn save_capture_with(
     }
     let mem = capture.mem();
     for m in mem.modules() {
-        sys.writer(&mut writer, &mut rec)
-            .def_module(m.id, m.base, m.size, &m.path);
+        sys.writer(&mut writer, &mut rec).def_module_with(
+            m.id,
+            m.base,
+            m.size,
+            &m.path,
+            &m.identity,
+        );
     }
     for id in 1..=u32::try_from(mem.callstack_count()).unwrap_or(u32::MAX) {
         if let Some(frames) = mem.callstack(id) {
