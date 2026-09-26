@@ -19,7 +19,10 @@
 //! | накладные расходы | [`overhead`] | `O(узлов дерева вызовов)` |
 //! | потери | [`data_loss`] | `O(потоков + Gap)` |
 //! | сравнение | [`compare`] | `O(зон)` обоих захватов |
-//! | память: сводка, колсайты, пулы, утечки, churn, рост | [`memory_report`] | `O(событий окна + живых)` |
+//! | память: сводка, колсайты, стеки, пулы, утечки, churn, рост | [`memory_report`] | `O(событий окна + живых)` |
+//! | то же досчётом при живой записи | [`MemoryReportCache::report`] | `O(новых событий + колсайтов + кадров + живых)` |
+//! | дерево стеков выделений (top-down, bottom-up) | [`StackTree::build`] | `O(стеков × глубина)` |
+//! | список выделений окна | [`alloc_list`] | `O(событий от начала окна)` |
 //!
 //! [`Capture`]: crate::Capture
 
@@ -50,9 +53,11 @@ pub use frames::{
 };
 pub use locks::{LockSummary, lock_report, thread_lifetimes};
 pub use memory::{
-    CallsiteMemRow, ChurnSummary, DEFAULT_LEAK_FRAMES, FrameMem, Growth, LeakGroup, MemOrder,
-    MemSummary, MemoryQuery, MemoryReport, PoolMemRow, callstack_text, fmt_bytes, memory_report,
-    pool_name,
+    ALLOC_LIVE, AllocList, AllocListQuery, AllocRow, CallsiteMemRow, ChurnSummary,
+    DEFAULT_LEAK_FRAMES, FrameMem, FrameNames, Growth, LeakGroup, MemOrder, MemSummary,
+    MemoryCacheStats, MemoryQuery, MemoryReport, MemoryReportCache, NO_STACK_NODE, NoSymbols,
+    PoolMemRow, StackMemRow, StackNode, StackTree, StackTreeOptions, alloc_list, callstack_text,
+    fmt_bytes, memory_report, pool_name, write_frame_label,
 };
 pub use overhead::{
     CallsiteOverhead, DataLoss, OverheadFlag, OverheadOptions, OverheadReport, PairSource,

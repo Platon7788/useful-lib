@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ff8a18062af85364b39bb35d7ebac8810e4d62dbc6dabba91d92aaee906127d6 # shrinks to ops = [Alloc(2, 1, 0, 0, 1), Alloc(1, 1, 0, 0, 1)], pool = None, thread = None, window = None, leak_frames = 0
+cc f34132064583d982e4e2077b94f65b551bae79304909e13d064d0a788b4b7633 # shrinks to ops = [Frame, Alloc(1, 0, 1, 0, 1), Alloc(1, 0, 1, 0, 1), Alloc(1, 0, 0, 0, 1), Alloc(1, 0, 0, 0, 1), Alloc(1, 0, 0, 0, 1), Alloc(1, 0, 0, 0, 1), Frame, Alloc(1, 0, 0, 0, 1), Alloc(1, 0, 0, 0, 1), Flush, Retain(23)], pool = None, thread = None, window = None, leak_frames = 0
