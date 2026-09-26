@@ -85,7 +85,7 @@ useful-lib/                      (headless, без UI)
   prof-core-macros   forbid unsafe  proc-macro #[profile]
   prof-fast          unsafe        быстрый фронтенд записи (TLS), фича `fast` prof-core
   prof-shm           forbid unsafe  транспорт поверх xshm (cfg(windows)); протокол — prof-shm/PROTOCOL.md
-  prof-symbols       forbid unsafe  символизация адресов (PDB/DWARF), offline — план (фаза 5b)
+  prof-symbols       forbid unsafe  символизация адресов (PDB/DWARF/экспорт), offline: вьюер и CLI (фаза 5b, этап A)
   prof-cli           forbid unsafe  бинарь `prof`: check / stats / export / diff
   prof-alloc         unsafe        GlobalAlloc-обёртка: события памяти, стеки (ntdll), модули
   prof-sys           unsafe        ETW (Windows), позже perf_event (Linux)
@@ -100,6 +100,10 @@ egui-custom-mods/                (workspace forbid unsafe)
 
 ```
 prof-shm     ─► prof-core, xshm (0.9, `Beacon`)
+prof-symbols ─► prof-core (без фич), pdb-addr2line (pdb2), object, addr2line,
+                демангл (rustc-demangle, msvc-demangler, cpp_demangle), self_cell;
+                ureq — только фича `symbol-server`
+prof-cli     ─► prof-core, prof-symbols
 prof-alloc   ─► prof-core (без фич; ntdll — прямой линковкой)
 egui-prof    ─► prof-core, egui, egui-mods-core, egui-vtable, egui-vtree,
                 egui-tabs (prof-shm — только dev-зависимость демо `--shm`)
@@ -884,7 +888,8 @@ count, total, self, min, max, mean, stddev, median, p90/p95/p99, доля от �
   узел «без стека»; `path_of` — путь стека (переход из списка
   выделений). Кадры — адреса; подпись `write_frame_label` с резолвером
   `FrameNames` (любое `Fn(u64) -> Option<Arc<str>>`; до символизации
-  фазы 5b — `NoSymbols`, `модуль+0xсмещение`).
+  фазы 5b — `NoSymbols`, `модуль+0xсмещение`; символы — `prof-symbols`:
+  `CaptureSymbols` / `ServiceNames`, строка стека — `callstack_text_with`).
 - **Список выделений** (`alloc_list`, `AllocListQuery`: окно, пул,
   поток, только живые, мин. размер): индексы событий выделения снимка
   (события не копируются), момент освобождения (двоичный поиск по
@@ -1511,6 +1516,12 @@ CONTROL (вкл/выкл callsite, min_zone_ns), live-параметры, дет
 > Locks, правила `lock.*`. **5b** (стеки, `prof-symbols`, Callstack/Source)
 > — впереди.
 
+> **5b, этап A (символизация) — готово** (26.09.2026): `prof-symbols`
+> (PDB через `pdb-addr2line`, DWARF через `addr2line`, экспорт PE), `prof
+> info/stats --symbols`; приёмка «стеки символизируются offline для
+> release-сборки с PDB» — `prof-symbols/tests/leak.rs` в `--profile
+> release-pdb` (§14 «Фаза 5b, этап A»).
+
 `prof_core::sync::{Mutex, RwLock, Condvar}` (обёртки над std/parking_lot),
 LockWait/Obtain/Release/Mark, анализ §5.5, вид Locks, правила `lock.*`;
 захват стеков (фича `callstack`), `DefModule`/`DefCallstack`, `prof-symbols`
@@ -1817,8 +1828,8 @@ CLI — крейт `prof-cli`, бинарь `prof`):
 - `overhead.profiler`: CPU коллектора, байт/с, превышение бюджета памяти
   (plot-ы `prof.*` в системном потоке, §5.4) не пишутся — правило видит
   только потерянные блоки и порчу.
-- `prof export --perfetto` нет (Фаза 8); `prof-cli` не зависит от
-  `prof-symbols` (крейта ещё нет).
+- `prof export --perfetto` нет (Фаза 8). Символы стеков — `prof
+  info/stats --symbols` (`prof-symbols`, фаза 5b).
 - Bootstrap — только для метрики «на кадр»; «на вызов» — ошибка Уэлча
   (эквивалентно bootstrap среднего, но дешевле).
 - `thread.starved` (нужен `prof-sys`), `lock.*` (Фаза 5), `alloc.*`
@@ -2509,7 +2520,8 @@ TLS выходящих потоков), `tests/sampling.rs` (оценка жив
   в секунду.
 - Стеки — только Windows (x86-64 своей раскруткой, AArch64 через ОС); на
   прочих целях `callstacks_supported() == false`, остальное работает.
-- Символизация стеков — вьюер, фаза 5b (`prof-symbols`); сейчас
+- Символизация стеков — `prof-symbols` (фаза 5b, этап A: CLI
+  `--symbols`; вид Callstack/Source во вьюере — этап C); без символов —
   «модуль+смещение».
 - Объект пользователя, созданный в программе и освобождённый в тихом
   потоке профайлера (например, отданный коллектору через свой синк),
@@ -2702,3 +2714,123 @@ UI (`egui-prof`): «освобождено выделенных до начал�
 --workspace --all-targets --all-features -- -D warnings`, `cargo test
 --workspace --all-features` ×2; `egui-custom-mods`: `bash
 scripts/check.sh`.
+
+### Фаза 5b, этап A — символизация стеков, `prof-symbols` (26.09.2026)
+
+Ветка `feat/prof-symbols` (useful-lib). Новый крейт `prof-symbols`
+(`forbid(unsafe_code)`), подключение в `prof-cli`, точка в `prof-core` —
+`analysis::callstack_text_with` (обратной зависимости `prof-core →
+prof-symbols` нет). Нормативно для этапа C (вид Callstack/Source в
+`egui-prof`) — API ниже.
+
+**Поиск символов.** PE: CodeView (RSDS: GUID, age, путь PDB) из debug
+directory → PDB по абсолютному пути CodeView (rustc по умолчанию пишет
+одно имя — `/PDBALTPATH:%_PDB%`, тогда путь не используется), рядом с
+модулем, в каталогах `SymbolConfig::search_paths` (раскладка symbol store
+`name.pdb/GUIDAGE/name.pdb`, затем плоско), в `cache_dir`. GUID и age
+(DBI) сверяются — несовпавший PDB не используется (`PdbMismatch`, «PDB
+does not match the module»). Модуль ищется по записанному пути, затем по
+имени файла в каталогах символов; PE сверяется по `SizeOfImage` с
+`DefModule::size` (`ModuleMismatch`). Без PDB — экспорт PE (ближайший
+снизу, `Precision::Export`, подпись `имя+0x1A [export]`). ELF / Mach-O /
+PE с DWARF — `addr2line::Loader` (dSYM, split DWARF), отдельный файл по
+build-id и `.gnu_debuglink`, таблица символов как запасной путь. Сеть —
+только фича `symbol-server` **и** непустой `SymbolConfig::servers` **и**
+кэш; `_NT_SYMBOL_PATH` (`with_env`) даёт только локальные каталоги.
+
+**Кадр.** `Frame { function: Arc<str>, module: Arc<str>, offset: u64,
+symbol_offset: Option<u64>, file: Option<Arc<str>>, line: Option<u32>,
+column: Option<u32>, inlined: Vec<InlineFrame>, precision: Precision }`
+— физическая функция (строка — место вызова встроенной), `inlined` — от
+самой внутренней наружу (`InlineFrame { function, file, line, column }`);
+`label()` — `inner (a.rs:3) ← outer (b.rs:10)` (кэш в кадре),
+`write_label(out, LabelStyle { inline: Chain | Physical | Innermost,
+full_paths })`. Адреса стеков — адреса возврата: ищется `адрес − 1`
+(`resolve_return`, `AddressKind::Return`).
+
+**API** (для этапа C):
+
+```text
+Symbolizer::new(SymbolConfig) -> Symbolizer                  // Send + Sync, Arc<Symbolizer>
+  resolve(&ModuleInfo, addr) / resolve_return(..) -> Resolution // Result<Arc<Frame>, SymbolError>, блокирует
+  cached(&ModuleInfo, addr) / cached_return(..) -> Option<Resolution> // без загрузки
+  preload(&ModuleInfo) -> Result<SymbolSource, SymbolError>
+  modules() -> Vec<ModuleStatus { module, state: Pending | Loaded { source, note } | Failed(SymbolError) }>
+  stats() -> SymbolStats; clear_cache()
+SymbolService::new(Arc<Symbolizer>, on_ready: Fn(&ReadyEvent)) -> io::Result<SymbolService>
+  lookup(&ModuleInfo, addr, AddressKind, Priority) -> Lookup   // Ready(Arc<Frame>) | Failed(e) | Pending
+  request(items, AddressKind, Priority) -> Option<RequestId>; cancel(id); cancel_all(); wait_idle()
+  ReadyEvent { resolved, failed, remaining, finished: Vec<RequestId> }
+CaptureSymbols::new(&Capture, &Symbolizer)   // FrameNames, синхронно
+ServiceNames::new(&Capture, &SymbolService)  // FrameNames для UI: кэш или очередь (Priority::Visible)
+resolve_callstack(&Capture, &Symbolizer, stack) -> Vec<StackEntry { address, module, symbol }>
+preload_capture(&Capture, &Symbolizer, threads) -> usize
+ModuleInfo { path: Arc<str>, base, size }  (From<&prof_core::Module>)
+SymbolError: ModuleNotFound | ModuleMismatch | PdbNotFound | PdbMismatch | NoDebugInfo | NoSymbol
+             | OutsideModule | Io | Format | Stopped; kind() -> ErrorKind (describe())
+```
+
+Вид Callstack/Source (этап C): `ServiceNames` в `write_frame_label` /
+`StackTree` / `callstack_text_with`; колбэк сервиса —
+`ctx.request_repaint()` (событийно, без опроса); кадр с инлайнами —
+`Frame::inlined` отдельными строками; `SourceJump { file, line }` — из
+`Frame::innermost()`; строка «символы» — `Symbolizer::modules()`.
+
+**Кэш и потоки.** Модуль открывается один раз (`OnceLock`: параллельные
+первые запросы ждут одну загрузку); потоки PDB читаются из файла по
+требованию, модульные — первым адресом в них (`pdb-addr2line`).
+Результаты по адресу — 64 шарда под `RwLock`, вытеснение CLOCK, лимит
+байт (64 МиБ); неудачи тоже кэшируются; id недавних модулей — в кэше
+потока (без хеширования пути). Один контекст PDB на модуль — под
+мьютексом (внутри `RefCell`): разные модули — параллельно. `SymbolService`
+— поток `prof-symbols` (внутренний поток профайлера,
+`mem::spawn_internal`), ждёт на условной переменной; пачки ≤ 64 адресов,
+видимые первыми, колбэк после каждой.
+
+**`prof-cli`.** `prof info/stats --symbols [--symbol-path PATHS]`:
+стеки «live at end» — `функция (файл:строка)` (физическая функция), строка
+`symbols` (модули, источник, причины); `--json` — `symbols` и у групп
+утечек `symbolized` (кадры со встроенными), `frames` — как прежде. Модули
+стеков грузятся параллельно (`preload_capture`).
+
+**Зависимости** (crates.io, 26.09.2026): `pdb-addr2line` 0.12.1 (на
+`pdb2` 0.10 — поддерживаемый форк `pdb`), `object` 0.40, `addr2line`
+0.27.1 (`gimli` 0.34), `rustc-demangle` 0.1.28, `msvc-demangler` 0.11,
+`cpp_demangle` 0.5.1, `self_cell` 1.3, `foldhash` 0.2, `ureq` 3.4 (фича).
+`symbolic` 14 — alpha и тяжелее; `wholesym` — асинхронный (tokio) и
+сетевой; обоснование — README крейта.
+
+**Замеры** (`--profile release-pdb`, i7-11700; машина была загружена
+генератором нагрузки на 100 % CPU — числа пессимистичны):
+
+| Замер | Результат |
+|---|---|
+| открыть PDB бенча (41 МБ): поиск, GUID/age, контекст | 1,0–1,8 мс |
+| 10 000 адресов равномерно по `.text`, холодный кэш | 100–170 мс (10–17 мкс/адрес) |
+| то же, тёплый кэш | 0,63–1,0 мс (65–95 нс/адрес) |
+| 8 потоков × 10 000, тёплый | 0,19–0,46 с (под нагрузкой: вытеснение держателей замков) |
+| PDB 135 МБ (отладочная сборка большого приложения): загрузка | 0,2–0,39 с, рабочий набор 78 МиБ |
+| он же, 10 000 адресов по всему `.text`: холодный / тёплый | 41–82 мкс / 0,2–0,48 мкс на адрес; найдено 9 996; рабочий набор 169 МиБ |
+| кэш на 10 000 кадров / интернированные строки | 2,5 / 1,8 МиБ |
+
+**Проверки.** `prof-symbols/tests/resolve.rs` (свой exe и PDB теста:
+имя, файл, строка от `line!()`, инлайн-цепочка `#[inline(always)]`,
+несовпадение GUID, размер образа, раскладка store, нет PDB, экспорт
+`kernel32.dll`, параллельные запросы и кэш, сервис: `Pending` → событие →
+`Ready`, пакет, отмена, тишина в простое), `tests/leak.rs` — **приёмка
+фазы 5b**: утечка, записанная `prof-alloc`, сохранена в `.prof`,
+загружена и символизирована в функцию утечки со строкой внутри неё — в
+`dev` и в `--profile release-pdb` (там весь путь аллокатора встроен в
+функцию утечки — один кадр с цепочкой `prof_alloc::…::alloc ← __rust_alloc
+← … ← Box::new ← leak_here (leak.rs:38)`); `tests/server.rs` (фича:
+локальный HTTP — без сервера запросов нет, с сервером PDB в кэше, повтор
+— из кэша); `prof-cli`: снимок `info_memory_symbols` (модулей нет /
+другой `ntdll.dll`), `tests/symbols.rs` (настоящая запись: `prof info
+--symbols` показывает `symbols::leak_for_cli (symbols.rs:…)`, JSON).
+Профиль воркспейса `release-pdb` (release + `debug = "limited"`, без
+strip).
+
+**Ограничения.** Контекст PDB одного модуля — один поток за раз (холодные
+адреса одного модуля не параллелятся). Имена типов Rust из PDB — в форме
+MSVC (`impl$4`, `closure$0`, `enum2$<…>`), как в отладчиках Windows.
+Сжатые `name.pd_` с symbol server не поддерживаются. Столбцов в PDB нет.

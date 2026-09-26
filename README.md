@@ -15,8 +15,9 @@ boundary is the whole point of the workspace.
 | [`prof-core`](prof-core/) | Headless instrumentation profiler: zones, frames, plots, counters, messages, lock wrappers (`sync::{Mutex, RwLock, Condvar}`); bounded per-thread rings, background collector, event-driven live history (`LiveCollector`), `.prof` files (lz4), Chrome trace export, `tracing` layer; indexed capture with LOD, analysis and insights. No UI (panel: `egui-custom-mods/egui-prof`). Spec: `prof-core/docs/SPEC.md`. |
 | [`prof-core-macros`](prof-core-macros/) | `#[profile]` attribute for `prof-core` (sync and `async fn`). |
 | [`prof-fast`](prof-fast/) | Faster recording front-end (`unsafe` TLS binding), `prof-core` feature `fast`. |
-| [`prof-cli`](prof-cli/) | `prof` binary: check / info / stats / export / diff / insights over `.prof` files. |
+| [`prof-cli`](prof-cli/) | `prof` binary: check / info / stats / export / diff / insights over `.prof` files; `--symbols` symbolizes memory stacks. |
 | [`prof-alloc`](prof-alloc/) | Opt-in memory accounting: `#[global_allocator]` wrapper recording allocations, frees and reallocations (or a byte-weighted sample) with zone attribution, pools and deduplicated call stacks (cached x64 unwinder, `ntdll`); leaks, churn, peaks and `alloc.*` insights in `prof-core`. Minimal audited `unsafe`. |
+| [`prof-symbols`](prof-symbols/) | Offline symbolization of `prof-core` call stacks for viewers and the CLI: PDB (`pdb-addr2line`, GUID/age verified, symbol-store layout, local cache), DWARF in ELF/Mach-O/PE (`addr2line`), PE export fallback; LRU-style frame cache, event-driven background `SymbolService`, `FrameNames` adapters. Network only behind the opt-in `symbol-server` feature. No `unsafe`. |
 | [`prof-shm`](prof-shm/) | Live transport of a recording to an external viewer over shared memory (`xshm`, Windows); wire protocol: `prof-shm/PROTOCOL.md`. |
 
 ## Quick start
