@@ -451,13 +451,20 @@ word1 = tick: u64
 сравнение с нулём; колсайт без стека пишется тем же кодом, что до фазы
 5b (замер — §14 «Фаза 5b — ход»). Ненулевое слово уводит зону в холодную
 функцию (`begin_controlled` / `begin_arg_controlled`, на быстром пути —
-`fast_open_controlled`): место вызова зовёт её **напрямую** (обёртки
-`__private::scope*`, `Profiler::begin`, `begin_arg`, `zone_id`, `zone`,
-`message*`, `Mutex::lock` / `RwLock::read` / `write` и `acquire`
-встраиваются всегда), и она захватывает стек прямо из себя, пропуская
-два кадра (`callstack::capture_caller`) — первый адрес стека указывает
-в функцию с макросом в любой сборке (тесты `tests/callstack.rs` — debug
-и release с fat LTO, безопасный и быстрый путь). Захват —
+`fast_open_controlled`). Путь от места вызова до неё известен точно:
+обёртки `__private::scope*`, `zone_id`, `zone`, `message*`,
+`Mutex::lock` / `RwLock::read` / `write` и `acquire` встраиваются
+всегда; `Profiler::begin` и `begin_arg` — **не встраиваются никогда**
+(у места вызова один вызов, как до фазы 5b) и зовут холодную функцию не
+хвостовым вызовом. Холодная функция захватывает стек прямо из себя,
+пропуская свой кадр и кадры профайлера до места вызова
+(`callstack::capture_caller(hops, …)`: 1 — место вызова зовёт её
+напрямую, 2 — через `begin` / `begin_arg`) — первый адрес стека
+указывает в функцию с макросом в любой сборке (тесты
+`tests/callstack.rs` — debug и release с fat LTO, thin и без LTO,
+безопасный и быстрый путь). Выборка (`Sampled(1/N)`) у колсайта со
+стеком решается **до** захвата — в холодной функции, генератором полосы
+потока: зоне вне выборки стек не захватывается. Захват —
 `prof_stack::capture` (своя раскрутка x86-64 с кэшем рецептов), затем
 дедупликация `StackTable::intern` (без выделений и блокировок) → id; зона
 пишется сырой записью `BEGIN_STACK` (`aux` — глубина, `id` — колсайт,
@@ -1215,7 +1222,7 @@ find-zone, compare, insights) — в фоновом треде с отменой
 | CPU | состояния тредов, загрузка ядер, семплы → hot functions внутри зоны |
 | Compare | два захвата, таблица Δ, наложение гистограмм, наложение frame time |
 | Insights | `Report` с переходом к evidence |
-| Callstack / Source | стек с символами; исходник с диска (если найден) с подсветкой строки и счётчиками семплов; событие `SourceJump {file, line}` наружу (IDE) |
+| Callstack / Source | (фаза 5b, этап C, готово) вид «Стек / Исходник» (`ProfView::Source`): стек выбранного объекта (зона, сообщение, ожидание блокировки, выделение, группа утечек — `StackSubject`, устойчивые ссылки) таблицей кадров с символами (`функция`, `файл:строка`, модуль; встроенные функции — строками перед физическим кадром, своим цветом; без символов — `модуль+смещение` с причиной в подсказке); горячие стеки (`HotStacksQuery`: колсайт зоны, сообщения, ожидания — `analysis::{zone,message,lock_wait}_stacks` в фоне; «откуда вызывается»: событий, всего, макс, потоков, доля); исходник с диска (как записан и с переотображением префикса путей `source_path_map`) с подсветкой и прокруткой к строке, номерами строк, моноширинно, виртуально, со счётчиками строк (события горячих стеков через `файл:строка`, иначе — показанный стек), «файл не найден» — заглушка с путями поиска; событие `SourceJump {file, line, column}` наружу (IDE: двойной клик, «Открыть в IDE»). Символы — фоновый `SymbolService`, событием «готовы» (без таймеров), в кадре — только кэш / очередь. Имена функций — и во всех остальных видах со стеками (Memory, Messages, Locks, Insights, подсказки таймлайна) |
 | Info | заголовок процесса, часы, overhead, потери, скорость потока, параметры |
 | Params | live-tweakables |
 
@@ -1550,7 +1557,8 @@ CONTROL (вкл/выкл callsite, min_zone_ns), live-параметры, дет
 > — идёт: этап B (стеки зон, сообщений и ожиданий блокировок, фича
 > `callstack`, крейт `prof-stack`) — готово (26.09.2026, §14 «Фаза 5b —
 > ход, этап B»); символизация — этап A (ниже); вид Callstack/Source и
-> горячие стеки в UI — этап C.
+> горячие стеки в UI — этап C, готово (26.09.2026, §14 «Фаза 5b — этап
+> C»).
 
 > **5b, этап A (символизация) — готово** (26.09.2026): `prof-symbols`
 > (PDB через `pdb-addr2line`, DWARF через `addr2line`, экспорт PE), `prof
@@ -3027,3 +3035,109 @@ Record::ZoneBegin { .., callstack: u32 }; Record::LockWait { .., callstack: u32 
   (функция только возвращает гард) теряет кадр места вызова.
 - Стеки — только Windows x86-64 (своя раскрутка) и AArch64 (ОС).
 
+### Фаза 5b — этап C: символы и стеки в UI (26.09.2026)
+
+Ветка `feat/prof-symbols` (egui-custom-mods: `egui-prof`, `prof-viewer`,
+мост `egui-theme-kit::widgets::prof_theme`; useful-lib — без правок кода,
+API этапов A и B). Нормативно для UI — §8.2 «Callstack / Source»,
+README `egui-prof` («Call stacks and source»), `prof-viewer` («Symbols and
+source»).
+
+**Архитектура.**
+
+- **`egui_prof::ProfSymbols`** — `SymbolService` поверх общего
+  `Arc<Symbolizer>` (поток `prof-symbols` — `mem::spawn_internal`, в учёт
+  памяти программы не пишет) с «пробуждением»: колбэк `ReadyEvent`
+  увеличивает поколение имён и заказывает кадр каждому вьюпорту, где
+  панель рисовалась (`Context::request_repaint_of`; панель регистрирует
+  вьюпорт каждый кадр — `watch`). Опроса нет: в простое ноль кадров.
+  Символизация — opt-in панели (`ProfState::set_symbols`,
+  `ProfPanel::with_symbols`); `prof-viewer` включает её по умолчанию
+  (локальные пути). Сеть — только фича `symbol-server` (egui-prof,
+  prof-viewer) **и** явный список серверов.
+- **Кадр UI** спрашивает только кэш или ставит адрес в очередь
+  (`SymbolService::lookup`, `AddressKind::Return`, `Priority::Visible`):
+  `Pending` → подпись `модуль+0xсмещение`, после события — имя. Кэши
+  видов (развёрнутый стек вида «Стек / Исходник») сверяются с (экземпляр
+  символов, поколение). `FrameNames` панели — тот же поиск
+  (`callstack_text_with` в «Выводах»). Однострочные подписи —
+  `InlineLabel::Physical` (у встроенного кода — место вызова цепочки в
+  коде программы); цепочки встроенных — строками вида и в подсказках.
+- **Вид «Стек / Исходник»** (`source_view.rs`): объект
+  (`StackSubject::{Stack, Zone, Message, LockWait}`) → стек заново каждый
+  кадр (`O(log n)`: `Capture::find` / двоичный поиск сообщения / индекс
+  ожиданий), таблица кадров `egui-vtable`; горячие стеки
+  (`HotStacksQuery::{Zone, Messages, LockWaits}`) — задача потока
+  `egui-prof-jobs` (`Kind::Hot`, «последняя задача вида», троттлинг
+  живых данных `analysis_refresh_ms`); ожидания «по имени» (сводка
+  «Блокировок» с `instance = 0`) — все экземпляры колсайта создания (свой
+  накопитель в `egui-prof`, как `lock_wait_stacks`). Счётчики строк
+  («счётчики семплов» §8.2) — в той же задаче: кадры первых 4096 групп
+  символизируются синхронно (`CaptureSymbols`, по адресу один раз),
+  строке `файл:строка` (физической и каждой встроенной) добавляется число
+  событий группы.
+- **Исходник** — задача `Kind::Source`: кандидаты — переотображения
+  префикса (`ProfState::set_source_path_map`: граница компонента, `\` =
+  `/`, без регистра на Windows) по порядку, затем путь как записан;
+  первый существующий файл ≤ 64 МиБ читается целиком (UTF-8 с заменой,
+  без BOM, табуляции — пробелами), строки — смещения; таблица строк —
+  `O(видимых строк)`; последние 6 файлов — в памяти вида. Подсветка —
+  `RowStyle::bg` (`ProfTheme::source_line_bg`), прокрутка — к центру.
+- **События**: `ProfEvents::source_jump: Option<SourceJump { file, line,
+  column }>` — путь найденного файла, иначе как в символах; столбец — из
+  DWARF (в PDB столбцов нет).
+- **`prof-viewer`**: одна `ProfSymbols` на все вкладки (живые сессии —
+  модули процесса-источника на той же машине по путям `DefModule`;
+  файлы), строка статуса модулей (`ModuleStatus`: загружен — PDB /
+  экспорт, ошибка — причина), диалог «Пути символов…» (каталоги, кэш,
+  `_NT_SYMBOL_PATH`, symbol server — выключен, переотображение путей,
+  команда IDE, модули) — «Применить» создаёт новый символизатор и отдаёт
+  всем вкладкам без перезапуска; настройки — текстовый файл
+  (`%APPDATA%\prof-viewer\settings.txt`, `PROF_VIEWER_SETTINGS`);
+  `SourceJump` → команда (`code -g {file}:{line}:{column}`) или системная
+  ассоциация.
+
+**Публичное API (`egui-prof`).**
+
+```text
+ProfSymbols::{new(SymbolConfig), local(), with_symbolizer(Arc<Symbolizer>)} -> io::Result<ProfSymbols>
+  symbolizer(), service(), config(), generation(), pending(), modules(), wait_idle(), clear_cache(), watch(&Context)
+ProfState::{set_symbols(Option<Arc<ProfSymbols>>), symbols(), set_source_path_map(Vec<(String, String)>), source_path_map(),
+            show_stack(StackSubject), show_hot_stacks(HotStacksQuery), show_source(&str, u32),
+            stack_subject(), hot_stacks_query(), hot_stacks(), selected_hot_stack(), shown_stack(),
+            source_target(), source_path()}
+ProfPanel::with_symbols(Arc<ProfSymbols>)
+ProfView::Source; ProfEvents::source_jump: Option<SourceJump { file: String, line: u32, column: Option<u32> }>
+StackSubject::{Stack(u32), Zone(ZoneRef), Message { thread_id, time_ns }, LockWait { key, thread_id, start_ns }}
+HotStacksQuery::{Zone(LocationId), Messages { min_level, callsite }, LockWaits { lock: Option<LockKey> }}
+ProfTheme: source_line_bg, source_count, stack_inline, stack_unresolved; строки s_view_source, s_src_*, s_hot_*, s_sym_*, …
+pub use prof_symbols;  // SymbolConfig, Symbolizer, ModuleStatus, …
+```
+
+**Проверки.** `egui-prof/tests/symbols.rs` (Windows MSVC, настоящая
+запись процесса теста: зоны `profile_scope!("…", callstack)`, `Warn` со
+стеком, ожидание `sync::Mutex`; символы — PDB тестового exe):
+плейсхолдеры → имена по событию, после — `repaint_delay == MAX`, событие
+будит затихшую панель; вид — имя и строка функции теста, этот файл с
+подсвеченной строкой, `source_path_map` (копия в другом каталоге),
+`SourceJump` (двойной клик, кнопка), горячие стеки колсайта (фон,
+таблица, доля, счётчик строки = 3 события, переход по группе), стеки
+сообщения и ожидания, «файл не найден», без символов.
+`tests/symbols_memory.rs` (`prof_alloc::ProfAlloc`): утечка — имя
+функции со строкой в копии стека и в дереве стеков; символизация и кадры
+панели не пишут выделений программы, потоков `prof-symbols` и
+`egui-prof-jobs` в записи нет. Мост темы — контраст новых цветов на всех
+паках; `prof-viewer` — настройки (разбор, сохранение, сеть только по
+переключателю, шаблон IDE), применение символов ко вкладкам, диалог
+(`egui-test-rig`). Снимки (встроенный снимок `PROF_VIEWER_SCREENSHOT`,
+живой `prof-demo --alloc --shm`, `--profile release-pdb`):
+`egui-custom-mods/target/prof-viewer-source.png` (горячие стеки
+`checksum`, кадры с встроенными, `demo.rs` с подсвеченной строкой 321 и
+счётчиком событий), `target/prof-viewer-memory-stacks.png` (дерево
+стеков выделений с именами функций).
+
+**Ограничения.** Счётчики строк горячих стеков — первые 4096 групп и
+только с символами; столбцов в PDB нет; переотображение — по префиксу
+(относительные `file!()` колсайтов — забота приложения); исходники > 64
+МиБ не показываются; символизатор неизменяем — новые пути символов =
+новый `ProfSymbols` (вьюер делает это по «Применить»).
