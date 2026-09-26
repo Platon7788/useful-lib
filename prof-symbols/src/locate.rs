@@ -17,6 +17,7 @@ use std::sync::Arc;
 use object::read::pe::{ImageNtHeaders, ImageOptionalHeader, PeFile};
 use object::read::{ReadCache, ReadRef};
 use object::{Object, ObjectSegment};
+use prof_core::ModuleIdentity;
 
 use crate::config::SymbolConfig;
 use crate::demangle::demangle;
@@ -196,9 +197,25 @@ pub(crate) struct Image {
     pub exports: Vec<(u64, Arc<str>)>,
 }
 
+/// Образ той же сборки, что модуль записи: идентичность неизвестна — да;
+/// PDB — CodeView образа с тем же GUID/age; build-id — тот же build-id.
+pub(crate) fn identity_matches(image: &Image, id: &ModuleIdentity) -> bool {
+    match (id, &image.kind) {
+        (ModuleIdentity::Pdb { guid, age }, ImageKind::Pe { codeview, .. }) => codeview
+            .as_ref()
+            .is_some_and(|cv| cv.guid == *guid && cv.age == *age),
+        (ModuleIdentity::BuildId(id), ImageKind::Other { build_id, .. }) => {
+            build_id.as_deref() == Some(&id[..])
+        }
+        (ModuleIdentity::Unknown, _) => true,
+        _ => false,
+    }
+}
+
 /// Найти файл модуля: записанный путь, затем каталоги символов (по имени
 /// файла, плоско и `name/*/name` не перебирается — только плоско). PE
-/// сверяется по размеру образа: другой файл с тем же именем — не тот.
+/// сверяется по размеру образа, при известной идентичности — и по ней:
+/// другой файл с тем же именем — не тот.
 pub(crate) fn find_module(cfg: &SymbolConfig, module: &ModuleInfo) -> Result<Image, SymbolError> {
     let mut candidates = Vec::new();
     let mut rejected = None;
@@ -216,13 +233,26 @@ pub(crate) fn find_module(cfg: &SymbolConfig, module: &ModuleInfo) -> Result<Ima
         if !is_regular_file(&path) {
             continue;
         }
-        match inspect(&path, module.size) {
+        let r = inspect(&path, module.size).and_then(|image| {
+            if identity_matches(&image, &module.identity) {
+                Ok(image)
+            } else {
+                Err(SymbolError::BuildMismatch {
+                    path: path.display().to_string().into(),
+                })
+            }
+        });
+        match r {
             Ok(image) => return Ok(image),
             Err(e) => {
                 // Несовпадение важнее «не найдено»: его и вернём.
-                if first_err.is_none()
-                    || matches!(e, SymbolError::ModuleMismatch { .. })
-                        && !matches!(first_err, Some(SymbolError::ModuleMismatch { .. }))
+                let mismatch = |e: &SymbolError| {
+                    matches!(
+                        e,
+                        SymbolError::ModuleMismatch { .. } | SymbolError::BuildMismatch { .. }
+                    )
+                };
+                if first_err.is_none() || mismatch(&e) && !first_err.as_ref().is_some_and(mismatch)
                 {
                     first_err = Some(e);
                 }
@@ -329,6 +359,30 @@ fn other_image<'data, R: ReadRef<'data>>(path: &Path, obj: &object::File<'data, 
         },
         exports: Vec::new(),
     }
+}
+
+/// CodeView по идентичности записи (PDB без образа: образа нет или он
+/// другой сборки): GUID/age — из записи, имена PDB — по имени модуля
+/// (`app.exe` → `app.pdb`; у Rust — и с `_` вместо `-`, как у крейта).
+pub(crate) fn identity_codeviews(module: &ModuleInfo) -> Vec<CodeView> {
+    let ModuleIdentity::Pdb { guid, age } = &module.identity else {
+        return Vec::new();
+    };
+    let name = module.file_name();
+    let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+    let mut names = vec![format!("{stem}.pdb")];
+    let underscored = format!("{}.pdb", stem.replace('-', "_"));
+    if underscored != names[0] {
+        names.push(underscored);
+    }
+    names
+        .into_iter()
+        .map(|path| CodeView {
+            guid: *guid,
+            age: *age,
+            path,
+        })
+        .collect()
 }
 
 /// Где искать PDB модуля, по порядку: путь из CodeView, каталог модуля,
@@ -614,6 +668,18 @@ mod tests {
             find_module(&cfg, &m).unwrap_err().kind(),
             crate::ErrorKind::PathRejected
         );
+    }
+
+    #[test]
+    fn codeview_from_identity() {
+        let guid = [7u8; 16];
+        let m = ModuleInfo::new(r"C:\x\my-app.exe", 0, 0)
+            .with_identity(ModuleIdentity::Pdb { guid, age: 3 });
+        let cvs = identity_codeviews(&m);
+        let names: Vec<&str> = cvs.iter().map(CodeView::pdb_name).collect();
+        assert_eq!(names, ["my-app.pdb", "my_app.pdb"]);
+        assert!(cvs.iter().all(|c| c.guid == guid && c.age == 3));
+        assert!(identity_codeviews(&ModuleInfo::new("a.exe", 0, 0)).is_empty());
     }
 
     #[test]

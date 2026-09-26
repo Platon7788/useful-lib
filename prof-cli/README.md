@@ -57,10 +57,27 @@ symbols    2 module(s): 2 with symbols, 0 without; app.exe (pdb), ntdll.dll (exp
 Symbols are local only ([`prof-symbols`](../prof-symbols)): the PDB at the
 module's CodeView path and next to the module, `--symbol-path`
 directories (flat or symbol-store layout `name.pdb/GUIDAGE/name.pdb`), the
-local directories of `_NT_SYMBOL_PATH` — no network. A PDB whose GUID/age
-does not match the module is not used. `--json` adds `symbols` (modules,
-state, source, error) and, per leak group, `symbolized` frames (function,
-file, line, inline frames, precision) next to the raw `frames`.
+local directories of `_NT_SYMBOL_PATH` — no network, and network or device
+paths *recorded in the capture* (`\\host\share\app.exe`, a UNC PDB path
+in CodeView) are not opened at all. A PDB whose GUID/age does not match
+the module — or the build recorded in the capture — is not used; with a
+recorded build identity the PDB is found in `--symbol-path` even when the
+binary itself is missing. The text `symbols` line names modules by file
+name only; `--json` adds `symbols` (modules with their full recorded
+`path`, state, source, error) and, per leak group, `symbolized` frames
+(function, file, line, inline frames, precision) next to the raw
+`frames`.
+
+Profiler frames — the global allocator (`<prof_alloc::ProfAlloc as
+GlobalAlloc>::alloc`, `__rust_alloc`) and stack capture code inlined into
+the user function — are hidden from symbolized stacks (text `where`/stack
+column and `symbolized`); `--all-frames` shows them. Raw `frames`
+addresses are always complete.
+
+A corrupt or truncated PDB does not crash `prof`: parser panics are
+caught by `prof-symbols` and the module is reported as `unreadable file`.
+This relies on `panic = "unwind"` (the workspace release profile);
+building `prof` with `panic = "abort"` is a compile error.
 
 ## Examples
 

@@ -69,13 +69,15 @@ impl Slot {
     }
 }
 
-/// Ключ модуля: путь (без учёта регистра ASCII для путей Windows) и
-/// размер образа. База не входит: один файл, загруженный по разным
+/// Ключ модуля: путь (без учёта регистра ASCII для путей Windows),
+/// размер образа и идентичность сборки (другая сборка по тому же пути —
+/// другие символы). База не входит: один файл, загруженный по разным
 /// адресам, — одни символы. Без выделений памяти на запрос.
 #[derive(Clone, Debug)]
 struct ModuleKey {
     path: Arc<str>,
     size: u64,
+    identity: prof_core::ModuleIdentity,
 }
 
 impl ModuleKey {
@@ -83,6 +85,7 @@ impl ModuleKey {
         Self {
             path: m.path.clone(),
             size: m.size,
+            identity: m.identity.clone(),
         }
     }
 
@@ -94,6 +97,7 @@ impl ModuleKey {
 impl PartialEq for ModuleKey {
     fn eq(&self, o: &Self) -> bool {
         self.size == o.size
+            && self.identity == o.identity
             && if self.insensitive() {
                 self.path.eq_ignore_ascii_case(&o.path)
             } else {
@@ -107,6 +111,7 @@ impl Eq for ModuleKey {}
 impl std::hash::Hash for ModuleKey {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
         self.size.hash(h);
+        self.identity.hash(h);
         if self.insensitive() {
             // Кусками по 64 байта: один вызов хешера на кусок, не на байт.
             let mut buf = [0u8; 64];

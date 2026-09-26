@@ -3,8 +3,10 @@
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
-/// Модуль образа процесса: путь, адрес загрузки и размер образа (как
-/// `DefModule` записи, [`prof_core::Module`]).
+use prof_core::ModuleIdentity;
+
+/// Модуль образа процесса: путь, адрес загрузки, размер образа и
+/// идентичность сборки (как `DefModule` записи, [`prof_core::Module`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ModuleInfo {
     /// Путь файла модуля на машине записи.
@@ -13,17 +15,31 @@ pub struct ModuleInfo {
     pub base: u64,
     /// Размер образа, байт (0 — неизвестен: размер файла не сверяется).
     pub size: u64,
+    /// Идентичность сборки (PDB GUID/age, build-id) из записи. Известная —
+    /// найденные PE/PDB/ELF сверяются с ней (другая сборка не
+    /// используется), а PDB без самого образа ищется по ней в каталогах
+    /// символов. [`ModuleIdentity::Unknown`] — сверка PDB с найденным PE.
+    pub identity: ModuleIdentity,
 }
 
 impl ModuleInfo {
-    /// Модуль по пути, адресу загрузки и размеру образа.
+    /// Модуль по пути, адресу загрузки и размеру образа (идентичность
+    /// неизвестна).
     #[must_use]
     pub fn new(path: impl Into<Arc<str>>, base: u64, size: u64) -> Self {
         Self {
             path: path.into(),
             base,
             size,
+            identity: ModuleIdentity::Unknown,
         }
+    }
+
+    /// С идентичностью сборки.
+    #[must_use]
+    pub fn with_identity(mut self, identity: ModuleIdentity) -> Self {
+        self.identity = identity;
+        self
     }
 
     /// Имя файла (последний компонент пути, оба разделителя).
@@ -45,6 +61,7 @@ impl From<&prof_core::Module> for ModuleInfo {
             path: m.path.clone(),
             base: m.base,
             size: m.size,
+            identity: m.identity.clone(),
         }
     }
 }

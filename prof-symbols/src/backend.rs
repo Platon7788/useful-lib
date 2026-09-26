@@ -115,7 +115,16 @@ impl Loaded {
         meter: Arc<Meter>,
         stamps: &mut Vec<Stamp>,
     ) -> Result<Self, SymbolError> {
-        let image = locate::find_module(cfg, module)?;
+        let image = match locate::find_module(cfg, module) {
+            Ok(image) => image,
+            // Образа нет (запись с другой машины) или он другой сборки, но
+            // идентичность известна: PDB ищется по ней (каталоги символов,
+            // кэш, сервер).
+            Err(e) if module.identity.is_known() => {
+                return Self::open_by_identity(cfg, module, meter, stamps, e);
+            }
+            Err(e) => return Err(e),
+        };
         stamps.push(Stamp::of(&image.path));
         let module_name: Arc<str> = module.file_name().into();
         let exports = if cfg.use_exports {
@@ -161,6 +170,58 @@ impl Loaded {
             note,
             strings: Mutex::new(HashSet::new()),
             meter,
+        })
+    }
+
+    /// Символы по идентичности записи без образа: PDB с GUID/age из записи
+    /// (кандидаты — как у PDB модуля, каталог модуля — из записанного
+    /// пути, если он не отвергнут). `image_err` — почему образа нет.
+    fn open_by_identity(
+        cfg: &SymbolConfig,
+        module: &ModuleInfo,
+        meter: Arc<Meter>,
+        stamps: &mut Vec<Stamp>,
+        image_err: SymbolError,
+    ) -> Result<Self, SymbolError> {
+        let record = Path::new(&*module.path);
+        let at = if locate::check_data_path(&module.path, cfg.allow_network_paths).is_ok() {
+            record
+        } else {
+            Path::new("")
+        };
+        let mut err = None;
+        for cv in locate::identity_codeviews(module) {
+            match locate::find_pdb(cfg, at, &cv, &meter) {
+                Ok((path, pdb)) => {
+                    stamps.push(Stamp::of(&path));
+                    let cell = pdb_cell(&path, pdb)?;
+                    return Ok(Self {
+                        primary: Primary::Pdb(Mutex::new(cell)),
+                        exports: Vec::new(),
+                        module: module.file_name().into(),
+                        source: SymbolSource::Pdb(path_str(&path)),
+                        // Без образа: экспорта нет; почему — в заметке.
+                        note: Some(image_err),
+                        strings: Mutex::new(HashSet::new()),
+                        meter,
+                    });
+                }
+                Err(e) => {
+                    stamps.extend(
+                        locate::pdb_candidates(cfg, at, &cv)
+                            .0
+                            .iter()
+                            .map(|p| Stamp::of(p)),
+                    );
+                    err.get_or_insert(e);
+                }
+            }
+        }
+        // Несовпадение сборки образа важнее «PDB не найден».
+        Err(match (image_err, err) {
+            (e @ SymbolError::BuildMismatch { .. }, _) => e,
+            (_, Some(e)) => e,
+            (e, None) => e,
         })
     }
 

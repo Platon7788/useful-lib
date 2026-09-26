@@ -2,6 +2,46 @@
 
 ## Не выпущено
 
+### Аудит фазы 5b (26.09.2026)
+
+- Паники разборщиков (`pdb2` на испорченном PDB) ловятся
+  (`catch_unwind`) при открытии модуля и в каждом поиске — модуль
+  `Failed(Format "parser panicked")`, остальные работают
+  (`SymbolStats::panics`); `in_flight` сервиса — RAII-гардом.
+  Требуется `panic = "unwind"`.
+- Поток IPI проверяется до разбора: цикл областей `LF_FUNC_ID`
+  переполнял стек в `pdb-addr2line` (найдено фаззингом).
+- Свой `pdb2::Source` (`LimitedSource`): кусок за пределами файла, поток
+  больше файла, сумма сверх `SymbolConfig::pdb_read_limit` (авто 4 × файл
+  + 64 МиБ) — ошибка, а не выделение объявленного размера.
+- Пути из данных (запись, CodeView, `.gnu_debuglink`, имя PDB) — до
+  обращения к ФС: сетевые только с `SymbolConfig::allow_network_paths`
+  (по умолчанию `false`), устройства — никогда; `SymbolError::PathRejected`.
+- Идентичность сборки из записи (`prof_core::ModuleIdentity`,
+  `ModuleInfo::identity` / `with_identity`): найденные PE/ELF сверяются с
+  ней (`SymbolError::BuildMismatch`), PDB без образа ищется по GUID/age
+  записи; ключ модуля символизатора включает идентичность.
+- Сверка файлов символов по размеру/времени (на промахе, не чаще раза в
+  секунду), `Symbolizer::reload_changed()`: пересобранный PDB
+  перечитывается, кадры старой сборки не отдаются.
+- LRU контекстов модулей по памяти (`SymbolConfig::modules_bytes`, 1 ГиБ;
+  `SymbolStats::modules_bytes`, `evictions`, `reloads`).
+- `SymbolService`: пул 2–4 потоков (`with_workers`), очередь по модулям
+  (поиск адреса O(1), модуль у одного потока, первыми — свежие видимые
+  адреса открытых модулей), видимые, не запрошенные снова за 2 события, —
+  в фон (`ServiceStats::demoted`, `workers`); `Drop` не блокирует —
+  потоки отсоединены и выходят по флагу, проверяемому перед каждым
+  адресом.
+- Служебные кадры профайлера: `is_internal_function`, `trim_internal`,
+  `internal_inline_prefix`, `LabelStyle::hide_internal` (по умолчанию
+  `true`), `LabelStyle::DEFAULT`.
+- Rust-имена MSVC-вида из PDB (`impl$3`, `closure$0`, `ref$<…>`,
+  `tuple$<…>`, `enum2$<…>`, `dyn$<…>`…) — в Rust-вид.
+- Зависимость `lru` убрана (не использовалась); dev: `stats_alloc`.
+- Тесты: `tests/fuzz_pdb.rs` (2000 мутаций, сид `0x5EED_0F5B_A0D1`,
+  детерминированная паника, MSF 2 ГиБ, пересборка, LRU, `Drop` < 50 мс),
+  идентичность в `tests/resolve.rs`, пути, очередь, имена.
+
 ### Фаза 5b, этап B — стеки зон и сообщений
 
 - Тест `tests/zone_stacks.rs`: стеки зон и сообщений (фича `callstack`

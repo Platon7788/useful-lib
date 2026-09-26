@@ -36,6 +36,14 @@ pub enum SymbolError {
         /// Путь найденного (несовпавшего) PDB.
         path: Arc<str>,
     },
+    /// Найденный файл (образ, PDB, отладочный файл) — другой сборки, чем
+    /// модуль записи: GUID/age или build-id не совпали с
+    /// [`crate::ModuleInfo::identity`] — символы не совпадают, файл не
+    /// используется.
+    BuildMismatch {
+        /// Путь найденного (несовпавшего) файла.
+        path: Arc<str>,
+    },
     /// В модуле нет отладочной информации (нет CodeView/DWARF), и
     /// запасных источников (экспорт, таблица символов) тоже нет.
     NoDebugInfo,
@@ -80,6 +88,8 @@ pub enum ErrorKind {
     PdbNotFound,
     /// [`SymbolError::PdbMismatch`].
     PdbMismatch,
+    /// [`SymbolError::BuildMismatch`].
+    BuildMismatch,
     /// [`SymbolError::NoDebugInfo`].
     NoDebugInfo,
     /// [`SymbolError::NoSymbol`].
@@ -105,6 +115,7 @@ impl SymbolError {
             Self::ModuleMismatch { .. } => ErrorKind::ModuleMismatch,
             Self::PdbNotFound { .. } => ErrorKind::PdbNotFound,
             Self::PdbMismatch { .. } => ErrorKind::PdbMismatch,
+            Self::BuildMismatch { .. } => ErrorKind::BuildMismatch,
             Self::NoDebugInfo => ErrorKind::NoDebugInfo,
             Self::NoSymbol => ErrorKind::NoSymbol,
             Self::OutsideModule => ErrorKind::OutsideModule,
@@ -145,6 +156,7 @@ impl ErrorKind {
             Self::ModuleMismatch => "module file differs from the recorded one",
             Self::PdbNotFound => "PDB not found",
             Self::PdbMismatch => "PDB does not match the module (GUID/age)",
+            Self::BuildMismatch => "file is another build than the recorded module",
             Self::NoDebugInfo => "no debug info",
             Self::NoSymbol => "no symbol at the address",
             Self::OutsideModule => "address outside the module",
@@ -178,6 +190,10 @@ impl fmt::Display for SymbolError {
             Self::PdbMismatch { path } => {
                 write!(f, "PDB does not match the module (GUID/age): {path}")
             }
+            Self::BuildMismatch { path } => write!(
+                f,
+                "file is another build than the recorded module (GUID/age or build-id): {path}"
+            ),
             Self::Io { path, message } => write!(f, "{path}: {message}"),
             Self::Format { path, message } => write!(f, "{path}: unreadable: {message}"),
             Self::PathRejected { path } => write!(

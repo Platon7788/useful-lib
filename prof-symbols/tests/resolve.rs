@@ -461,3 +461,77 @@ fn service_resolves_in_background_and_signals_readiness() {
     assert_eq!(events.load(Ordering::SeqCst), n);
     while rx.try_recv().is_ok() {}
 }
+
+// ── идентичность сборки из записи (`DefModule`) ────────────────────────
+
+/// Идентичность модуля теста — как её пишет `prof-stack` (CodeView `RSDS`).
+fn identity(path: &Path) -> prof_core::ModuleIdentity {
+    let data = std::fs::read(path).unwrap();
+    let file = object::File::parse(&*data).unwrap();
+    let cv = file.pdb_info().unwrap().unwrap();
+    prof_core::ModuleIdentity::Pdb {
+        guid: cv.guid(),
+        age: cv.age(),
+    }
+}
+
+#[test]
+fn known_identity_is_checked_against_the_found_image() {
+    let off = marker_function as *const () as u64 - this_module().base;
+    // Та же сборка — символы как обычно.
+    let m = ModuleInfo::new(exe().display().to_string(), 0x1_4000_0000, 0)
+        .with_identity(identity(&exe()));
+    let sym = Symbolizer::default();
+    let f = sym.resolve(&m, m.base + off).expect("своя сборка");
+    assert!(ends_with_fn(&f.function, "marker_function"));
+
+    // Запись другой сборки (GUID не тот): образ и его PDB по тому же пути
+    // не используются — «символы не совпадают».
+    let prof_core::ModuleIdentity::Pdb { mut guid, age } = identity(&exe()) else {
+        unreachable!()
+    };
+    guid[0] ^= 0xFF;
+    let other = ModuleInfo::new(exe().display().to_string(), 0x1_4000_0000, 0)
+        .with_identity(prof_core::ModuleIdentity::Pdb { guid, age });
+    let sym = Symbolizer::default();
+    let e = sym.resolve(&other, other.base + off).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::BuildMismatch, "{e}");
+    assert!(matches!(&sym.modules()[0].state, ModuleState::Failed(_)));
+}
+
+#[test]
+fn pdb_is_found_by_identity_without_the_image() {
+    let (pdb, key) = codeview(&exe());
+    let off = marker_function as *const () as u64 - this_module().base;
+    // Запись с другой машины: образа по записанному пути нет, PDB — в
+    // раскладке symbol store по GUID/age записи.
+    let store = scratch("identity-store");
+    let name = pdb.file_name().unwrap();
+    let dst = store.join(name).join(&key).join(name);
+    std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+    std::fs::copy(&pdb, &dst).unwrap();
+    let path = format!(
+        r"Z:\elsewhere\{}",
+        exe().file_name().unwrap().to_str().unwrap()
+    );
+    let m = ModuleInfo::new(path.clone(), 0x1_4000_0000, 0).with_identity(identity(&exe()));
+    let sym = Symbolizer::new(SymbolConfig::new().with_search_path(&store));
+    let f = sym.resolve(&m, m.base + off).expect("PDB по идентичности");
+    assert!(ends_with_fn(&f.function, "marker_function"));
+    match &sym.modules()[0].state {
+        ModuleState::Loaded {
+            source: SymbolSource::Pdb(p),
+            note: Some(n),
+        } => {
+            assert!(p.contains(&key), "{p}");
+            assert_eq!(n.kind(), ErrorKind::ModuleNotFound);
+        }
+        s => panic!("{s:?}"),
+    }
+    // Без идентичности — только «модуль не найден».
+    let sym = Symbolizer::new(SymbolConfig::new().with_search_path(&store));
+    let e = sym
+        .resolve(&ModuleInfo::new(path, 0x1_4000_0000, 0), m.base + off)
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ModuleNotFound);
+}
