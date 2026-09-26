@@ -287,8 +287,16 @@ pub struct MemoryReport {
     pub callsites: Vec<CallsiteMemRow>,
     /// Пулы (по занятой памяти на конец окна).
     pub pools: Vec<PoolMemRow>,
-    /// Утечки группами (по байтам).
+    /// Утечки группами (по байтам); не больше
+    /// [`MemoryQuery::max_leak_groups`] — полные итоги в `leak_*_total`.
     pub leaks: Vec<LeakGroup>,
+    /// Групп утечек всего — до усечения до
+    /// [`MemoryQuery::max_leak_groups`].
+    pub leak_groups_total: usize,
+    /// Байт утечек всего (все группы, учётный вес).
+    pub leak_bytes_total: u64,
+    /// Выделений-утечек всего (все группы).
+    pub leak_count_total: u64,
     /// Кадры окна.
     pub frames: Vec<FrameMem>,
     /// Churn по кадрам.
@@ -383,6 +391,13 @@ impl Groups {
             g.thread = thread;
         }
         g.newest_ns = g.newest_ns.max(time_ns);
+    }
+
+    /// Итоги всех групп до усечения: `(групп, байт, штук)`.
+    fn totals(&self) -> (usize, u64, u64) {
+        self.map.values().fold((self.map.len(), 0u64, 0u64), |(n, b, c), g| {
+            (n, b.saturating_add(g.bytes), c + g.count)
+        })
     }
 
     fn finish(self, limit: usize) -> Vec<LeakGroup> {
@@ -579,6 +594,11 @@ pub fn memory_report(capture: &Capture, query: &MemoryQuery) -> MemoryReport {
             row.live_bytes = row.live_bytes.saturating_add(bytes);
         },
     );
+    (
+        report.leak_groups_total,
+        report.leak_bytes_total,
+        report.leak_count_total,
+    ) = groups.totals();
     report.leaks = groups.finish(query.max_leak_groups);
     let mut callsites: Vec<CallsiteMemRow> = rows.into_values().collect();
     callsites.sort_by(|a, b| {
@@ -837,6 +857,10 @@ mod tests {
         assert_eq!((leak.callsite, leak.live_bytes), (id(3), 1000));
         assert_eq!(r.leaks.len(), 1);
         assert_eq!(
+            (r.leak_groups_total, r.leak_bytes_total, r.leak_count_total),
+            (1, 1000, 10)
+        );
+        assert_eq!(
             (r.leaks[0].stack, r.leaks[0].count, r.leaks[0].bytes),
             (1, 10, 1000)
         );
@@ -878,6 +902,19 @@ mod tests {
         c.ingest_block(&w.finish());
         let by_stack = memory_report(&c, &MemoryQuery::new(TimeRange::all()));
         assert_eq!(by_stack.leaks.len(), 2);
+        // Усечение групп не трогает полных итогов.
+        let cut = memory_report(
+            &c,
+            &MemoryQuery {
+                max_leak_groups: 1,
+                ..MemoryQuery::new(TimeRange::all())
+            },
+        );
+        assert_eq!(cut.leaks.len(), 1);
+        assert_eq!(
+            (cut.leak_groups_total, cut.leak_bytes_total, cut.leak_count_total),
+            (2, 450, 5)
+        );
         let q = MemoryQuery {
             by_callsite: true,
             ..MemoryQuery::new(TimeRange::all())
