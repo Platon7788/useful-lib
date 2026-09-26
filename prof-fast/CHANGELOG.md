@@ -2,6 +2,19 @@
 
 ## Не выпущено
 
+### Приоритет потоков коллектора (параллельный слив prof-core)
+
+- `sched::raise_current_thread() -> bool`: поднять приоритет текущего
+  потока на ступень выше обычного (Windows —
+  `SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)`,
+  псевдодескриптор, один блок FFI с `// SAFETY:`; другие системы и loom —
+  `false`). Зовут поток `prof-collector` и рабочие слива prof-core: при
+  писателях больше, чем ядер, планировщик иначе делил время поровну, и
+  слив получал долю одного писателя (32 писателя, 8 потоков слива: ≈ 130 →
+  270–350 млн событий/с, SPEC prof-core §14 «Параллельный слив»). В простое
+  потоки спят — приоритет ничего не стоит. Тест
+  `sched::tests::raises_on_windows`.
+
 ### Рост кольца потока (обратная связь VectRE, п. 3)
 
 - `lane::replace(producer) -> Result<Producer, (BindError, Producer)>`:

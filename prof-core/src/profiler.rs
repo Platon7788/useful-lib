@@ -53,6 +53,7 @@ use std::time::{Duration, Instant};
 use crate::callstack::{CallstackConfig, CallstackId};
 use crate::clock::{Clock, ClockSource};
 use crate::control::{self, AutoMute, CallsiteState, ControlRecord, MutedCallsite, StateReason};
+use crate::drain::{PoolHandle, PoolStop};
 use crate::format::{
     BlockWriter, ClockKind, Level, LockOp, MAX_ARG_BYTES, MAX_BLOCK_BYTES, MAX_MESSAGE_BYTES,
     PlotDef, StreamInfo, ZoneValue, wire_color,
@@ -117,8 +118,22 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Пустых сливов подряд, после которых коллектор засыпает: пустой и
 /// контрольный (данные, пришедшие через интервал, не будят поток).
 const EMPTY_DRAINS_BEFORE_SLEEP: u32 = 2;
-/// Слив больше этого — коллектор не спит (плотный поток данных).
-const HEAVY_DRAIN_BYTES: usize = 64 << 10;
+/// Адаптивный интервал коллектора (§4.2): кольцо должно заполняться
+/// между сливами не больше чем на эту долю. Коллектор меряет, на какую
+/// долю заполнились кольца с прошлого слива, и спит не дольше, чем нужно
+/// самому быстрому из них, чтобы дойти до неё.
+const TARGET_FILL: f64 = 0.25;
+/// Сон короче — не спать: сливать сразу.
+const MIN_SLEEP: Duration = Duration::from_micros(20);
+/// Сон короче — точным таймером (`thread::sleep`: на Windows — таймер
+/// высокого разрешения), а не `park_timeout` (квант ~15 мс).
+const FINE_SLEEP: Duration = Duration::from_millis(4);
+/// Непрочитанных слов в кольцах на один поток слива: меньше — делить
+/// работу незачем (пробуждение рабочего дороже перекодирования).
+const PARALLEL_WORDS: usize = 8 << 10;
+/// Порция перекодирования кольца: после каждой место возвращается
+/// писателю.
+const DRAIN_CHUNK_WORDS: usize = 8 << 10;
 /// Период `ClockCalib` в системном потоке.
 const CALIB_PERIOD: Duration = Duration::from_secs(1);
 
@@ -179,6 +194,22 @@ pub struct ProfilerConfig {
     /// `callstack`, [`crate::callstack`]): общий выключатель, глубина по
     /// умолчанию, сообщения от уровня, ожидания блокировок.
     pub callstacks: CallstackConfig,
+    /// Потоков фонового коллектора (§4.2, «Параллельный слив»): сам
+    /// `prof-collector` и `collector_threads − 1` рабочих
+    /// `prof-collector-N`, перекодирующих кольца потоков параллельно. 0 —
+    /// по числу ядер ([`default_collector_threads`]). Рабочие спят без
+    /// таймера и будятся только сливом, где есть что делить.
+    pub collector_threads: usize,
+}
+
+/// Потоков коллектора по умолчанию: половина логических ядер, от 1 до 8
+/// (на машине до 3 ядер — один). Лишние рабочие ничего не стоят: они
+/// спят без таймера и будятся, только когда в кольцах есть что делить
+/// (замеры — SPEC §14 «Параллельный слив»).
+#[must_use]
+pub fn default_collector_threads() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    (cores / 2).clamp(1, 8)
 }
 
 impl Default for ProfilerConfig {
@@ -200,6 +231,7 @@ impl Default for ProfilerConfig {
             on_demand: false,
             fast_path: true,
             callstacks: CallstackConfig::DEFAULT,
+            collector_threads: 0,
         }
     }
 }
@@ -299,6 +331,13 @@ impl ProfilerBuilder {
         self
     }
 
+    /// Потоков фонового коллектора ([`ProfilerConfig::collector_threads`];
+    /// 0 — по числу ядер).
+    pub fn collector_threads(mut self, threads: usize) -> Self {
+        self.config.collector_threads = threads;
+        self
+    }
+
     /// Измерить накладные расходы пары begin/end при создании.
     pub fn calibrate_overhead(mut self, on: bool) -> Self {
         self.config.calibrate_overhead = on;
@@ -387,6 +426,10 @@ pub struct RecorderStats {
     /// (включена запись или нет) он спит без таймера: будит первая запись
     /// после сна.
     pub collector_wakeups: u64,
+    /// Сливов, поделённых между рабочими потоками коллектора
+    /// ([`ProfilerConfig::collector_threads`]): рабочие будятся только
+    /// такими сливами — в простое счётчик стоит.
+    pub parallel_drains: u64,
     /// Фоновый коллектор спит без таймера: последнее его пробуждение
     /// ([`RecorderStats::collector_wakeups`]) кончилось сном по воротам, и
     /// бит «спит» стоит (запись, снявшая бит, будит его — флаг гаснет
@@ -530,6 +573,10 @@ struct Shared {
     /// Настройки стеков ([`CallstackConfig`]), упакованные в слово
     /// ([`pack_stacks`]): холодные ветки читают одной загрузкой.
     stacks: AtomicU32,
+    /// Потоков фонового коллектора (с ним самим, не меньше 1).
+    collector_threads: usize,
+    /// Сливов, поделённых между рабочими ([`RecorderStats::parallel_drains`]).
+    parallel_drains: AtomicU64,
 }
 
 /// Упаковать настройки стеков: бит 0 — включены, биты 8–15 — глубина,
@@ -613,6 +660,15 @@ struct Consumer {
     mem_epoch_seen: u64,
     /// Позиции в источниках определений расширений ([`crate::mem`]).
     def_cursors: Vec<u64>,
+    /// Рабочие потоки слива (есть при фоновом коллекторе с
+    /// `collector_threads > 1`).
+    pool: Option<PoolHandle<RingState>>,
+    /// Наибольшая доля кольца, заполненная к началу последнего слива (1 —
+    /// были потери): по ней коллектор выбирает сон.
+    max_fill: f64,
+    /// Поделённых между рабочими порций слива (забирает `drain` в
+    /// [`Shared::parallel_drains`]).
+    parallel: u64,
 }
 
 struct RingState {
@@ -624,6 +680,35 @@ struct RingState {
     announced: Option<Arc<str>>,
     /// Поток завершён и слит целиком (`ThreadExit` записан).
     done: bool,
+    /// Выход перекодировщика этого слива: кольца сливаются независимо (и
+    /// параллельно), слив собирает выходы в порядке колец.
+    out: RingOut,
+    /// Непрочитанных слов к началу слива (вес работы для пула).
+    pending: usize,
+}
+
+/// Блоки одного кольца за слив и запас буферов под них.
+#[derive(Default)]
+struct RingOut {
+    blocks: Vec<crate::snapshot::WireBlock>,
+    spare: Vec<Vec<u8>>,
+    dropped: u64,
+    /// Блоков в прошлом сливе (сколько буферов дать из запаса снимка).
+    last_blocks: usize,
+}
+
+impl raw::BlockSink for RingOut {
+    fn buffer(&mut self) -> Vec<u8> {
+        self.spare.pop().unwrap_or_default()
+    }
+
+    fn block(&mut self, stream_id: u32, bytes: Vec<u8>, meta: crate::format::BlockMeta) {
+        self.blocks.push(crate::snapshot::WireBlock {
+            stream_id,
+            bytes,
+            meta,
+        });
+    }
 }
 
 struct SinkSlot {
@@ -641,6 +726,9 @@ struct SinkSet {
 struct CollectorThread {
     stop: Arc<AtomicBool>,
     handle: JoinHandle<()>,
+    /// Рабочие потоки слива и их остановка.
+    helpers: Vec<JoinHandle<()>>,
+    pool_stop: Option<PoolStop<RingState>>,
     /// Поколение потока ([`Shared::collector_gen`]).
     generation: u64,
     /// Запущен явно ([`Profiler::start_collector`], настройка): живёт до
@@ -655,11 +743,31 @@ impl CollectorThread {
     /// Остановить поток и дождаться последнего слива. Сам себя поток не
     /// ждёт (остановка из синка на потоке коллектора): он выйдет, увидев
     /// `stop`.
-    fn join(self) {
+    fn join(self, shared: &Shared) {
         self.stop.store(true, Ordering::Release);
         self.handle.thread().unpark();
-        if self.handle.thread().id() != std::thread::current().id() {
+        let own = self.handle.thread().id() == std::thread::current().id();
+        if !own {
             let _ = self.handle.join();
+        }
+        // Рабочие — после последнего слива (он ещё мог их звать). Слив,
+        // идущий сейчас (остановка из синка), доделает работу сам.
+        let Some(stop) = &self.pool_stop else { return };
+        stop.stop();
+        if own {
+            // Потребитель занят сливом этого же потока: пул уберёт
+            // следующий запуск коллектора (без рабочих слив идёт как
+            // последовательный).
+            return;
+        }
+        for helper in self.helpers {
+            let _ = helper.join();
+        }
+        // Пул потребителя — этот (коллектор могли уже перезапустить со
+        // своим пулом): без рабочих он не нужен.
+        let mut c = lock(&shared.consumer);
+        if c.pool.as_ref().is_some_and(|p| p.is(stop)) {
+            c.pool = None;
         }
     }
 }
@@ -797,6 +905,9 @@ impl Profiler {
                     mem_seen: false,
                     mem_epoch_seen: 0,
                     def_cursors: Vec::new(),
+                    pool: None,
+                    max_fill: 0.0,
+                    parallel: 0,
                 }),
                 sinks: Mutex::new(SinkSet {
                     next_id: 1,
@@ -811,6 +922,12 @@ impl Profiler {
                 next_waker: AtomicU64::new(1),
                 mem_epoch: Mutex::new(MemEpoch::default()),
                 stacks: AtomicU32::new(pack_stacks(&config.callstacks)),
+                collector_threads: if config.collector_threads == 0 {
+                    default_collector_threads()
+                } else {
+                    config.collector_threads
+                },
+                parallel_drains: AtomicU64::new(0),
             }),
         };
         profiler.shared.note_mem_state();
@@ -953,6 +1070,7 @@ impl Profiler {
             muted_callsites: control::muted_callsites().len(),
             fast_path: self.uses_fast_path(),
             collector_wakeups: s.collector_wakeups.load(Ordering::Acquire),
+            parallel_drains: s.parallel_drains.load(Ordering::Relaxed),
             collector_asleep: self.collector_asleep(),
         }
     }
@@ -2146,7 +2264,7 @@ impl Profiler {
             }
         };
         if let Some(thread) = thread {
-            thread.join();
+            thread.join(&self.shared);
         }
     }
 
@@ -2170,9 +2288,12 @@ impl Profiler {
         match spawned {
             Ok(handle) => {
                 let generation = self.shared.collector_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                let (helpers, pool_stop) = self.spawn_drain_pool();
                 *slot = Some(CollectorThread {
                     stop,
                     handle,
+                    helpers,
+                    pool_stop,
                     generation,
                     explicit,
                     leases,
@@ -2181,6 +2302,32 @@ impl Profiler {
             }
             Err(_) => None,
         }
+    }
+
+    /// Рабочие потоки слива фонового коллектора (`collector_threads − 1`):
+    /// пул — потребителю (сливы делят кольца между ними), потоки и
+    /// остановка — коллектору.
+    fn spawn_drain_pool(&self) -> (Vec<JoinHandle<()>>, Option<PoolStop<RingState>>) {
+        let helpers = self.shared.collector_threads.saturating_sub(1);
+        if helpers == 0 {
+            lock(&self.shared.consumer).pool = None;
+            return (Vec::new(), None);
+        }
+        let (pool, handles) = PoolHandle::start(helpers, drain_ring, |i, body| {
+            crate::mem::spawn_internal(
+                std::thread::Builder::new().name(format!("prof-collector-{i}")),
+                move || {
+                    // Как у коллектора: под нагрузкой — впереди писателей.
+                    let _ = prof_fast::sched::raise_current_thread();
+                    body();
+                },
+            )
+            .ok()
+        });
+        let stop = pool.stopper();
+        // Прежний пул (коллектор перезапущен) уходит — его рабочие выйдут.
+        lock(&self.shared.consumer).pool = Some(pool);
+        (handles, Some(stop))
     }
 
     /// Остановить фоновый коллектор, запущенный явно (дожидается
@@ -2200,8 +2347,15 @@ impl Profiler {
             }
         };
         if let Some(thread) = thread {
-            thread.join();
+            thread.join(&self.shared);
         }
+    }
+
+    /// Потоков фонового коллектора ([`ProfilerConfig::collector_threads`]
+    /// после выбора по умолчанию): `prof-collector` и рабочие слива.
+    #[must_use]
+    pub fn collector_threads(&self) -> usize {
+        self.shared.collector_threads
     }
 
     /// Работает ли фоновый коллектор.
@@ -2649,29 +2803,49 @@ pub(crate) fn fast_scope(_id: LocationId) -> Guard<'static> {
 /// [`POLL_INTERVAL`].
 fn collector_loop(weak: &Weak<Shared>, stop: &AtomicBool, interval: Duration) {
     crate::mem::quiet_thread();
+    // Под нагрузкой слив не должен ждать своей очереди за писателями
+    // (§4.2): в простое поток спит, приоритет ничего не стоит.
+    let _ = prof_fast::sched::raise_current_thread();
     // Пустых сливов подряд.
     let mut empty = 0u32;
+    // Начало прошлого слива: окно, за которое кольца заполнились.
+    let mut last = Instant::now();
+    // Начало последнего слива с данными: сон без таймера — только после
+    // тишины не короче `interval`.
+    let mut last_data = last;
+    let mut pace = Pace::new();
     loop {
         let Some(shared) = weak.upgrade() else { return };
         let wakeup = shared.collector_wakeups.fetch_add(1, Ordering::AcqRel) + 1;
-        let drained = shared.drain_bytes();
+        let start = Instant::now();
+        let (drained, fill) = shared.drain_load();
+        let window = start.duration_since(last);
+        last = start;
         if stop.load(Ordering::Acquire) {
             return;
         }
-        if drained >= HEAVY_DRAIN_BYTES {
-            // Поток данных плотный: сон (на Windows — квант таймера
-            // ~15 мс, а не 1 мс) переполнил бы кольца. Сливаем сразу.
+        if drained > 0 {
+            // Идут данные — адаптивный сон (§4.2, [`Pace`]).
             empty = 0;
+            last_data = start;
+            let plan = pace.plan(fill, window, start.elapsed(), interval);
             drop(shared);
-            std::thread::yield_now();
+            pace.wait(plan, stop);
+            if stop.load(Ordering::Acquire) {
+                final_drain(weak);
+                return;
+            }
             continue;
         }
-        empty = if drained > 0 {
-            0
-        } else {
-            empty.saturating_add(1)
-        };
-        let forever = if empty < EMPTY_DRAINS_BEFORE_SLEEP {
+        empty = empty.saturating_add(1);
+        // Тишина с последних данных. Сон без таймера — после неё: пустой
+        // слив посреди потока (писатели на миг замерли) не усыпляет
+        // коллектор, иначе под плотной нагрузкой он засыпал бы и будился
+        // десятки тысяч раз в секунду (тяжёлый барьер на каждый сон), а
+        // писатель, снявший «спит» и вытесненный до `unpark`, оставлял бы
+        // кольца без слива на квант планировщика.
+        let quiet = start.duration_since(last_data);
+        let forever = if empty < EMPTY_DRAINS_BEFORE_SLEEP || quiet < interval {
             false
         } else {
             match shared.try_sleep() {
@@ -2700,13 +2874,125 @@ fn collector_loop(weak: &Weak<Shared>, stop: &AtomicBool, interval: Duration) {
         drop(shared);
         if forever {
             std::thread::park();
+            // Разбудила первая запись после сна: окно темпа — с этого
+            // момента (а не со сна), иначе крошечная доля за долгое окно
+            // дала бы темп около нуля и полный интервал сна в начале
+            // залпа.
+            last = Instant::now();
         } else {
-            std::thread::park_timeout(interval);
+            // Контрольный слив — через интервал, но не позже, чем кольца
+            // дойдут до цели при недавнем темпе: писатель, замерший на
+            // миг посреди потока (пачками), не оставляет кольцо без слива
+            // на целый интервал.
+            let plan = pace.plan(0.0, window, start.elapsed(), interval);
+            pace.wait(plan, stop);
         }
         if stop.load(Ordering::Acquire) {
             final_drain(weak);
             return;
         }
+    }
+}
+
+/// Адаптивный интервал коллектора (§4.2): оценка темпа заполнения колец
+/// и пересыпа таймера ОС.
+#[derive(Debug)]
+struct Pace {
+    /// Темп заполнения самого быстрого кольца, долей кольца в секунду:
+    /// пик с затуханием ([`RATE_HALF_LIFE`]) — пачки писателя не
+    /// обманывают оценку крошечным окном.
+    rate: f64,
+    /// Насколько сон длится дольше заказанного (гранулярность таймера ОС:
+    /// на Windows `thread::sleep` — около 0,5 мс): растёт сразу, спадает
+    /// плавно.
+    overshoot: Duration,
+}
+
+/// Полураспад пиковой оценки темпа колец.
+const RATE_HALF_LIFE: Duration = Duration::from_millis(20);
+/// Окно оценки темпа колец — не короче.
+const MIN_RATE_WINDOW: Duration = Duration::from_micros(100);
+/// Ожидание на месте между сливами — не дольше.
+const MAX_SPIN: Duration = Duration::from_micros(50);
+
+impl Pace {
+    /// Пересып меряется одним коротким сном при старте потока (дальше
+    /// оценка учится на каждом сне).
+    fn new() -> Self {
+        let probe = Duration::from_micros(100);
+        let t = Instant::now();
+        std::thread::sleep(probe);
+        Self {
+            rate: 0.0,
+            overshoot: t.elapsed().saturating_sub(probe),
+        }
+    }
+
+    /// Слив за окно `window` нашёл самое полное кольцо заполненным на
+    /// `fill` (1 — потери) и занял `took`: сколько спать и (если сон не
+    /// успевает) сколько подождать на месте. Кольцо дойдёт до
+    /// [`TARGET_FILL`] за `TARGET_FILL / rate`; сон — это время минус сам
+    /// слив и пересып, не дольше `interval`. Кольцо уже у цели (или были
+    /// потери — темп выше измеренного) — без сна и ожидания.
+    fn plan(
+        &mut self,
+        fill: f64,
+        window: Duration,
+        took: Duration,
+        interval: Duration,
+    ) -> (Duration, Duration) {
+        // Окно не короче `MIN_RATE_WINDOW`: крошечная пачка сразу после
+        // пробуждения не выдаёт себя за поток.
+        let secs = window.max(MIN_RATE_WINDOW).as_secs_f64();
+        let decay = 0.5f64.powf(secs / RATE_HALF_LIFE.as_secs_f64());
+        self.rate = (fill / secs).max(self.rate * decay);
+        if fill >= TARGET_FILL {
+            return (Duration::ZERO, Duration::ZERO);
+        }
+        if self.rate <= 0.0 {
+            return (interval, Duration::ZERO);
+        }
+        // До цели — не дольше часа (крошечный темп): сон всё равно не
+        // дольше `interval`.
+        let reach =
+            Duration::from_secs_f64((TARGET_FILL / self.rate).min(3600.0)).saturating_sub(took);
+        let nap = reach.saturating_sub(self.overshoot).min(interval);
+        if nap >= MIN_SLEEP {
+            (nap, Duration::ZERO)
+        } else {
+            (Duration::ZERO, (reach / 4).min(MAX_SPIN))
+        }
+    }
+
+    /// Выполнить план [`Pace::plan`]: сон (с учётом пересыпа) или
+    /// ожидание на месте. Ожидание прерывает `stop`.
+    fn wait(&mut self, (nap, spin): (Duration, Duration), stop: &AtomicBool) {
+        if nap >= MIN_SLEEP {
+            let slept = Instant::now();
+            nap_for(nap);
+            let over = slept.elapsed().saturating_sub(nap);
+            self.overshoot = over.max((self.overshoot * 7 + over) / 8);
+        } else if !spin.is_zero() {
+            // Сон не успеет (квант таймера длиннее запаса кольца):
+            // подождать на месте, пока наберётся пачка, — слив крошечными
+            // порциями дороже (постоянная цена слива, чтение строк,
+            // которые писатель ещё пишет).
+            let until = Instant::now() + spin;
+            while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Сон коллектора между сливами: короткий — точным таймером
+/// (`thread::sleep`; `unpark` его не прерывает, остановка ждёт не больше
+/// [`FINE_SLEEP`]), длинный — `park_timeout` (прерывается `unpark`).
+fn nap_for(d: Duration) {
+    if d < FINE_SLEEP {
+        std::thread::sleep(d);
+    } else {
+        std::thread::park_timeout(d);
     }
 }
 
@@ -3066,8 +3352,9 @@ impl Shared {
         busy
     }
 
-    /// Слив во внутренний снимок; байт блоков потоков (не системных).
-    fn drain_bytes(&self) -> usize {
+    /// Слив во внутренний снимок: байт блоков потоков (не системных) и
+    /// наибольшая доля кольца, заполненная к началу слива (1 — потери).
+    fn drain_load(&self) -> (usize, f64) {
         let _ = self.drain_header();
         let mut consumer = lock(&self.consumer);
         let mut out = std::mem::take(&mut consumer.snapshot);
@@ -3080,7 +3367,7 @@ impl Shared {
             .sum::<usize>()
             + usize::from(out.dropped_events > 0);
         consumer.snapshot = out;
-        bytes
+        (bytes, consumer.max_fill)
     }
 
     /// Настроить перекодировщик потока по настройкам записи.
@@ -3166,6 +3453,8 @@ impl Shared {
                 filtered_seen: 0,
                 announced: None,
                 done: false,
+                out: RingOut::default(),
+                pending: 0,
             });
             c.threads_dirty = true;
         }
@@ -3176,6 +3465,7 @@ impl Shared {
         // Выделения слива (блоки, синки) — память профайлера, не
         // программы: их запись порождала бы новые события на каждом сливе.
         let _quiet = crate::mem::quiet();
+        c.max_fill = 0.0;
         // Заголовок слива (до конца калибровки часов без синков —
         // временный, см. `drain_header`).
         let header = self.drain_header();
@@ -3323,6 +3613,14 @@ impl Shared {
         self.filtered_total.fetch_add(filtered, Ordering::Relaxed);
         self.dropped_total
             .fetch_add(out.dropped_events, Ordering::Relaxed);
+        if out.dropped_events > 0 {
+            // Кольца переполнялись — сливать без сна.
+            c.max_fill = 1.0;
+        }
+        if c.parallel > 0 {
+            self.parallel_drains
+                .fetch_add(std::mem::take(&mut c.parallel), Ordering::Relaxed);
+        }
         if finished {
             let before = c.rings.len();
             c.rings.retain(|r| !r.done);
@@ -3515,12 +3813,62 @@ fn clip_path(path: &str) -> std::borrow::Cow<'_, str> {
 
 /// Слить кольца `c.rings[from..]`: `(поток завершён и слит, зон выброшено
 /// фильтром)`.
+///
+/// Кольца независимы (свой читатель, свой перекодировщик, свой `seq`):
+/// при нагрузке их делят рабочие потоки слива (`c.pool`, §4.2
+/// «Параллельный слив»), каждое пишет блоки в свой выход, а здесь выходы
+/// собираются в `out` в порядке колец — слив тот же, что у
+/// последовательного.
 fn drain_rings(c: &mut Consumer, from: usize, out: &mut Snapshot) -> (bool, u64) {
+    let mut total = 0usize;
+    let mut busy = 0usize;
+    for r in &mut c.rings[from..] {
+        let pending = crate::raw::Words::len(&r.reader.view());
+        r.pending = pending;
+        if pending == 0 {
+            continue;
+        }
+        total += pending;
+        busy += 1;
+        let fill = pending as f64 / r.reader.ring().capacity() as f64;
+        c.max_fill = c.max_fill.max(fill);
+        // Буферы блоков — из запаса снимка, по числу блоков прошлого
+        // слива кольца (и один сверху); лишние вернутся ниже.
+        while r.out.spare.len() <= r.out.last_blocks {
+            let Some(buf) = out.take_spare() else { break };
+            r.out.spare.push(buf);
+        }
+    }
+    let helpers = c
+        .pool
+        .as_ref()
+        .map_or(0, PoolHandle::helpers)
+        .min(busy.saturating_sub(1))
+        .min(total / PARALLEL_WORDS);
+    match &c.pool {
+        Some(pool) if helpers > 0 => {
+            let mut batch: Vec<RingState> = c.rings.drain(from..).collect();
+            pool.run_all(&mut batch, |r| r.pending, helpers);
+            c.rings.append(&mut batch);
+            c.parallel += 1;
+        }
+        _ => {
+            for r in &mut c.rings[from..] {
+                drain_ring(r);
+            }
+        }
+    }
     let mut finished = false;
     let census = c.settings.auto_mute.is_some();
     let mut filtered = 0;
     for r in &mut c.rings[from..] {
-        finished |= drain_ring(r, out);
+        finished |= r.done;
+        out.dropped_events += std::mem::take(&mut r.out.dropped);
+        r.out.last_blocks = r.out.blocks.len();
+        out.blocks.append(&mut r.out.blocks);
+        for buf in r.out.spare.drain(..) {
+            out.put_spare(buf);
+        }
         c.mem_seen |= r.transcoder.memory_records() > 0;
         filtered += r.transcoder.filtered_zones() - r.filtered_seen;
         r.filtered_seen = r.transcoder.filtered_zones();
@@ -3608,40 +3956,64 @@ fn location_id(index: usize) -> LocationId {
     LocationId::from_raw(u32::try_from(index + 1).unwrap_or(u32::MAX))
 }
 
-/// Слить одно кольцо. `true` — поток завершён и слит целиком.
-fn drain_ring(r: &mut RingState, out: &mut Snapshot) -> bool {
+/// Слить одно кольцо в его выход (`r.out`); поток завершён и слит
+/// целиком — `r.done`. Зовётся потоком слива или рабочим пула.
+fn drain_ring(r: &mut RingState) {
+    let RingState {
+        entry,
+        reader,
+        transcoder,
+        dropped_seen,
+        done,
+        out,
+        ..
+    } = r;
     loop {
         // `closed` читаем до данных: всё записанное до закрытия уже видно.
-        let closed = r.reader.ring().is_closed();
-        let dropped = r.reader.ring().dropped();
-        let dropped_now = dropped.saturating_sub(r.dropped_seen);
-        r.dropped_seen = dropped;
-        r.transcoder.add_dropped(dropped_now);
-        out.dropped_events += dropped_now;
-        let view = r.reader.view();
-        let available = crate::raw::Words::len(&view);
-        let used = r.transcoder.transcode(&view, 0, available, out);
-        // Закрытое кольцо дочитываем целиком (оборванного хвоста не
-        // бывает: голова публикуется только после целой записи).
-        r.reader.consume(if closed { available } else { used });
-        if closed && r.reader.is_drained() {
+        let closed = reader.ring().is_closed();
+        let dropped = reader.ring().dropped();
+        let dropped_now = dropped.saturating_sub(*dropped_seen);
+        *dropped_seen = dropped;
+        transcoder.add_dropped(dropped_now);
+        out.dropped += dropped_now;
+        // Опубликованное к началу слива — порциями: место возвращается
+        // писателю после каждой (`consume`), а не после всего окна —
+        // большое кольцо не стоит занятым, пока перекодируется целиком.
+        let mut left = crate::raw::Words::len(&reader.view());
+        while left > 0 {
+            let view = reader.view();
+            let n = left.min(DRAIN_CHUNK_WORDS);
+            let used = transcoder.transcode(&view, 0, n, out);
+            if used == 0 {
+                break;
+            }
+            reader.consume(used);
+            left -= used;
+        }
+        if closed {
+            // Закрытое кольцо дочитываем целиком (оборванного хвоста не
+            // бывает: голова публикуется только после целой записи).
+            let rest = crate::raw::Words::len(&reader.view());
+            reader.consume(rest);
+        }
+        if closed && reader.is_drained() {
             // Кольцо сменилось (рост под учёт памяти): продолжение
             // поставлено до закрытия, значит видно. Поток тот же — тот же
             // перекодировщик, без `ThreadExit`; прежнее кольцо уходит
             // (память — в бюджет), новое читается с начала.
-            if let Some(next) = r.entry.next.get().cloned() {
-                r.reader = RingReader::new(Arc::clone(&next.ring));
-                r.entry = next;
-                r.dropped_seen = 0;
+            if let Some(next) = entry.next.get().cloned() {
+                *reader = RingReader::new(Arc::clone(&next.ring));
+                *entry = next;
+                *dropped_seen = 0;
                 continue;
             }
-            r.transcoder.thread_exit(out);
-            r.transcoder.flush(out);
-            r.done = true;
-            return true;
+            transcoder.thread_exit(out);
+            transcoder.flush(out);
+            *done = true;
+            return;
         }
-        r.transcoder.flush(out);
-        return false;
+        transcoder.flush(out);
+        return;
     }
 }
 
@@ -4563,6 +4935,81 @@ impl<S: WordSink> fmt::Write for RingText<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pace(overshoot_us: u64) -> Pace {
+        Pace {
+            rate: 0.0,
+            overshoot: Duration::from_micros(overshoot_us),
+        }
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// Кольцо у цели (или потери) — сливать сразу, без сна и ожидания.
+    #[test]
+    fn pace_drains_at_once_when_ring_reached_target() {
+        let mut p = pace(500);
+        assert_eq!(
+            p.plan(TARGET_FILL, MS, Duration::ZERO, MS),
+            (Duration::ZERO, Duration::ZERO)
+        );
+        assert_eq!(
+            p.plan(1.0, MS, Duration::ZERO, MS),
+            (Duration::ZERO, Duration::ZERO)
+        );
+    }
+
+    /// Темпа нет — сон на интервал; медленный поток — тоже (не дольше
+    /// интервала).
+    #[test]
+    fn pace_sleeps_the_interval_when_rings_fill_slowly() {
+        let mut p = pace(500);
+        assert_eq!(p.plan(0.0, MS, Duration::ZERO, MS), (MS, Duration::ZERO));
+        // 1 % кольца за 10 мс: до цели — 250 мс.
+        let (nap, spin) = p.plan(0.01, 10 * MS, Duration::ZERO, MS);
+        assert_eq!((nap, spin), (MS, Duration::ZERO));
+    }
+
+    /// Средний темп: сон до цели минус слив и пересып таймера.
+    #[test]
+    fn pace_shortens_the_nap_by_drain_time_and_overshoot() {
+        let mut p = pace(200);
+        // 1 % за 100 мкс: 100 долей/с, до 25 % — 2,5 мс; интервал 10 мс.
+        let (nap, spin) = p.plan(
+            0.01,
+            Duration::from_micros(100),
+            Duration::from_micros(50),
+            10 * MS,
+        );
+        assert_eq!(spin, Duration::ZERO);
+        let want = Duration::from_micros(2500 - 50 - 200);
+        assert!(nap.abs_diff(want) < Duration::from_micros(2), "{nap:?}");
+    }
+
+    /// Плотный поток: сон не успевает (пересып таймера больше запаса) —
+    /// ждать на месте четверть запаса, не дольше `MAX_SPIN`.
+    #[test]
+    fn pace_spins_when_the_timer_is_too_coarse() {
+        let mut p = pace(500);
+        // 10 % за 100 мкс: до 25 % — 250 мкс, меньше пересыпа.
+        let (nap, spin) = p.plan(0.1, Duration::from_micros(100), Duration::ZERO, MS);
+        assert_eq!(nap, Duration::ZERO);
+        assert!(spin > Duration::ZERO && spin <= MAX_SPIN, "{spin:?}");
+    }
+
+    /// Оценка темпа — пик с затуханием: крошечная пачка в окне короче
+    /// `MIN_RATE_WINDOW` не выдаёт себя за поток, а быстрый поток
+    /// помнится несколько полураспадов.
+    #[test]
+    fn pace_rate_is_a_decaying_peak() {
+        let mut p = pace(0);
+        // 1 % за 1 мкс считается как за 100 мкс: 100 долей/с.
+        let _ = p.plan(0.01, Duration::from_micros(1), Duration::ZERO, MS);
+        assert!((p.rate - 100.0).abs() < 1e-6, "{}", p.rate);
+        // Пустой слив через полураспад — вдвое меньше.
+        let _ = p.plan(0.0, RATE_HALF_LIFE, Duration::ZERO, MS);
+        assert!((p.rate - 50.0).abs() < 1e-6, "{}", p.rate);
+    }
 
     /// Слив без синков не ждёт калибровку часов (фоновый коллектор не
     /// отстаёт от колец на окно калибровки), слив к синку — ждёт и отдаёт

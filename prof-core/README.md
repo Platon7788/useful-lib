@@ -119,9 +119,14 @@ losses before accounting started: `MemIntegrity::dropped_events` /
 "recording incomplete, leaks are inaccurate".
 
 **Collector and sinks.** `ProfilerBuilder::background_collector()` starts
-the `prof-collector` thread: it drains every 1 ms while data flows (no
-sleep at all while the stream is dense) and, after an empty and a control
-drain, **sleeps without a timer** — recording on or off. The first record
+the `prof-collector` thread. While data flows its interval is adaptive: it
+measures how fast the fullest ring fills and wakes before it is a quarter
+full (never later than the 1 ms interval; a dense stream is drained back
+to back), sleeping with a precise timer and correcting for the OS timer
+overshoot. It returns ring space in 8 Ki-word chunks, so a big ring is not
+held while it is being transcoded. After an empty and a control drain
+and at least one interval of silence it **sleeps without a timer** —
+recording on or off. The first record
 written after that (zone, text, mark, plot, message, lock event, extension,
 thread exit) wakes it: the writer already loads the recording flag after
 every record, and that word also carries a "consumer sleeps" bit — the fast
@@ -133,7 +138,34 @@ get `Sink::on_sleep` before the collector sleeps (a file flushes its
 tail). Without it, `Profiler::drain_now()` / `Collector::update()` drain
 synchronously; `Collector::set_on_data` then reports new data by event
 (first write after `update` found the rings empty), so a UI repaints
-without polling. Every drain is transcoded once
+without polling.
+
+**Parallel drain.** Thread rings are independent (own reader, own
+transcoder, own block numbering), so the collector splits a drain across
+worker threads: `ProfilerBuilder::collector_threads(n)` (default
+`default_collector_threads()` — half the logical cores, 1 to 8) runs the
+collector plus `n − 1` `prof-collector-N` workers. A ring is never split:
+each is transcoded whole by one thread (heaviest first) into its own
+output, and the outputs are gathered in ring order, so the drain is byte
+for byte what a single collector produces — per-thread block order and
+numbering, the file format and the `prof-shm` protocol are unchanged.
+Workers wait on a condition variable without a timeout and are woken only
+by a drain that has enough pending words to share
+(`RecorderStats::parallel_drains`); in idle they cost nothing. The
+collector threads raise their priority one step (`prof_fast::sched`,
+Windows): with more writers than cores, draining does not wait behind
+them. Measured on an i7-11700 (8 cores / 16 threads, 256 KiB rings; SPEC
+§14, the parallel drain section): the drain now sustains 290–360 M zone events/s
+from 8–32 writing threads (was 10–60 M), and a paced load of 50–100 M
+events/s (zones, or zones plus memory events) from 8 or 32 threads loses
+nothing (was 20–80 % lost) — as long as `memory_budget` fits every
+memory-accounting thread's ring (threads × `mem_ring_bytes`; with the
+default 64 MiB, threads started after the budget ran out get the 32 KiB
+minimum ring). One ring is drained by one thread, so a single writing
+thread is bounded by one core's transcoding speed
+(≈ 80–95 M events/s here); above that its ring overflows.
+
+Every drain is transcoded once
 into wire blocks and handed to all sinks (`trait Sink`): `Collector` (live
 `Capture`, bounded backlog, drop-oldest), `export::StreamRecorder` (file),
 `ChannelSink` (tests). A sink added later first receives a prelude with all
@@ -499,8 +531,10 @@ cargo test -p prof-core --all-features            # unit, integration, golden, p
 cargo test -p prof-core --no-default-features
 RUSTFLAGS="--cfg loom" cargo test -p prof-core --test loom --release
 cargo test -p prof-core --release --test stress -- --ignored --nocapture
+cargo test -p prof-core --release --test parallel_drain -- --ignored --nocapture  # no loss at 50 M events/s
 cargo +nightly fuzz run decode_block    # also decode_stream, load_capture (prof-core/fuzz)
 cargo bench -p prof-core                           # recording (scope) + analysis on 1M/10M zones
+cargo bench -p prof-core --bench drain             # drain throughput and losses, 1/8/32 writers
 cargo test -p prof-cli                              # the `prof` CLI: golden outputs, exit codes
 ```
 

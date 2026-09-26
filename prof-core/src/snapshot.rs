@@ -160,6 +160,17 @@ impl Snapshot {
         }
     }
 
+    /// Взять буфер блока из запаса (слив раздаёт их кольцам).
+    pub(crate) fn take_spare(&mut self) -> Option<Vec<u8>> {
+        self.spare.pop()
+    }
+
+    /// Вернуть буфер блока в запас.
+    pub(crate) fn put_spare(&mut self, mut buf: Vec<u8>) {
+        buf.clear();
+        self.spare.push(buf);
+    }
+
     /// Дописать копию блоков и таблиц `other` (бэклог синка).
     pub fn append_copy(&mut self, other: &Self) {
         if !Arc::ptr_eq(&self.info, &other.info) {

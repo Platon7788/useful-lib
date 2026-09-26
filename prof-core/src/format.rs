@@ -1489,6 +1489,47 @@ impl BlockMeta {
     }
 }
 
+/// Поля-varint записи памяти на стеке — не больше 12
+/// ([`BlockWriter::emit_fields`]).
+struct Fields {
+    v: [u64; 12],
+    n: usize,
+}
+
+impl Fields {
+    #[inline(always)]
+    fn new<const N: usize>(first: [u64; N]) -> Self {
+        let mut f = Self { v: [0; 12], n: N };
+        f.v[..N].copy_from_slice(&first);
+        f
+    }
+
+    #[inline(always)]
+    fn push(&mut self, x: u64) {
+        self.v[self.n] = x;
+        self.n += 1;
+    }
+
+    /// Необязательный хвост выделения: `[weight]`, затем `rest` (`space`,
+    /// у `MemAlloc` ещё `zone`, `thread`) — до последнего ненулевого поля
+    /// (пропущенные — нули; вес 0 — равен размеру).
+    #[inline(always)]
+    fn mem_tail(&mut self, weight: u64, size: u64, rest: &[u64]) {
+        let weight = if weight != 0 && weight != size {
+            weight
+        } else {
+            0
+        };
+        let used = rest.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+        if weight != 0 || used > 0 {
+            self.push(weight);
+        }
+        for &v in &rest[..used] {
+            self.push(v);
+        }
+    }
+}
+
 /// Писатель одного блока.
 #[derive(Debug, Default)]
 pub struct BlockWriter {
@@ -1570,6 +1611,14 @@ impl BlockWriter {
 
     #[inline]
     fn dt(&mut self, tick: u64) {
+        let delta = self.delta(tick);
+        put_varint(&mut self.scratch, delta);
+    }
+
+    /// Дельта тика (zigzag) к прошлой записи блока; первая запись задаёт
+    /// базу блока.
+    #[inline]
+    fn delta(&mut self, tick: u64) -> u64 {
         if !self.has_base {
             self.has_base = true;
             if let Some(base) = self.buf.get_mut(self.base_at..self.base_at + 8) {
@@ -1581,7 +1630,64 @@ impl BlockWriter {
         let delta = tick.wrapping_sub(self.last_tick) as i64;
         self.last_tick = tick;
         self.meta.last_tick = tick;
-        put_varint(&mut self.scratch, zigzag(delta));
+        zigzag(delta)
+    }
+
+    /// Короткая запись `kind` из полей-varint `fields` (не больше 4:
+    /// первые два — любые `u64`, до 10 байт LEB128, остальные — из `u32`,
+    /// до 5 байт; тело ≤ 30 байт) — мимо `scratch`: тело собирается на
+    /// стеке (32 байта — копирование двумя словами SSE) и дописывается
+    /// копированием постоянной длины, лишний хвост отрезается (без вызова
+    /// `memcpy` на каждую запись — горячий путь перекодирования: зоны,
+    /// кадры, блокировки). Байты те же, что у `emit`. Всё — в одном теле
+    /// с локальными массивом и счётчиком: вынос сборки в структуру или
+    /// функцию со счётчиком по ссылке замедлял перекодирование зон на
+    /// четверть (`transcode_1m_records`, 150 → 117 млн записей/с).
+    #[inline(always)]
+    fn emit_small<const N: usize>(&mut self, kind: u8, fields: [u64; N]) {
+        const { assert!(N <= 4) };
+        let mut rec = [0u8; 32];
+        let mut n = 2;
+        for mut v in fields {
+            while v >= 0x80 {
+                rec[n] = (v as u8) | 0x80;
+                n += 1;
+                v >>= 7;
+            }
+            rec[n] = v as u8;
+            n += 1;
+        }
+        rec[0] = kind;
+        rec[1] = (n - 2) as u8;
+        let at = self.buf.len();
+        self.buf.extend_from_slice(&rec);
+        self.buf.truncate(at + n);
+        self.meta.records = self.meta.records.saturating_add(1);
+    }
+
+    /// Запись `kind` из полей-varint `f` (не больше 12, тело ≤ 120 байт,
+    /// длина — один байт LEB128) — как [`BlockWriter::emit_small`], для
+    /// записей памяти с необязательным хвостом.
+    #[inline(always)]
+    fn emit_fields(&mut self, kind: u8, f: &Fields) {
+        let mut rec = [0u8; 128];
+        let mut n = 2;
+        for &field in &f.v[..f.n] {
+            let mut v = field;
+            while v >= 0x80 {
+                rec[n] = (v as u8) | 0x80;
+                n += 1;
+                v >>= 7;
+            }
+            rec[n] = v as u8;
+            n += 1;
+        }
+        rec[0] = kind;
+        rec[1] = (n - 2) as u8;
+        let at = self.buf.len();
+        self.buf.extend_from_slice(&rec);
+        self.buf.truncate(at + n);
+        self.meta.records = self.meta.records.saturating_add(1);
     }
 
     #[inline]
@@ -1596,9 +1702,8 @@ impl BlockWriter {
     /// `ZoneBegin`.
     #[inline]
     pub fn zone_begin(&mut self, tick: u64, callsite: LocationId) {
-        self.dt(tick);
-        put_varint(&mut self.scratch, u64::from(callsite.raw()));
-        self.emit(kind::ZONE_BEGIN);
+        let delta = self.delta(tick);
+        self.emit_small(kind::ZONE_BEGIN, [delta, u64::from(callsite.raw())]);
     }
 
     /// `ZoneBeginEx` с текстом.
@@ -1673,11 +1778,12 @@ impl BlockWriter {
     /// `ZoneEnd`; `unterminated` — конец синтезирован (гард забыт).
     #[inline]
     pub fn zone_end(&mut self, tick: u64, unterminated: bool) {
-        self.dt(tick);
+        let delta = self.delta(tick);
         if unterminated {
-            put_varint(&mut self.scratch, 1);
+            self.emit_small(kind::ZONE_END, [delta, 1]);
+        } else {
+            self.emit_small(kind::ZONE_END, [delta]);
         }
-        self.emit(kind::ZONE_END);
     }
 
     /// `ZoneText`.
@@ -1700,9 +1806,8 @@ impl BlockWriter {
     }
 
     fn frame_event(&mut self, kind: u8, event: FrameEvent, tick: u64, frame_set: LocationId) {
-        self.dt(tick);
-        put_varint(&mut self.scratch, u64::from(frame_set.raw()));
-        self.emit(kind);
+        let delta = self.delta(tick);
+        self.emit_small(kind, [delta, u64::from(frame_set.raw())]);
         self.meta.frames.push(BlockFrame {
             event,
             frame_set: frame_set.raw(),
@@ -1713,27 +1818,34 @@ impl BlockWriter {
     /// `LockWait` / `LockObtain` / `LockRelease` / `LockMark` экземпляра
     /// `instance` блокировки `lock`.
     pub fn lock(&mut self, op: LockOp, tick: u64, lock: LocationId, instance: u32) {
-        self.dt(tick);
-        put_varint(&mut self.scratch, u64::from(lock.raw()));
-        put_varint(&mut self.scratch, u64::from(instance));
+        let delta = self.delta(tick);
+        let (lock, instance) = (u64::from(lock.raw()), u64::from(instance));
         match op {
-            LockOp::Obtain { shared: true } => put_varint(&mut self.scratch, 1),
-            LockOp::Mark { site } => put_varint(&mut self.scratch, u64::from(site.raw())),
-            LockOp::Wait | LockOp::Obtain { shared: false } | LockOp::Release => {}
+            LockOp::Obtain { shared: true } => {
+                self.emit_small(op.kind(), [delta, lock, instance, 1]);
+            }
+            LockOp::Mark { site } => {
+                self.emit_small(op.kind(), [delta, lock, instance, u64::from(site.raw())]);
+            }
+            LockOp::Wait | LockOp::Obtain { shared: false } | LockOp::Release => {
+                self.emit_small(op.kind(), [delta, lock, instance]);
+            }
         }
-        self.emit(op.kind());
     }
 
     /// `LockWait` со стеком места ожидания (`callstack` — id
     /// `DefCallstack`; 0 — без стека, поле не пишется).
     pub fn lock_wait(&mut self, tick: u64, lock: LocationId, instance: u32, callstack: u32) {
-        self.dt(tick);
-        put_varint(&mut self.scratch, u64::from(lock.raw()));
-        put_varint(&mut self.scratch, u64::from(instance));
-        if callstack != 0 {
-            put_varint(&mut self.scratch, u64::from(callstack));
+        let delta = self.delta(tick);
+        let (lock, instance) = (u64::from(lock.raw()), u64::from(instance));
+        if callstack == 0 {
+            self.emit_small(kind::LOCK_WAIT, [delta, lock, instance]);
+        } else {
+            self.emit_small(
+                kind::LOCK_WAIT,
+                [delta, lock, instance, u64::from(callstack)],
+            );
         }
-        self.emit(kind::LOCK_WAIT);
     }
 
     /// `LockRelease` с флагом «конец потерян» (бит 0): удержание закрыто
@@ -1765,14 +1877,32 @@ impl BlockWriter {
 
     /// `Plot`; `counter` — значение есть прирост монотонного счётчика.
     pub fn plot(&mut self, tick: u64, plot: LocationId, value: f64, counter: bool) {
-        self.dt(tick);
-        put_varint(&mut self.scratch, u64::from(plot.raw()));
-        self.scratch
-            .extend_from_slice(&value.to_bits().to_le_bytes());
-        if counter {
-            put_varint(&mut self.scratch, 1);
+        // Поле значения — 8 байт LE, не varint: мимо `emit_small`, тем же
+        // приёмом (тело ≤ 24 байт на стеке, одно копирование).
+        let delta = self.delta(tick);
+        let mut rec = [0u8; 32];
+        let mut n = 2;
+        for mut v in [delta, u64::from(plot.raw())] {
+            while v >= 0x80 {
+                rec[n] = (v as u8) | 0x80;
+                n += 1;
+                v >>= 7;
+            }
+            rec[n] = v as u8;
+            n += 1;
         }
-        self.emit(kind::PLOT);
+        rec[n..n + 8].copy_from_slice(&value.to_bits().to_le_bytes());
+        n += 8;
+        if counter {
+            rec[n] = 1;
+            n += 1;
+        }
+        rec[0] = kind::PLOT;
+        rec[1] = (n - 2) as u8;
+        let at = self.buf.len();
+        self.buf.extend_from_slice(&rec);
+        self.buf.truncate(at + n);
+        self.meta.records = self.meta.records.saturating_add(1);
     }
 
     /// `Message`: уровень, цвет `0xRRGGBB`, колсайт, текст.
@@ -1943,6 +2073,14 @@ impl BlockWriter {
     /// читатель этой версии знает вид и учитывает его тик в [`BlockMeta`].
     #[inline]
     fn ext_dt(&mut self, tick: u64, known: bool) {
+        let delta = self.ext_delta(tick, known);
+        put_varint(&mut self.scratch, delta);
+    }
+
+    /// Дельта тика записи расширения (zigzag): база блока — как у
+    /// [`BlockWriter::delta`], но тик прошлой записи ядра не сдвигается.
+    #[inline]
+    fn ext_delta(&mut self, tick: u64, known: bool) -> u64 {
         if !self.has_base {
             self.has_base = true;
             if let Some(base) = self.buf.get_mut(self.base_at..self.base_at + 8) {
@@ -1956,75 +2094,67 @@ impl BlockWriter {
         if known {
             self.meta.last_tick = tick;
         }
-        put_varint(&mut self.scratch, zigzag(delta));
+        zigzag(delta)
     }
 
     /// `MemAlloc` (SPEC §3.4): необязательные поля пишутся, только если
     /// отличаются от умолчаний (вес = размер, пространство — куча).
     pub fn mem_alloc(&mut self, tick: u64, a: &AllocRecord) {
-        self.ext_dt(tick, true);
-        put_varint(&mut self.scratch, a.ptr);
-        put_varint(&mut self.scratch, a.size);
-        put_varint(&mut self.scratch, a.align);
-        put_varint(&mut self.scratch, u64::from(a.pool));
-        put_varint(&mut self.scratch, u64::from(a.callstack));
-        self.mem_tail(
+        let delta = self.ext_delta(tick, true);
+        // До 10 полей по 10 байт — тело ≤ 100 байт.
+        let mut f = Fields::new([
+            delta,
+            a.ptr,
+            a.size,
+            a.align,
+            u64::from(a.pool),
+            u64::from(a.callstack),
+        ]);
+        f.mem_tail(
             a.weight,
             a.size,
             &[u64::from(a.space), u64::from(a.zone), u64::from(a.thread)],
         );
-        self.emit(kind::MEM_ALLOC);
+        self.emit_fields(kind::MEM_ALLOC, &f);
     }
 
     /// `MemFree` блока `ptr` пространства `space` (0 — куча); `zone` —
     /// колсайт зоны, заданный явно (0 — самая внутренняя открытая зона
     /// потока записи).
     pub fn mem_free(&mut self, tick: u64, ptr: u64, space: u32, zone: u32) {
-        self.ext_dt(tick, true);
-        put_varint(&mut self.scratch, ptr);
-        if space != 0 || zone != 0 {
-            put_varint(&mut self.scratch, u64::from(space));
-        }
+        let delta = self.ext_delta(tick, true);
         if zone != 0 {
-            put_varint(&mut self.scratch, u64::from(zone));
+            self.emit_small(
+                kind::MEM_FREE,
+                [delta, ptr, u64::from(space), u64::from(zone)],
+            );
+        } else if space != 0 {
+            self.emit_small(kind::MEM_FREE, [delta, ptr, u64::from(space)]);
+        } else {
+            self.emit_small(kind::MEM_FREE, [delta, ptr]);
         }
-        self.emit(kind::MEM_FREE);
     }
 
     /// `MemRealloc`: освобождение `r.free_tick`, выделение — `tick`.
-    pub fn mem_realloc(&mut self, tick: u64, r: &ReallocRecord) {
-        self.ext_dt(tick, true);
-        put_varint(&mut self.scratch, r.old_ptr);
-        put_varint(&mut self.scratch, r.new_ptr);
-        put_varint(&mut self.scratch, r.new_size);
-        put_varint(&mut self.scratch, r.align);
-        put_varint(&mut self.scratch, u64::from(r.pool));
-        put_varint(&mut self.scratch, u64::from(r.callstack));
-        put_varint(&mut self.scratch, tick.saturating_sub(r.free_tick));
-        self.mem_tail(
-            r.weight,
-            r.new_size,
-            &[u64::from(r.space), u64::from(r.zone)],
+    pub fn mem_realloc(&mut self, tick: u64, rec: &ReallocRecord) {
+        let delta = self.ext_delta(tick, true);
+        // До 11 полей по 10 байт — тело ≤ 110 байт.
+        let mut f = Fields::new([
+            delta,
+            rec.old_ptr,
+            rec.new_ptr,
+            rec.new_size,
+            rec.align,
+            u64::from(rec.pool),
+            u64::from(rec.callstack),
+            tick.saturating_sub(rec.free_tick),
+        ]);
+        f.mem_tail(
+            rec.weight,
+            rec.new_size,
+            &[u64::from(rec.space), u64::from(rec.zone)],
         );
-        self.emit(kind::MEM_REALLOC);
-    }
-
-    /// Необязательный хвост выделения: `[weight]`, затем `rest` (`space`,
-    /// у `MemAlloc` ещё `zone`, `thread`) — до последнего ненулевого поля
-    /// (пропущенные — нули; вес 0 — равен размеру).
-    fn mem_tail(&mut self, weight: u64, size: u64, rest: &[u64]) {
-        let weight = if weight != 0 && weight != size {
-            weight
-        } else {
-            0
-        };
-        let used = rest.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
-        if weight != 0 || used > 0 {
-            put_varint(&mut self.scratch, weight);
-        }
-        for &v in &rest[..used] {
-            put_varint(&mut self.scratch, v);
-        }
+        self.emit_fields(kind::MEM_REALLOC, &f);
     }
 
     /// `MemSampleMark`: учёт памяти (пере)запущен в `tick` с шагом
@@ -3940,6 +4070,120 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Короткие записи на стеке ([`BlockWriter::emit_small`],
+    /// [`BlockWriter::emit_fields`], график) — байт в байт как прежний путь
+    /// через `scratch` и `emit`, в том числе на предельных значениях полей
+    /// (самые длинные varint).
+    #[test]
+    fn small_records_match_the_scratch_encoding() {
+        const MAX: u64 = u64::MAX;
+        const ID: u32 = u32::MAX;
+        let id = LocationId::from_raw(ID);
+        let alloc = AllocRecord {
+            ptr: MAX,
+            size: MAX - 1,
+            align: MAX,
+            pool: ID,
+            callstack: ID,
+            weight: MAX,
+            space: ID,
+            zone: ID,
+            thread: ID,
+        };
+        let realloc = ReallocRecord {
+            old_ptr: MAX,
+            new_ptr: MAX,
+            new_size: MAX - 1,
+            align: MAX,
+            pool: ID,
+            callstack: ID,
+            free_tick: 1,
+            weight: MAX,
+            space: ID,
+            zone: ID,
+        };
+        // Новый путь.
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 1, 0, 0);
+        for tick in [1, MAX / 2, 3] {
+            w.zone_begin(tick, id);
+            w.zone_end(tick, false);
+            w.zone_end(tick, true);
+            w.frame_mark(tick, id);
+            w.lock(LockOp::Obtain { shared: true }, tick, id, ID);
+            w.lock(LockOp::Mark { site: id }, tick, id, ID);
+            w.lock_wait(tick, id, ID, ID);
+            w.plot(tick, id, f64::MIN, true);
+            w.mem_alloc(tick, &alloc);
+            w.mem_free(tick, MAX, ID, ID);
+            w.mem_realloc(tick, &realloc);
+        }
+        let (new, _) = w.finish_with_meta();
+        // Прежний путь: поля в `scratch`, запись — `emit`.
+        let mut r = BlockWriter::new();
+        r.begin(Vec::new(), 1, 0, 0);
+        let v = |r: &mut BlockWriter, x: u64| put_varint(&mut r.scratch, x);
+        for tick in [1, MAX / 2, 3] {
+            r.dt(tick);
+            v(&mut r, u64::from(ID));
+            r.emit(kind::ZONE_BEGIN);
+            r.dt(tick);
+            r.emit(kind::ZONE_END);
+            r.dt(tick);
+            v(&mut r, 1);
+            r.emit(kind::ZONE_END);
+            r.dt(tick);
+            v(&mut r, u64::from(ID));
+            r.emit(kind::FRAME_MARK);
+            for (op, last) in [
+                (LockOp::Obtain { shared: true }, 1),
+                (LockOp::Mark { site: id }, u64::from(ID)),
+            ] {
+                r.dt(tick);
+                v(&mut r, u64::from(ID));
+                v(&mut r, u64::from(ID));
+                v(&mut r, last);
+                r.emit(op.kind());
+            }
+            r.dt(tick);
+            v(&mut r, u64::from(ID));
+            v(&mut r, u64::from(ID));
+            v(&mut r, u64::from(ID));
+            r.emit(kind::LOCK_WAIT);
+            r.dt(tick);
+            v(&mut r, u64::from(ID));
+            r.scratch
+                .extend_from_slice(&f64::MIN.to_bits().to_le_bytes());
+            v(&mut r, 1);
+            r.emit(kind::PLOT);
+            r.ext_dt(tick, true);
+            for x in [MAX, MAX - 1, MAX, u64::from(ID), u64::from(ID), MAX] {
+                v(&mut r, x);
+            }
+            for _ in 0..3 {
+                v(&mut r, u64::from(ID));
+            }
+            r.emit(kind::MEM_ALLOC);
+            r.ext_dt(tick, true);
+            for x in [MAX, u64::from(ID), u64::from(ID)] {
+                v(&mut r, x);
+            }
+            r.emit(kind::MEM_FREE);
+            r.ext_dt(tick, true);
+            for x in [MAX, MAX, MAX - 1, MAX, u64::from(ID), u64::from(ID)] {
+                v(&mut r, x);
+            }
+            v(&mut r, tick.saturating_sub(1));
+            v(&mut r, MAX);
+            v(&mut r, u64::from(ID));
+            v(&mut r, u64::from(ID));
+            r.emit(kind::MEM_REALLOC);
+        }
+        let (old, _) = r.finish_with_meta();
+        assert_eq!(new, old);
+        assert_eq!(BlockReader::new(&new).unwrap().count(), 33);
     }
 
     #[test]

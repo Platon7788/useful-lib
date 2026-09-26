@@ -99,3 +99,8 @@ missing_panics_doc   = "warn"
 [[bench]]
 name    = "memory"
 harness = false
+
+# Пропускная способность слива (свой main, не divan).
+[[bench]]
+name    = "drain"
+harness = false

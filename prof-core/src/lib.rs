@@ -9,6 +9,7 @@ mod capture;
 mod clock;
 mod collector;
 pub mod control;
+mod drain;
 pub mod export;
 pub mod format;
 #[doc(hidden)]
@@ -56,7 +57,7 @@ pub use location::{
 pub use profiler::{
     DEFAULT_DRAIN_INTERVAL, DEFAULT_MEMORY_BUDGET, DEFAULT_RING_BYTES, FrameGuard, Guard,
     MIN_RING_BYTES, Profiler, ProfilerBuilder, ProfilerConfig, RecorderStats, ZoneToken,
-    current_thread_id, install, installed, is_armed, set_thread_name,
+    current_thread_id, default_collector_threads, install, installed, is_armed, set_thread_name,
 };
 pub use sink::{ChannelSink, Sink, SinkId};
 pub use snapshot::{Snapshot, ThreadDef, WireBlock};

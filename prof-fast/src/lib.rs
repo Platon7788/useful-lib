@@ -7,6 +7,7 @@ pub mod barrier;
 pub mod lane;
 pub mod raw;
 pub mod ring;
+pub mod sched;
 pub mod sync;
 pub mod tsc;
 

@@ -473,7 +473,18 @@ impl Transcoder {
     }
 
     /// Выпустить придержанное начало зоны (и события блокировок за ним).
+    /// Проверка встраивается в цикл перекодирования (зовётся на каждой
+    /// записи, а придержанное начало бывает только с фильтром коротких
+    /// зон).
+    #[inline(always)]
     fn release_pending(&mut self, sink: &mut dyn BlockSink) {
+        if self.pending.is_some() {
+            self.release_pending_slow(sink);
+        }
+    }
+
+    #[inline(never)]
+    fn release_pending_slow(&mut self, sink: &mut dyn BlockSink) {
         if let Some(p) = self.pending.take() {
             self.ensure(sink);
             let id = LocationId::from_raw(p.id);
