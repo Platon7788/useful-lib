@@ -133,21 +133,40 @@ fn frees_are_written_everywhere_and_internal_blocks_stay_silent() {
             "внутреннее выделение {size} не записано"
         );
     }
-    let frees_of = |ptr: u64| {
+    // Освобождения ИМЕННО этого блока: адрес после него может получить
+    // другое выделение (куча переиспользует адреса) — его освобождение не
+    // считается. Блок опознаётся по записи выделения (адрес + размер), его
+    // освобождения — по моменту выделения (`alloc_ns`).
+    let frees_of = |ptr: u64, size: u64| {
+        let allocs: Vec<u64> = m
+            .events()
+            .iter()
+            .filter(|e| e.is_alloc() && e.ptr == ptr && e.size == size)
+            .map(|e| e.time_ns)
+            .collect();
+        assert_eq!(
+            allocs.len(),
+            1,
+            "выделение {ptr:#x}/{size} записано один раз"
+        );
         m.events()
             .iter()
-            .filter(|e| e.ptr == ptr && !e.is_alloc())
+            .filter(|e| e.ptr == ptr && !e.is_alloc() && e.alloc_ns == allocs[0])
             .count()
     };
     assert_eq!(
-        frees_of(app_ptr),
+        frees_of(app_ptr, 777),
         1,
         "освобождение внутренним потоком записано"
     );
     assert_eq!(
-        frees_of(app2_ptr),
+        frees_of(app2_ptr, 555),
         1,
         "освобождение на тихом участке записано"
     );
-    assert_eq!(frees_of(v_old), 1, "прежний блок перевыделения освобождён");
+    assert_eq!(
+        frees_of(v_old, 100),
+        1,
+        "прежний блок перевыделения освобождён"
+    );
 }
