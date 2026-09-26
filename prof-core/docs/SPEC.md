@@ -84,10 +84,11 @@ useful-lib/                      (headless, без UI)
   prof-core          forbid unsafe  запись, формат, модель, анализ, insights, экспорт
   prof-core-macros   forbid unsafe  proc-macro #[profile]
   prof-fast          unsafe        быстрый фронтенд записи (TLS), фича `fast` prof-core
+  prof-stack         unsafe        захват стеков (своя раскрутка x86-64, ntdll), таблица стеков процесса и журнал модулей — общие у prof-alloc и фичи `callstack` prof-core
   prof-shm           forbid unsafe  транспорт поверх xshm (cfg(windows)); протокол — prof-shm/PROTOCOL.md
   prof-symbols       forbid unsafe  символизация адресов (PDB/DWARF/экспорт), offline: вьюер и CLI (фаза 5b, этап A)
   prof-cli           forbid unsafe  бинарь `prof`: check / stats / export / diff
-  prof-alloc         unsafe        GlobalAlloc-обёртка: события памяти, стеки (ntdll), модули
+  prof-alloc         unsafe        GlobalAlloc-обёртка: события памяти, калибровка стеков выделений (стеки — prof-stack)
   prof-sys           unsafe        ETW (Windows), позже perf_event (Linux)
 egui-custom-mods/                (workspace forbid unsafe)
   egui-prof                         панель для egui
@@ -104,7 +105,9 @@ prof-symbols ─► prof-core (без фич), pdb-addr2line (pdb2), object, add
                 демангл (rustc-demangle, msvc-demangler, cpp_demangle), self_cell;
                 ureq — только фича `symbol-server`
 prof-cli     ─► prof-core, prof-symbols
-prof-alloc   ─► prof-core (без фич; ntdll — прямой линковкой)
+prof-alloc   ─► prof-core (фича `callstack`), prof-stack (ntdll — прямой линковкой)
+prof-core    ─► prof-fast; prof-stack — только с фичей `callstack` (фаза 5b)
+prof-stack   ─► — (крейт-лист, как prof-fast)
 egui-prof    ─► prof-core, egui, egui-mods-core, egui-vtable, egui-vtree,
                 egui-tabs (prof-shm — только dev-зависимость демо `--shm`)
 prof-viewer  ─► egui-prof, egui-tabs, egui-theme-kit (prof, tabs), prof-core,
@@ -142,7 +145,7 @@ prof-viewer  ─► egui-prof (все фичи), prof-shm, prof-symbols, eframe,
 | `enabled` | да | Выключена — все макросы разворачиваются в `()`/пустой guard, типы остаются (код компилируется) |
 | `macros` | да | реэкспорт `#[profile]` |
 | `tsc` | да | часы через `quanta` (rdtsc с калибровкой) при инвариантном TSC, иначе `Instant` |
-| `callstack` | нет | захват стеков через крейт `backtrace` (безопасный API) — план |
+| `callstack` | нет | стеки вызовов зон (колсайты со стеком: `profile_scope!("…", callstack)`, `#[profile(callstack)]`, `set_callsite_stack`), сообщений от уровня и ожиданий блокировок — по `CallstackConfig` (фаза 5b). Захват — крейт-лист `prof-stack` (весь `unsafe` там; таблица стеков процесса общая с `prof-alloc`), prof-core остаётся `forbid(unsafe_code)`. Без фичи колсайт со «стеком» стоит как обычный. Не через крейт `backtrace` (план до фазы 6): своя раскрутка уже была в `prof-alloc` и в 10 раз быстрее |
 | `compress` | да | `lz4_flex` (режим safe) для файлов (shm-блоки — Фаза 4) |
 | `serde` | нет | serde для `Budgets`, `Insight`, отчётов |
 | `fast` | нет | быстрый фронтенд записи `prof-fast` |
@@ -246,7 +249,10 @@ header_len: u32 LE, затем header_len байт TLV-полей:
 
 Пустые строки не пишутся. Зарезервированы (не пишутся в v1.0):
 `timer_resolution_ns` (25), `capture_opts.flags` (32),
-`capture_opts.callstack_depth` (33).
+`capture_opts.callstack_depth` (33). Стеки (фаза 5b) заголовок не
+трогают: глубина — свойство каждого стека (`DefCallstack.count`), а
+настройки стеков меняются на ходу (`CallstackConfig`), поэтому тег 33 так
+и не пишется.
 
 ### 3.3 Кадры и блок
 
@@ -291,7 +297,7 @@ header_len: u32 LE, затем header_len байт TLV-полей:
 |---|---|---|
 | 0x01 | `ZoneBegin` | dt, callsite |
 | 0x02 | `ZoneEnd` | dt, [flags varint: бит 0 — «незавершена»: конец синтезирован (забытый гард, `mem::forget`)] |
-| 0x03 | `ZoneBeginEx` | dt, callsite, flags varint (бит 0 text, 1 value, 2 color, 3 callstack), [text: str], [value], [color u32], [callstack_id varint] — поля в порядке битов, только отмеченные |
+| 0x03 | `ZoneBeginEx` | dt, callsite, flags varint (бит 0 text, 1 value, 2 color, 3 callstack), [text: str], [value], [color u32], [callstack_id varint] — поля в порядке битов, только отмеченные. Бит 3 пишется с фазы 5b (без смены minor: поле — последнее, читатель 1.2 разбирает флаги по битам и лишнее пропускает — проверено читателем фазы 6 на образце `v1_2_callstacks`) |
 | 0x04 | `ZoneText` | text: str — дописывается к тексту самой внутренней открытой зоны через `\n` |
 | 0x05 | `ZoneValue` | value — к самой внутренней открытой зоне (заменяет) |
 | 0x06 | `ZoneColor` | color u32 — к самой внутренней открытой зоне (перекрывает цвет колсайта) |
@@ -300,8 +306,8 @@ header_len: u32 LE, затем header_len байт TLV-полей:
 | 0x0A | `FrameEnd` | dt, frame_set — конец кадра (начало без конца закрывается следующим началом) |
 | 0x0B | `FrameImage` | резерв |
 | 0x10 | `Plot` | dt, plot_id, f64 LE, [flags varint: бит 0 — значение есть **прирост** монотонного счётчика; накопление считает анализ] |
-| 0x11 | `Message` | dt, level u8 (0 trace … 4 error), color u32, text: str, [callstack_id varint, 0 — нет], [callsite varint] |
-| 0x18 | `LockWait` | dt, lock callsite, instance varint — ждёт (только при конкуренции; minor 1) |
+| 0x11 | `Message` | dt, level u8 (0 trace … 4 error), color u32, text: str, [callstack_id varint, 0 — нет; ненулевой — с фазы 5b], [callsite varint] |
+| 0x18 | `LockWait` | dt, lock callsite, instance varint, [callstack_id varint — стек места ожидания, 0 или нет поля — без стека (фаза 5b, без смены minor)] — ждёт (только при конкуренции; minor 1) |
 | 0x19 | `LockObtain` | dt, lock callsite, instance varint, [flags varint: бит 0 — разделяемо; нет поля — исключительно] |
 | 0x1A | `LockRelease` | dt, lock callsite, instance varint, [flags varint: бит 0 — «конец потерян»: удержание закрыто последним известным моментом потока (потеря событий, выход потока, не отпустившего блокировку), `LockHold::lost_end`; пишет только сохранение истории `.prof`, производитель — никогда; нет поля — настоящее отпускание. Добавлено в рамках minor 1: необязательное поле в конце payload, читатель без его поддержки видит обычное «отпущена» в тот же момент] |
 | 0x1B | `LockMark` | dt, lock callsite, instance varint, site callsite — место захвата (при конкуренции) |
@@ -325,7 +331,7 @@ zigzag varint, 1 — u64 varint, 2 — f64 LE.
 | 0x45 | `DefPlot` | id (колсайт графика), format u8 (0 number, 1 memory, 2 percent, 3 duration), style u8 (0 line, 1 step, 2 fill), color u32, [value_type u8: 0 f64, 1 целые] |
 | 0x46, 0x47 | `DefLock`, `DefPool` | резерв (блокировки и пулы — колсайты с ролью 4 / 6) |
 | 0x48 | `DefModule` | id, base u64 LE, size varint, path: str — модуль образа процесса `[base, base + size)` (minor 2) |
-| 0x49 | `DefCallstack` | id, count varint, count × адрес varint — адреса возврата от места события наружу, абсолютные (модуль — по `DefModule`, показ «модуль+смещение»; символизация — вьюер, фаза 5b) (minor 2) |
+| 0x49 | `DefCallstack` | id, count varint, count × адрес varint — адреса возврата от места события наружу, абсолютные (модуль — по `DefModule`, показ «модуль+смещение»; символизация — вьюер, фаза 5b) (minor 2). Один журнал на процесс: id общие у выделений, зон, сообщений и ожиданий блокировок (таблица `prof-stack`); первый адрес — возврат в функцию события (место макроса, `lock`, вызвавший `alloc`) |
 | 0x4A, 0x4B, 0x4D | `DefSymbol`, `DefParam`, `DefGpuContext` | резерв |
 | 0x4C | `AppInfo` | text: str |
 
@@ -436,6 +442,33 @@ word1 = tick: u64
 продюсер пишет сырую запись `GAP` (число потерь, тик первой, открытая
 глубина) — коллектор перекодирует её в `Gap`, а счётчик — в
 `dropped_before` блока. Потерянный конец зоны закрывает `Gap.open_depth`.
+
+**Стеки вызовов (фаза 5b, фича `callstack`) — не на горячем пути.**
+Запрос стека колсайта живёт в том же слове таблицы колсайтов, что и его
+состояние §4.6 (`control::hot_word`: младшие 16 бит — вкл / выкл /
+выборка, биты 16–23 — стек: 0 — без стека, `0xFF` — глубина профайлера,
+иначе глубина). Горячий путь по-прежнему — одна загрузка слова и
+сравнение с нулём; колсайт без стека пишется тем же кодом, что до фазы
+5b (замер — §14 «Фаза 5b — ход»). Ненулевое слово уводит зону в холодную
+функцию (`begin_controlled` / `begin_arg_controlled`, на быстром пути —
+`fast_open_controlled`): место вызова зовёт её **напрямую** (обёртки
+`__private::scope*`, `Profiler::begin`, `begin_arg`, `zone_id`, `zone`,
+`message*`, `Mutex::lock` / `RwLock::read` / `write` и `acquire`
+встраиваются всегда), и она захватывает стек прямо из себя, пропуская
+два кадра (`callstack::capture_caller`) — первый адрес стека указывает
+в функцию с макросом в любой сборке (тесты `tests/callstack.rs` — debug
+и release с fat LTO, безопасный и быстрый путь). Захват —
+`prof_stack::capture` (своя раскрутка x86-64 с кэшем рецептов), затем
+дедупликация `StackTable::intern` (без выделений и блокировок) → id; зона
+пишется сырой записью `BEGIN_STACK` (`aux` — глубина, `id` — колсайт,
+слова: тик, id стека, `[длина, текст]`) той же полосой (`prof-fast` —
+через `LaneRef::write`), коллектор перекодирует её в `ZoneBeginEx` с
+флагом `callstack`. Сообщение — id стека в старшей половине слова цвета
+`MESSAGE`, ожидание блокировки — в старшей половине слова экземпляра
+`LOCK` вида «ждёт». Определения — журнал таблицы стеков процесса
+(`prof_stack::definitions` через `DefSource` prof-core): `DefModule`
+раньше `DefCallstack`, в системном блоке слива и в преамбуле, как у
+памяти.
 
 ### 4.2 Коллектор
 
@@ -1514,7 +1547,10 @@ CONTROL (вкл/выкл callsite, min_zone_ns), live-параметры, дет
 > **5a (блокировки) — готово** (25.09.2026): `sync::{Mutex, RwLock, Condvar}`
 > поверх `std` (`parking_lot` — не делалось), записи, анализ §5.5, вид
 > Locks, правила `lock.*`. **5b** (стеки, `prof-symbols`, Callstack/Source)
-> — впереди.
+> — идёт: этап B (стеки зон, сообщений и ожиданий блокировок, фича
+> `callstack`, крейт `prof-stack`) — готово (26.09.2026, §14 «Фаза 5b —
+> ход, этап B»); символизация — этап A (ниже); вид Callstack/Source и
+> горячие стеки в UI — этап C.
 
 > **5b, этап A (символизация) — готово** (26.09.2026): `prof-symbols`
 > (PDB через `pdb-addr2line`, DWARF через `addr2line`, экспорт PE), `prof
@@ -2834,3 +2870,160 @@ strip).
 адреса одного модуля не параллелятся). Имена типов Rust из PDB — в форме
 MSVC (`impl$4`, `closure$0`, `enum2$<…>`), как в отладчиках Windows.
 Сжатые `name.pd_` с symbol server не поддерживаются. Столбцов в PDB нет.
+
+### Фаза 5b — ход, этап B: стеки зон, сообщений и ожиданий блокировок (26.09.2026)
+
+Ветка `feat/prof-symbols` (useful-lib; egui-custom-mods — без правок, API
+совместим). Нормативно — §2 (фича `callstack`, крейт `prof-stack`), §3.4
+(`ZoneBeginEx` бит 3, `Message`, `LockWait`), §4.1 («Стеки вызовов»),
+`prof-shm/PROTOCOL.md` §3.6, §13.
+
+**Архитектура.**
+
+- **`prof-stack`** (новый крейт-лист, `unsafe` — как `prof-fast`):
+  перенесены из `prof-alloc` своя раскрутка x86-64 с кэшем рецептов
+  (`unwind.rs`), таблица стеков без блокировок и журнал модулей
+  (`table.rs`), вызовы ОС (`sys.rs`, ntdll напрямую). Таблица одна на
+  процесс: `prof-alloc` и prof-core пишут в неё, один стек — один id, одно
+  `DefCallstack`. В `prof-alloc` осталась калибровка пропуска кадров
+  аллокатора и имя потока ОС.
+- **prof-core, фича `callstack`** (→ `prof-stack`; крейт остаётся
+  `forbid(unsafe_code)`): модуль `callstack` (журнал — `DefSource`,
+  регистрируется при первом захвате на «тихом» участке; захват
+  `capture` / внутренний `capture_caller`).
+- **Гранулярность.** Колсайт: макрос (`profile_scope!("…", callstack)`,
+  `callstack = N`, `profile_function!(callstack)`), атрибут
+  (`#[profile(callstack)]`, `callstack = N`, и на `async fn`), во время
+  работы — `set_callsite_stack(id, CallsiteStack)` и правила по маске
+  имени `set_callsite_stack_by_name` (API и правила перекрывают
+  объявление макроса). Сообщения — от уровня `CallstackConfig::messages`,
+  ожидания блокировок `sync` — `CallstackConfig::lock_waits`. Общий
+  выключатель и глубина по умолчанию (12, до 62) — `CallstackConfig`
+  (`ProfilerConfig::callstacks`, `Profiler::set_callstacks` на ходу).
+  По умолчанию стеков нет: фича выключена, колсайтов со стеком нет,
+  сообщения и ожидания — выключены.
+- **Горячий путь.** Слово таблицы колсайтов стало `u32` (биты 16–23 —
+  стек, §4.1): колсайт без стека — прежняя одна загрузка и сравнение с
+  нулём; запрос стека — холодная ветка. Без фичи (или на цели без
+  стеков) запрос стека не запоминается вовсе.
+- **Первый кадр.** Обёртки от места вызова до холодной функции —
+  `#[inline(always)]`, холодная функция захватывает стек сама с пропуском
+  двух кадров: кадр 0 — функция с макросом, в debug и в release (fat LTO),
+  безопасным и быстрым путём. Тело зоны с текстом (`begin_arg_sampled`) —
+  отдельной функцией `#[inline(never)]`: встроенное в место вызова (как
+  потребовала бы вся цепочка `inline(always)`), оно давало +8–10 нс.
+- **Приём.** Стек зоны — поле разреженной приписки `ZoneExtra` (как
+  текст, число, цвет): зона остаётся 32 байта, снимок `O(1)`, удержание и
+  уплотнение — как у приписок, `memory()` учитывает. Сообщение и
+  ожидание — поле `callstack` (`MessageEvent`, `LockWaitSpan`, у идущего
+  ожидания — тоже). Сохранение `.prof` пишет все три.
+
+**Публичное API (для этапа C).**
+
+```text
+// prof_core (фича callstack; без неё типы есть, стеков нет)
+pub struct CallstackConfig { pub enabled: bool, pub depth: u8, pub messages: Option<Level>, pub lock_waits: bool }
+  CallstackConfig::DEFAULT  // enabled, depth 12, messages None, lock_waits false; clamped_depth()
+ProfilerConfig::callstacks; ProfilerBuilder::callstacks(CallstackConfig)
+Profiler::callstacks(&self) -> CallstackConfig; Profiler::set_callstacks(&self, CallstackConfig)
+pub enum CallsiteStack { Off, Default, Depth(u8) }   // to_raw/from_raw/depth(u32)
+set_callsite_stack(LocationId, CallsiteStack); set_callsite_stack_by_name(&str, CallsiteStack) -> usize
+callsite_stack(LocationId) -> CallsiteStack; control::callsite_stacks() -> Vec<(LocationId, CallsiteStack)>
+profile_scope!("n", callstack) / profile_scope!("n", callstack = N) / profile_scope!("n", category = …, color = …, callstack)
+profile_function!(callstack [= N]); #[profile(callstack [= N])]
+callstack::{capture(depth) -> CallstackId, register_definitions() -> bool, supported() -> bool,
+            function_start(u64) -> Option<u64>, stats() -> StackStats, FEATURE, MAX_DEPTH (62), DEFAULT_DEPTH (12)}
+// чтение
+Capture::zone_callstack(&self, ZoneRef) -> Option<CallstackId>
+Lane::zone_callstack(&self, &Zone) -> Option<CallstackId>
+MessageEvent::callstack: CallstackId; LockWaitSpan::callstack: CallstackId   // NONE — без стека
+Capture::callstack(&self, CallstackId) -> Option<&[u64]>; Capture::module_of(&self, u64) -> Option<(&Module, u64)>
+// горячие стеки
+analysis::zone_stacks(&Capture, LocationId, TimeRange) -> HotStacks
+analysis::message_stacks(&Capture, TimeRange, min_level: Level, callsite: Option<LocationId>) -> HotStacks
+analysis::lock_wait_stacks(&Capture, Option<LockKey>, TimeRange) -> HotStacks
+HotStacks { rows: Vec<HotStack>, total: u64, without_stack: u64, total_ns: u64 }; coverage() -> f64
+HotStack { stack: CallstackId, count: u64, total_ns: u64, max_ns: u64, threads: u32 }  // по убыванию total_ns, count
+// формат
+BlockWriter::zone_begin_stacked(tick, callsite, text, value, color, callstack: u32)
+BlockWriter::message_stacked(tick, level, color, callsite, text, callstack: u32)
+BlockWriter::lock_wait(tick, lock, instance, callstack: u32)
+Record::ZoneBegin { .., callstack: u32 }; Record::LockWait { .., callstack: u32 }
+```
+
+Символы кадров — `prof-symbols` (этап A): те же `DefModule` /
+`DefCallstack`, `CaptureSymbols` / `ServiceNames` / `resolve_callstack`
+(тест `prof-symbols/tests/zone_stacks.rs`: стек зоны и сообщения → имя,
+файл и строка функции с макросом, и в `--profile release-pdb`).
+
+**Формат.** `FORMAT_MINOR` остаётся 2 (обоснование — `format.rs`
+`FORMAT_MINOR`, PROTOCOL §13): новые поля необязательные и последние.
+Проверено настоящим читателем фазы 6 (`31c735e`, отдельный worktree): он
+читает образец `tests/golden/v1_2_callstacks.prof` без испорченных
+записей — те же зоны, тексты, числа, цвета, сообщения, ожидания и
+времена (стеки для него — лишние байты). Сырая запись кольца —
+`raw::BEGIN_STACK` (18); id стека сообщения и ожидания — старшие 32 бита
+слов цвета / экземпляра.
+
+**Замеры** (release, i7-11700, Windows 11; машина **сильно нагружена**
+параллельными сборками — пара зон мерилась 14–29 нс против 11–13 нс в
+тихом режиме; поэтому база и новая сборка — **чередованием** в одних
+условиях, медиана медиан по раундам, `prof-core/benches/scope.rs`,
+`--threads 1`):
+
+| Замер | База (`31c735e`) | Новая (без фичи) | Новая, фича `callstack` |
+|---|---|---|---|
+| пара зон, `fast` (8 раундов) | 17,9 нс | 18,0 нс | 23,9 нс* |
+| пара зон, безопасный путь | 25,6 нс | 25,5 нс | 38,9 нс* |
+| зона с текстом, `fast` / безопасный | 54,9 / 46,1 нс | 58,3 / 48,7 нс | — |
+| зона с аргументом, `fast` / безопасный | 58,3 / 51,1 нс | 61,5 / 53,9 нс | — |
+| зона со стеком 12 кадров, `fast` / безопасный | — | — | 211 / 220 нс (медиана «быстрейших»), 230 / 243 нс (медиана) |
+| зона со стеком 32 кадров, `fast` / безопасный | — | — | 409 / 430 нс |
+| сообщение без стека (`Info`), `fast` / безопасный | — | — | 79 / 61 нс |
+| сообщение со стеком 12 (`Warn`), `fast` / безопасный | — | — | 275 / 249 нс |
+| захват 12 / 32 кадров: своя раскрутка (`prof-stack/benches/capture.rs`) | — | 88 / 236 нс | — |
+| то же через ОС (`RtlCaptureStackBackTrace`) | — | 846 нс / 2,9 мкс | — |
+| захват 12 кадров + дедупликация | — | ≈ 100 нс | — |
+
+\* Отдельная серия, в худший момент нагрузки (без базы рядом) — к
+базе не сравнима; горячий код пары зон с фичей и без неё один и тот же
+(фича меняет только холодные ветки).
+
+Пара зон без стека — не хуже базы (разница в пределах шума, < 1 %). Зона
+с текстом / аргументом — +2–3 нс (≈ 5 %) при шуме того же порядка: цена
+лишнего перехода к `begin_arg_sampled` (цепочка до холодной функции
+должна встраиваться). Порог фазы 6 «≤ 300 нс со стеком 12» зоны
+выполнен и под нагрузкой; из ≈ 210 нс зоны со стеком ≈ 100 нс — захват и
+поиск, ≈ 24 нс — пара зон, остальное — холодная ветка и 14 кадров
+раскрутки (2 кадра профайлера пропускаются после захвата).
+
+**Тесты.** `prof-core/tests/callstack.rs` (10: первый кадр — функция с
+макросом по маркеру той же функции, `fn as usize`, модулю и смещению —
+для `profile_scope!`, `zone_id` неустановленного профайлера, зоны с
+текстом по правилу имени, атрибута, сообщения, ожидания `Mutex::lock`;
+глубины 3 / 30 / предел 62; дедупликация и горячие стеки; выключенные
+стеки — ноль захватов и ни одной зоны со стеком; сохранение и загрузка)
+— в debug и release, с `fast` и без. Golden `v1_2_callstacks` + эмуляция
+разбора читателя до 5b (`pre_callstack_reader_skips_stack_fields`).
+`prof-alloc/tests/shared_stacks.rs` — один id у `prof_alloc::callstack` и
+`prof_core::callstack::capture` из одного места, стек зоны и её выделения
+в одной истории, модули общие. `prof-shm/tests/callstacks.rs` — стеки
+зон (заведённые до подключения вьюера и после) и сообщения доходят и
+разрешаются у вьюера. `prof-symbols/tests/zone_stacks.rs` — символы.
+Модульные: слово колсайта (состояние и стек не затирают друг друга, в
+том числе в холодной карте id ≥ 65 536). loom — таблица стеков
+(`prof-stack`, ≈ 93 с), модели prof-core и prof-fast; miri — таблица
+стеков и `control`. Попутно исправлен флак модульных тестов `mem` (общее
+на процесс поколение таблицы блоков, ≈ 1 из 5 прогонов и до этапа B).
+
+**Ограничения.**
+
+- Выборка у колсайта со стеком решается после захвата (стек платят и
+  непопавшие зоны).
+- Зона `tracing`-адаптера (`begin_detached`) — первый кадр в адаптере
+  (слоях `tracing`), а не в коде приложения.
+- Если место вызова само встроено в свою вызывающую функцию, первый кадр
+  — в неё (как у любого профайлера); хвостовой вызов холодной функции
+  (функция только возвращает гард) теряет кадр места вызова.
+- Стеки — только Windows x86-64 (своя раскрутка) и AArch64 (ОС).
+
