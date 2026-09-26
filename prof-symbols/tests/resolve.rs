@@ -204,7 +204,7 @@ fn return_address_in_outer_resolves_with_inline_chain() {
         &mut s,
         LabelStyle {
             inline: InlineLabel::Physical,
-            full_paths: false,
+            ..LabelStyle::default()
         },
     );
     assert!(

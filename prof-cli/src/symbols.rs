@@ -59,7 +59,7 @@ impl<'a> Names<'a> {
         match sym {
             Some(s) => Self::Symbols(CaptureSymbols::new(c, s).style(LabelStyle {
                 inline: InlineLabel::Physical,
-                full_paths: false,
+                ..LabelStyle::default()
             })),
             None => Self::Plain,
         }

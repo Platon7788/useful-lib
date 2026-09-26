@@ -144,12 +144,34 @@ pub enum InlineLabel {
 }
 
 /// Стиль подписи кадра.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LabelStyle {
     /// Встроенные функции.
     pub inline: InlineLabel,
     /// Полный путь файла исходника (иначе — имя файла).
     pub full_paths: bool,
+    /// Прятать ведущие служебные встроенные кадры (код профайлера,
+    /// встроенный в функцию программы: зона, захват стека, аллокатор —
+    /// [`crate::is_internal_function`]). По умолчанию `true`. Целые
+    /// служебные физические кадры срезает [`crate::trim_internal`]. Кадр
+    /// не меняется — только подпись.
+    pub hide_internal: bool,
+}
+
+impl LabelStyle {
+    /// Стиль по умолчанию (для `const`): цепочка встроенных, имена
+    /// файлов, служебные кадры спрятаны.
+    pub const DEFAULT: Self = Self {
+        inline: InlineLabel::Chain,
+        full_paths: false,
+        hide_internal: true,
+    };
+}
+
+impl Default for LabelStyle {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 impl Frame {
@@ -228,14 +250,21 @@ impl Frame {
                 }
             }
         };
+        // Ведущие служебные встроенные (от самой внутренней) — прочь.
+        let skip = if style.hide_internal {
+            crate::internal::internal_inline_prefix(self)
+        } else {
+            0
+        };
+        let inlined = &self.inlined[skip..];
         match style.inline {
             InlineLabel::Physical => physical(out),
-            InlineLabel::Innermost => match self.inlined.first() {
+            InlineLabel::Innermost => match inlined.first() {
                 Some(i) => write_one(out, &i.function, i.file.as_deref(), i.line, i.column, style),
                 None => physical(out),
             },
             InlineLabel::Chain => {
-                for i in &self.inlined {
+                for i in inlined {
                     write_one(out, &i.function, i.file.as_deref(), i.line, i.column, style);
                     out.push_str(" ← ");
                 }
@@ -322,13 +351,35 @@ mod tests {
                 &mut s,
                 LabelStyle {
                     inline,
-                    full_paths: false,
+                    ..LabelStyle::default()
                 },
             );
             assert_eq!(s, want);
         }
         assert_eq!(f.innermost().2, Some(254));
         assert_eq!(f.depth(), 2);
+
+        // Служебные встроенные (зона профайлера) прячутся по умолчанию.
+        let zone = InlineFrame {
+            function: "prof_core::callstack::capture".into(),
+            file: Some("/src/prof-core/src/callstack.rs".into()),
+            line: Some(7),
+            column: None,
+        };
+        let f = frame(vec![zone], Precision::Lines, true);
+        assert_eq!(&*f.label(), "app::outer (main.rs:42)");
+        let mut s = String::new();
+        f.write_label(
+            &mut s,
+            LabelStyle {
+                hide_internal: false,
+                ..LabelStyle::default()
+            },
+        );
+        assert_eq!(
+            s,
+            "prof_core::callstack::capture (callstack.rs:7) ← app::outer (main.rs:42)"
+        );
 
         let f = frame(Vec::new(), Precision::Function, false);
         assert_eq!(&*f.label(), "app::outer+0x10");

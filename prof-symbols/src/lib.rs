@@ -8,6 +8,7 @@ mod config;
 mod demangle;
 mod error;
 mod frame;
+mod internal;
 mod locate;
 mod names;
 #[cfg(feature = "symbol-server")]
@@ -21,6 +22,7 @@ pub use config::{DEFAULT_CACHE_BYTES, SymbolConfig};
 pub use demangle::demangle;
 pub use error::{ErrorKind, SymbolError};
 pub use frame::{Frame, InlineFrame, InlineLabel, LabelStyle, ModuleInfo, Precision, file_name};
+pub use internal::{internal_inline_prefix, is_internal_function, trim_internal};
 pub use names::{
     CaptureSymbols, ServiceNames, StackEntry, capture_modules, preload_capture, resolve_callstack,
 };

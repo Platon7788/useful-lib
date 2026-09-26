@@ -55,10 +55,7 @@ impl<'a> CaptureSymbols<'a> {
         Self {
             modules,
             symbolizer,
-            style: LabelStyle {
-                inline: crate::frame::InlineLabel::Chain,
-                full_paths: false,
-            },
+            style: LabelStyle::DEFAULT,
         }
     }
 
@@ -111,10 +108,7 @@ impl<'a> ServiceNames<'a> {
             modules,
             service,
             priority: Priority::Visible,
-            style: LabelStyle {
-                inline: crate::frame::InlineLabel::Chain,
-                full_paths: false,
-            },
+            style: LabelStyle::DEFAULT,
         }
     }
 
