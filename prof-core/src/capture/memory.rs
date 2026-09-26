@@ -1436,8 +1436,12 @@ impl MemTrack {
         self.gap_until = Some(self.gap_until.map_or(time_ns, |t| t.max(time_ns)));
     }
 
-    /// Модуль (`DefModule`).
+    /// Модуль (`DefModule`). `id = 0` — «нет модуля», такое определение
+    /// мусорное и отбрасывается (PROTOCOL §3.5).
     pub(super) fn define_module(&mut self, id: u32, base: u64, size: u64, path: &str) {
+        if id == 0 {
+            return;
+        }
         if self
             .modules
             .iter()
@@ -1459,15 +1463,16 @@ impl MemTrack {
         );
     }
 
-    /// Стек (`DefCallstack`). Защита от мусора: id не дальше 2^20 от уже
-    /// известных.
+    /// Стек (`DefCallstack`). Защита от мусора: `id` в `1..=MAX_CALLSTACK_ID`
+    /// (абсолютный потолок, тот же, что у записи — PROTOCOL §3.5); `0` —
+    /// «нет стека».
     pub(super) fn define_callstack(&mut self, id: u32, frames: impl Iterator<Item = u64>) {
+        if id == 0 || id > crate::mem::MAX_CALLSTACK_ID {
+            return;
+        }
         let Some(i) = id.checked_sub(1).and_then(|i| usize::try_from(i).ok()) else {
             return;
         };
-        if i >= self.stacks.len() + (1 << 20) {
-            return;
-        }
         let frames: Arc<[u64]> = frames.collect();
         if i < self.stacks.len() {
             if self.stacks.get(i).is_some_and(|s| s.is_empty())
@@ -2052,6 +2057,22 @@ impl MemTrack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn garbage_definition_ids_are_rejected() {
+        let mut m = MemTrack::default();
+        // Модуль с id 0 — «нет модуля».
+        m.define_module(0, 0x1000, 0x100, "bad.dll");
+        assert!(m.modules().is_empty());
+        m.define_module(1, 0x1000, 0x100, "good.dll");
+        assert_eq!(m.modules().len(), 1);
+        // Стек: 0 и выше абсолютного потолка — мусор; граница — принимается.
+        m.define_callstack(0, [0xAAu64].into_iter());
+        m.define_callstack(crate::mem::MAX_CALLSTACK_ID + 1, [0xBBu64].into_iter());
+        assert!(m.callstack(crate::mem::MAX_CALLSTACK_ID + 1).is_none());
+        m.define_callstack(3, [0xCCu64, 0xDD].into_iter());
+        assert_eq!(m.callstack(3), Some(&[0xCC, 0xDD][..]));
+    }
 
     fn alloc(ptr: u64, size: u64) -> AllocRecord {
         AllocRecord {
