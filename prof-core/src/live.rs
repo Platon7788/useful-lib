@@ -950,8 +950,9 @@ impl LiveCollector {
             // Под `work` (порядок блокировок — как у приёма): источник
             // больше ничего не отдаёт.
             *lock(&self.attachment) = None;
-            w.resync.detach(&mut w.capture);
-            true
+            // Событие — только если история изменилась (закрыты открытые
+            // зоны): само отсоединение UI не будит.
+            w.resync.detach(&mut w.capture)
         });
         true
     }
