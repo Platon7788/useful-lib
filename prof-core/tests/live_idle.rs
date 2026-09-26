@@ -523,3 +523,121 @@ fn sync_collector_reports_new_data_by_event() {
     assert_eq!(c.capture().open_zones().count(), 0);
     c.set_on_data(None);
 }
+
+// ── Отсоединение живой истории (`LiveCollector::detach`) ────────────────
+
+/// Зона на отдельном потоке (закрыта, поток завершён).
+fn zone_on_worker(p: &Profiler, name: &'static str) {
+    let p = p.clone();
+    std::thread::spawn(move || {
+        static SLOT: LocationSlot = LocationSlot::new();
+        drop(p.zone(&SLOT, at(name)));
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn detached_history_of_an_on_demand_profiler_stops_recording_and_sleeps() {
+    let _serial = serial();
+    // Как VectRE с `prof-shm`: запись запрошена всегда, пишется, пока
+    // есть синк.
+    let p = Profiler::builder().enabled(true).on_demand(true).build();
+    assert!(!p.is_enabled(), "без синков не пишет");
+    let live = LiveCollector::new(p.clone()).unwrap();
+    assert!(p.is_enabled(), "синк истории включил запись");
+    let changes = Arc::new(AtomicU64::new(0));
+    {
+        let changes = Arc::clone(&changes);
+        live.set_on_change(Some(Arc::new(move || {
+            changes.fetch_add(1, Ordering::Relaxed);
+        })));
+    }
+    zone_on_worker(&p, "detach.before");
+    wait_for("зона принята", || live.read().zone_count() == 1);
+
+    assert!(live.detach());
+    assert!(!p.is_enabled(), "история скрыта — запись выключена");
+    let stats = live.stats();
+    let seen = changes.load(Ordering::Relaxed);
+    zone_on_worker(&p, "detach.hidden");
+    std::thread::sleep(Duration::from_millis(200));
+    let after = live.stats();
+    assert_eq!(after.syncs, stats.syncs, "поток приёма не просыпается");
+    assert_eq!(after.publishes, stats.publishes, "публикаций нет");
+    assert_eq!(
+        changes.load(Ordering::Relaxed),
+        seen,
+        "on_change не зовётся"
+    );
+    assert_eq!(live.read().zone_count(), 1, "история сохранена");
+
+    assert!(live.attach());
+    assert!(p.is_enabled(), "подключена — запись снова идёт");
+    zone_on_worker(&p, "detach.after");
+    wait_for("приём продолжился", || {
+        live.read().zone_count() == 2
+    });
+    let c = live.read();
+    assert_eq!(c.integrity().lost_blocks, 0);
+    assert_eq!(c.open_zones().count(), 0);
+    live.set_on_change(None);
+}
+
+#[test]
+fn detached_history_does_not_wake_while_another_sink_records() {
+    let _serial = serial();
+    let p = Profiler::builder().enabled(true).on_demand(true).build();
+    // Другой синк (как `prof-shm`): запись идёт и без истории.
+    let (sink, rx) = prof_core::ChannelSink::new();
+    let _ = p.add_sink(Box::new(sink));
+    let live = LiveCollector::new(p.clone()).unwrap();
+    static SLOT: LocationSlot = LocationSlot::new();
+    let open = p.zone(&SLOT, at("detach.shared.open"));
+    wait_for("открытая зона принята", || {
+        live.read().open_zones().count() == 1
+    });
+
+    assert!(live.detach());
+    assert!(p.is_enabled(), "другой синк держит запись");
+    assert_eq!(
+        live.read().open_zones().count(),
+        0,
+        "закрыта при отсоединении"
+    );
+    let stats = live.stats();
+    drop(open);
+    zone_on_worker(&p, "detach.shared.hidden");
+    // Другой синк данные получил — значит, коллектор их слил.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got = false;
+    while !got {
+        let s = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("другой синк получает данные");
+        got = has_thread_blocks(&s);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let after = live.stats();
+    assert_eq!(after.syncs, stats.syncs, "история не просыпается");
+    assert_eq!(after.publishes, stats.publishes);
+    assert_eq!(live.read().zone_count(), 1);
+
+    assert!(live.attach());
+    zone_on_worker(&p, "detach.shared.after");
+    // И поток, писавший за разрывом (номера его блоков ушли вперёд).
+    drop(p.zone(&SLOT, at("detach.shared.open")));
+    wait_for("приём продолжился", || {
+        live.read().zone_count() == 3
+    });
+    let c = live.read();
+    let i = c.integrity();
+    assert_eq!(i.lost_blocks, 0, "разрыв — не потеря");
+    assert_eq!(i.unmatched_ends, 0, "конец зоны за разрывом не пришёл");
+    assert!(
+        c.annotations()
+            .iter()
+            .any(|a| a.text == LiveCollector::DETACHED_ANNOTATION),
+        "отметка «отсоединено»"
+    );
+}

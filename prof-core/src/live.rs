@@ -43,19 +43,21 @@
 //! assert_eq!(live.read().zone_count(), 1);
 //! ```
 
+use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::capture::{Capture, Retention};
+use crate::capture::{Annotation, Capture, Retention};
 use crate::collector::{
     Backlog, CollectorStats, Signal, attach_backlog, detach_backlog, lock, take_backlog,
 };
+use crate::format::{BlockReader, BlockWriter, StreamInfo};
 use crate::profiler::Profiler;
 use crate::sink::SinkId;
-use crate::snapshot::Snapshot;
+use crate::snapshot::{Snapshot, WireBlock};
 
 /// Источник данных живой истории. Методы зовутся из потока приёма (и из
 /// [`LiveCapture::flush`]) — по одному, под общим мьютексом.
@@ -97,6 +99,141 @@ struct Work {
     significant: bool,
     last_publish: Option<Instant>,
     last_clone: Duration,
+    /// Отсоединение от источника и возвращение
+    /// ([`LiveCollector::detach`] / [`LiveCollector::attach`]).
+    resync: Resync,
+}
+
+/// Цвет отметки «отсоединено» (`0xRRGGBB`).
+const DETACHED_COLOR: u32 = 0x80_80_80;
+
+/// Разрыв «отсоединено»: пропуск осознанный — не потеря блоков, не
+/// висящие открытые зоны, не ложные утечки.
+#[derive(Debug, Default)]
+struct Resync {
+    /// Отсоединена: конец истории в момент отсоединения, нс.
+    detached_at: Option<u64>,
+    /// Подключена снова, данных ещё не было: отметка «отсоединено» и
+    /// перезапуск учёта памяти ждут первого блока потока (его время —
+    /// конец разрыва). Значение — начало разрыва, нс.
+    pending_mark: Option<u64>,
+    /// Потоки истории, чей первый блок после подключения ещё не пришёл:
+    /// их разрыв `seq` — отсоединение, а не потеря транспорта.
+    streams: HashSet<u32>,
+}
+
+/// Пустой блок потока `stream_id` с номером `seq` — повод для
+/// [`Capture::ingest_paused`] закрыть открытые зоны и удержания потока и
+/// ждать следующим блок `seq + 1`.
+fn empty_block(stream_id: u32, seq: u64) -> WireBlock {
+    let mut w = BlockWriter::new();
+    w.begin(Vec::new(), stream_id, seq, 0);
+    let (bytes, meta) = w.finish_with_meta();
+    WireBlock {
+        stream_id,
+        bytes,
+        meta,
+    }
+}
+
+/// Слив из готовых блоков с шапкой `info` (для [`Capture::ingest_paused`]).
+fn crafted(info: Arc<StreamInfo>, blocks: Vec<WireBlock>) -> Snapshot {
+    let mut s = Snapshot::new();
+    s.info = info;
+    s.blocks = blocks;
+    s
+}
+
+impl Resync {
+    /// Отсоединение (всё принятое уже в истории): открытые зоны и
+    /// удержания блокировок закрываются в последний известный момент
+    /// потока — как на паузе, их концы не придут. `true` — история
+    /// изменилась.
+    fn detach(&mut self, capture: &mut Capture) -> bool {
+        self.pending_mark = None;
+        self.streams.clear();
+        let Some(info) = capture.info().cloned() else {
+            // Ничего не принято — и отмечать нечего.
+            self.detached_at = Some(0);
+            return false;
+        };
+        let blocks: Vec<WireBlock> = capture
+            .lanes()
+            .filter(|l| !l.exited)
+            .map(|l| empty_block(l.thread_id, l.next_seq.unwrap_or(1).saturating_sub(1)))
+            .collect();
+        let changed = !blocks.is_empty() && capture.ingest_paused(&crafted(Arc::new(info), blocks));
+        self.detached_at = Some(capture.end_ns());
+        changed
+    }
+
+    /// Возвращение: известные потоки ждут первого блока (их разрыв `seq`
+    /// — отсоединение), отметка — первых данных.
+    fn attach(&mut self, capture: &Capture) {
+        let Some(from) = self.detached_at.take() else {
+            return;
+        };
+        self.streams = capture.lanes().map(|l| l.thread_id).collect();
+        self.pending_mark = (capture.lanes().len() > 0).then_some(from);
+    }
+
+    /// Перед приёмом слива `snapshot`: первым после подключения блокам
+    /// известных потоков — пустой блок с предыдущим номером (история
+    /// ждёт именно их `seq`); с первыми данными — отметка «отсоединено» и
+    /// перезапуск учёта памяти (выделения до разрыва — «судьба
+    /// неизвестна», их освобождения после — «до начала учёта», а не
+    /// утечки и не аномалии). `true` — история изменилась.
+    fn before_ingest(&mut self, capture: &mut Capture, snapshot: &Snapshot) -> bool {
+        if self.streams.is_empty() && self.pending_mark.is_none() {
+            return false;
+        }
+        let mut blocks = Vec::new();
+        let mut first_ns: Option<u64> = None;
+        for b in &snapshot.blocks {
+            if b.stream_id == 0 {
+                continue;
+            }
+            let Ok(reader) = BlockReader::new(&b.bytes) else {
+                continue;
+            };
+            let header = reader.header();
+            let t = snapshot.info.ticks_to_ns(header.base_tick);
+            first_ns = Some(first_ns.map_or(t, |f| f.min(t)));
+            if self.streams.remove(&b.stream_id) && header.seq > 0 {
+                blocks.push(empty_block(b.stream_id, header.seq - 1));
+            }
+        }
+        let mut changed = false;
+        if let (Some(from), Some(to)) = (self.pending_mark, first_ns) {
+            self.pending_mark = None;
+            if !capture.mem().is_empty() {
+                // Перезапуск учёта сразу после начала разрыва: всё до
+                // него уже принято, всё после — позже.
+                let mut w = BlockWriter::new();
+                w.begin(Vec::new(), 0, 0, 0);
+                w.mem_sample_mark(snapshot.info.ns_to_ticks(from).saturating_add(1), 0);
+                let (bytes, meta) = w.finish_with_meta();
+                blocks.push(WireBlock {
+                    stream_id: 0,
+                    bytes,
+                    meta,
+                });
+            }
+            capture.add_annotation(Annotation {
+                start_ns: from,
+                end_ns: to.max(from),
+                color: Some(DETACHED_COLOR),
+                text: LiveCollector::DETACHED_ANNOTATION.to_owned(),
+                thread_id: 0,
+                user: false,
+            });
+            changed = true;
+        }
+        if !blocks.is_empty() {
+            changed |= capture.ingest_paused(&crafted(Arc::clone(&snapshot.info), blocks));
+        }
+        changed
+    }
 }
 
 struct Shared {
@@ -259,6 +396,20 @@ impl Shared {
         }
     }
 
+    /// Правка изменяемой стороны под блокировкой `work`; `f` вернул
+    /// `true` — изменение значимо (событие), в любом случае накопленное
+    /// публикуется сразу.
+    fn edit(&self, f: impl FnOnce(&mut Work) -> bool) {
+        let mut guard = lock(&self.work);
+        if f(&mut guard) {
+            guard.dirty = true;
+            guard.significant = true;
+        }
+        let (_, published) = self.maybe_publish(&mut guard, true);
+        drop(guard);
+        self.after_publish(published);
+    }
+
     /// Забрать у источника, принять, удержать; опубликовать, если пора.
     /// Возвращает дедлайн отложенной публикации.
     fn pump(&self, flush: bool) -> Option<Duration> {
@@ -277,6 +428,10 @@ impl Shared {
         w.source.take(&mut w.snapshot, &mut taken);
         let bytes = w.snapshot.byte_len() as u64;
         let started = Instant::now();
+        if w.resync.before_ingest(&mut w.capture, &w.snapshot) {
+            w.dirty = true;
+            w.significant = true;
+        }
         let paused = self.paused.load(Ordering::Relaxed);
         if !paused && significant(&w.snapshot, self.ignore.load(Ordering::Relaxed)) {
             w.significant = true;
@@ -353,6 +508,7 @@ impl LiveCapture {
                 significant: false,
                 last_publish: None,
                 last_clone: Duration::ZERO,
+                resync: Resync::default(),
             }),
             published: Mutex::new(Arc::new(Capture::new())),
             stats: Mutex::new(CollectorStats::default()),
@@ -569,37 +725,76 @@ impl Drop for LiveCapture {
     }
 }
 
-/// Источник — бэклог синка профайлера.
+/// Подключение истории к профайлеру: синк и его бэклог.
+#[derive(Debug)]
+struct Attachment {
+    sink: SinkId,
+    backlog: Arc<Mutex<Backlog>>,
+}
+
+/// Подключение, общее для [`LiveCollector`] и его источника (`None` —
+/// отсоединена).
+type AttachSlot = Arc<Mutex<Option<Attachment>>>;
+
+/// Источник — бэклог синка профайлера (отсоединённая история — пустой
+/// источник).
 struct ProfilerSource {
     profiler: Profiler,
-    backlog: Arc<Mutex<Backlog>>,
+    attachment: AttachSlot,
 }
 
 impl LiveSource for ProfilerSource {
     fn take(&mut self, into: &mut Snapshot, stats: &mut CollectorStats) {
-        take_backlog(&self.profiler, &self.backlog, into, stats);
+        let backlog = lock(&self.attachment)
+            .as_ref()
+            .map(|a| Arc::clone(&a.backlog));
+        match backlog {
+            Some(backlog) => take_backlog(&self.profiler, &backlog, into, stats),
+            None => into.clear(),
+        }
     }
 
     fn prepare_flush(&mut self) {
-        self.profiler.drain_now();
+        if lock(&self.attachment).is_some() {
+            self.profiler.drain_now();
+        }
     }
 }
 
 /// Живая история профайлера этого процесса с приёмом в потоке
 /// `prof-ingest` (см. модуль): [`LiveCapture`] с источником — синком
 /// профайлера (бэклог в бюджете, drop-oldest, §4.3).
+///
+/// # Отсоединение
+///
+/// [`LiveCollector::detach`] снимает синк, сохраняя историю: профайлер в
+/// неё больше не пишет (в режиме «по требованию» без других синков —
+/// запись выключается), поток приёма не просыпается, память бэклога
+/// возвращается бюджету. [`LiveCollector::attach`] подключает снова: новый
+/// синк получает преамбулу со всеми определениями (колсайты, потоки,
+/// стеки, появившиеся за разрыв, известны), а разрыв помечается
+/// осознанно — отметка [`LiveCollector::DETACHED_ANNOTATION`] на интервале, без потерь
+/// блоков, без висящих открытых зон и ложных утечек (подробнее —
+/// [`LiveCollector::detach`]).
 #[derive(Debug)]
 pub struct LiveCollector {
     live: LiveCapture,
     profiler: Profiler,
-    sink: SinkId,
-    backlog: Arc<Mutex<Backlog>>,
+    attachment: AttachSlot,
+    /// Сериализует `detach` / `attach`.
+    switch: Mutex<()>,
     /// Поколение арендованного фонового коллектора профайлера (вернуть в
     /// `drop`; `None` — аренды нет).
     leased: Option<u64>,
 }
 
 impl LiveCollector {
+    /// Текст отметки разрыва «отсоединено» ([`crate::Annotation::text`],
+    /// `user: false`, `thread_id: 0`): интервал, пока история была
+    /// отсоединена от профайлера ([`LiveCollector::detach`]). UI узнаёт
+    /// отметку по этому тексту и подписывает её на своём языке.
+    pub const DETACHED_ANNOTATION: &str = "prof:detached";
+
     /// Коллектор с удержанием по умолчанию и потоком приёма. Арендует
     /// фоновый коллектор профайлера (нет его — запускает с интервалом
     /// 1 мс): непустой слив будит приём — ни опроса, ни `update` в UI.
@@ -614,20 +809,23 @@ impl LiveCollector {
         let leased = profiler.lease_collector(Duration::from_millis(1));
         let waker = LiveCapture::waker();
         let (sink, backlog) = attach_backlog(&profiler, Some(Arc::clone(&waker.0)));
+        let attachment: AttachSlot = Arc::new(Mutex::new(Some(Attachment { sink, backlog })));
         let source = ProfilerSource {
             profiler: profiler.clone(),
-            backlog: Arc::clone(&backlog),
+            attachment: Arc::clone(&attachment),
         };
         match LiveCapture::new(Box::new(source), &waker) {
             Ok(live) => Ok(Self {
                 live,
                 profiler,
-                sink,
-                backlog,
+                attachment,
+                switch: Mutex::new(()),
                 leased,
             }),
             Err(e) => {
-                detach_backlog(&profiler, sink, &backlog);
+                if let Some(a) = lock(&attachment).take() {
+                    detach_backlog(&profiler, a.sink, &a.backlog);
+                }
                 if let Some(generation) = leased {
                     profiler.release_collector(generation);
                 }
@@ -679,7 +877,7 @@ impl LiveCollector {
     }
 
     /// Принять и опубликовать всё, что профайлер записал к этому
-    /// моменту, в вызывающем потоке.
+    /// моменту, в вызывающем потоке (отсоединённая история — ничего).
     pub fn flush(&self) {
         self.live.flush();
     }
@@ -716,13 +914,94 @@ impl LiveCollector {
     pub fn stats(&self) -> CollectorStats {
         self.live.stats()
     }
+
+    /// Отсоединить историю от профайлера, сохранив её: снять синк (в
+    /// режиме «по требованию» без других синков запись выключается;
+    /// остальные синки — `prof-shm`, запись в файл — получают данные как
+    /// прежде). Всё записанное до вызова принимается в историю; дальше
+    /// поток приёма не просыпается, обработчик `on_change` не зовётся,
+    /// бэклог не держит память. Чтение ([`LiveCollector::read`]), правки,
+    /// очистка и сохранение отсоединённой истории работают как обычно.
+    ///
+    /// Разрыв осознанный: открытые зоны и удержания блокировок
+    /// закрываются в последний известный момент потока (как на паузе, их
+    /// концы не придут); после [`LiveCollector::attach`] разрыв номеров
+    /// блоков — не потеря транспорта (`Integrity::lost_blocks` не растёт),
+    /// учёт памяти перезапускается (выделения до разрыва — «судьба
+    /// неизвестна», их освобождения после — «до начала учёта»: не утечки
+    /// и не аномалии), а интервал отмечается аннотацией
+    /// [`LiveCollector::DETACHED_ANNOTATION`]. Аренда фонового коллектора сохраняется.
+    ///
+    /// `false` — уже отсоединена.
+    #[allow(clippy::must_use_candidate)]
+    pub fn detach(&self) -> bool {
+        let _quiet = crate::mem::quiet();
+        let _switch = lock(&self.switch);
+        let Some(sink) = lock(&self.attachment).as_ref().map(|a| a.sink) else {
+            return false;
+        };
+        // Записанное к этому моменту — синкам (и этому), затем данных
+        // больше не будет.
+        self.profiler.drain_now();
+        drop(self.profiler.detach_sink(sink));
+        // Хвост бэклога — в историю обычным приёмом (пауза, удержание).
+        let _ = self.live.shared.pump(false);
+        self.live.shared.edit(|w| {
+            // Под `work` (порядок блокировок — как у приёма): источник
+            // больше ничего не отдаёт.
+            *lock(&self.attachment) = None;
+            w.resync.detach(&mut w.capture);
+            true
+        });
+        true
+    }
+
+    /// Подключить историю снова ([`LiveCollector::detach`]): новый синк
+    /// получает преамбулу со всеми определениями, приём продолжается в ту
+    /// же историю. `false` — уже подключена.
+    #[allow(clippy::must_use_candidate)]
+    pub fn attach(&self) -> bool {
+        let _quiet = crate::mem::quiet();
+        let _switch = lock(&self.switch);
+        if lock(&self.attachment).is_some() {
+            return false;
+        }
+        // Разметка — до синка: первые же данные уже различают разрыв.
+        self.live.shared.edit(|w| {
+            w.resync.attach(&w.capture);
+            false
+        });
+        let mut slot = lock(&self.attachment);
+        let (sink, backlog) =
+            attach_backlog(&self.profiler, Some(Arc::clone(&self.live.shared.signal)));
+        *slot = Some(Attachment { sink, backlog });
+        true
+    }
+
+    /// [`LiveCollector::attach`] (`true`) или [`LiveCollector::detach`]
+    /// (`false`); повтор текущего состояния — ничего.
+    pub fn set_attached(&self, attached: bool) {
+        if attached {
+            let _ = self.attach();
+        } else {
+            let _ = self.detach();
+        }
+    }
+
+    /// Подключена к профайлеру (синк на месте).
+    #[must_use]
+    pub fn is_attached(&self) -> bool {
+        lock(&self.attachment).is_some()
+    }
 }
 
 impl Drop for LiveCollector {
     fn drop(&mut self) {
         // Поток приёма останавливается в `LiveCapture::drop` (поле); синк
         // — здесь, до этого, чтобы профайлер не писал в ушедший бэклог.
-        detach_backlog(&self.profiler, self.sink, &self.backlog);
+        if let Some(a) = lock(&self.attachment).take() {
+            detach_backlog(&self.profiler, a.sink, &a.backlog);
+        }
         // Неявно запущенный коллектор без арендаторов больше не нужен:
         // иначе он просыпался бы (при включённой записи) без получателя.
         if let Some(generation) = self.leased {
@@ -1117,5 +1396,171 @@ mod tests {
             assert!(Instant::now() < deadline, "источник не принят");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    fn detached_marks(c: &Capture) -> Vec<(u64, u64)> {
+        c.annotations()
+            .iter()
+            .filter(|a| !a.user && a.text == LiveCollector::DETACHED_ANNOTATION)
+            .map(|a| (a.start_ns, a.end_ns))
+            .collect()
+    }
+
+    #[test]
+    fn detach_keeps_history_and_attach_marks_the_gap() {
+        let p = Profiler::manual();
+        p.set_enabled(true);
+        let live = LiveCollector::new(p.clone()).unwrap();
+        let sinks = p.sink_count();
+        let calls = Arc::new(AtomicU64::new(0));
+        {
+            let calls = Arc::clone(&calls);
+            live.set_on_change(Some(Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+            })));
+        }
+        let (before, during) = (LocationSlot::new(), LocationSlot::new());
+        {
+            let _z = p.zone(&before, at("live.detach.before"));
+            p.advance(10);
+        }
+        // Зона, открытая через разрыв: её конец придёт, когда история
+        // отсоединена.
+        let open = p.zone(&before, at("live.detach.before"));
+        p.advance(10);
+        live.flush();
+        assert_eq!(live.read().zone_count(), 2, "с открытой");
+        assert_eq!(live.read().open_zones().count(), 1);
+
+        assert!(live.detach());
+        assert!(!live.detach(), "повтор — ничего");
+        assert!(!live.is_attached());
+        assert_eq!(p.sink_count(), sinks - 1, "синк снят");
+        let c = live.read();
+        assert_eq!(
+            c.open_zones().count(),
+            0,
+            "открытая зона закрыта в момент отсоединения, не висит"
+        );
+        assert_eq!(c.zone_count(), 2);
+        let (version, syncs) = (live.version(), live.stats().syncs);
+        let seen = calls.load(Ordering::SeqCst);
+
+        drop(open);
+        for _ in 0..5 {
+            // Колсайт впервые виден за разрывом.
+            let _z = p.zone(&during, at("live.detach.during"));
+            p.advance(10);
+        }
+        // Слив за разрывом (у приложения это делает фоновый коллектор):
+        // синков нет — данные ушли мимо истории.
+        p.drain_now();
+        live.flush();
+        assert_eq!(
+            live.version(),
+            version,
+            "отсоединённая история не публикует"
+        );
+        assert_eq!(live.stats().syncs, syncs, "и не принимает");
+        assert_eq!(calls.load(Ordering::SeqCst), seen, "и не зовёт on_change");
+        assert_eq!(live.read().zone_count(), 2, "история сохранена");
+
+        assert!(live.attach());
+        assert!(!live.attach(), "повтор — ничего");
+        assert!(live.is_attached());
+        assert_eq!(p.sink_count(), sinks);
+        {
+            let _z = p.zone(&during, at("live.detach.during"));
+            p.advance(10);
+        }
+        live.flush();
+        let c = live.read();
+        assert_eq!(c.zone_count(), 3, "приём продолжился");
+        assert_eq!(c.open_zones().count(), 0);
+        let i = c.integrity();
+        assert_eq!(i.lost_blocks, 0, "разрыв — не потеря транспорта");
+        assert_eq!(i.unmatched_ends, 0, "конец зоны за разрывом не пришёл");
+        let id = during.get().unwrap();
+        assert_eq!(
+            c.location(id).map(|l| l.name.as_ref()),
+            Some("live.detach.during"),
+            "определение из-за разрыва — из преамбулы нового синка"
+        );
+        let marks = detached_marks(&c);
+        assert_eq!(marks.len(), 1, "одна отметка «отсоединено»");
+        let (from, to) = marks[0];
+        assert!(from <= to && to <= c.end_ns(), "{from}..{to}");
+        assert!(
+            calls.load(Ordering::SeqCst) > seen,
+            "после подключения — события"
+        );
+        live.set_on_change(None);
+    }
+
+    #[test]
+    fn detach_restarts_memory_accounting_without_false_leaks() {
+        let p = Profiler::manual();
+        p.set_enabled(true);
+        let live = LiveCollector::new(p.clone()).unwrap();
+        let alloc = |ptr: u64, size: u64| crate::format::AllocRecord {
+            ptr,
+            size,
+            align: 8,
+            ..crate::format::AllocRecord::default()
+        };
+        assert!(p.record_mem_alloc(&alloc(0x1000, 100)));
+        assert!(p.record_mem_alloc(&alloc(0x3000, 30)));
+        p.advance(10);
+        live.flush();
+        assert_eq!(live.read().mem().live_bytes(), 130);
+
+        assert!(live.detach());
+        // Освобождение за разрывом не записано в историю.
+        assert!(p.record_mem_free(0x1000, 0));
+        p.advance(10);
+        p.drain_now();
+        assert!(live.attach());
+        p.advance(10);
+        assert!(p.record_mem_alloc(&alloc(0x2000, 50)));
+        // Освобождение блока, выделенного до разрыва.
+        assert!(p.record_mem_free(0x3000, 0));
+        p.advance(10);
+        live.flush();
+
+        let c = live.read();
+        let m = c.mem();
+        assert_eq!(m.live_bytes(), 50, "до разрыва — не утечки, после — точно");
+        let stale = m.live().filter(|a| m.is_fate_unknown(a)).count();
+        assert_eq!(stale, 1, "0x1000 — судьба неизвестна");
+        let mi = m.integrity();
+        assert_eq!(mi.unknown_frees, 0, "не аномалия");
+        assert_eq!(mi.lost_frees, 0, "не потеря");
+        assert_eq!(mi.pre_start_frees, 0);
+        assert!(
+            m.live_at(0, 0x3000).is_none(),
+            "выделенное до разрыва и освобождённое после — освобождено"
+        );
+        assert_eq!(c.integrity().lost_blocks, 0);
+        assert_eq!(detached_marks(&c).len(), 1);
+    }
+
+    #[test]
+    fn detach_of_an_empty_history_leaves_no_mark() {
+        let p = Profiler::manual();
+        p.set_enabled(true);
+        let live = LiveCollector::new(p.clone()).unwrap();
+        live.set_attached(false);
+        assert!(!live.is_attached());
+        live.set_attached(true);
+        assert!(live.is_attached());
+        let slot = LocationSlot::new();
+        {
+            let _z = p.zone(&slot, at("live.detach.empty"));
+            p.advance(10);
+        }
+        live.flush();
+        let c = live.read();
+        assert_eq!(c.zone_count(), 1);
+        assert!(detached_marks(&c).is_empty(), "до разрыва истории не было");
     }
 }

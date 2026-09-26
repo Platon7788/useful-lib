@@ -113,6 +113,21 @@ history at its limit is not trimmed on every batch. Measured with 8 threads
 recording flat out and a 1080p panel: UI wait median 0.4 µs, frame median
 0.4 ms.
 
+**Hide the history without losing it.** `LiveCollector::detach()` removes
+the history's sink but keeps the history: the profiler stops writing into
+it (an `on_demand` profiler with no other sink stops recording; other
+sinks such as `prof-shm` keep receiving data), the ingest thread is never
+woken, the backlog's memory returns to the budget. `attach()` (or
+`set_attached(bool)`, `is_attached()`) reconnects: the new sink gets the
+prelude with every definition, so callsites, threads and stacks that
+appeared during the gap are known. The gap is marked on purpose, not as
+loss: zones and lock holds open at `detach` are closed at the thread's
+last known moment (like a pause), the jump in block numbers after
+`attach` is not counted in `Integrity::lost_blocks`, memory accounting
+restarts (blocks allocated before the gap become "fate unknown", not
+leaks; their frees after it are not anomalies), and the interval carries a
+non-user annotation with the text `LiveCollector::DETACHED_ANNOTATION`.
+
 **Guards and async.** `Guard` is `!Send`, but that does not stop it from
 living across `.await` on a single-threaded executor — the zone would then
 cover the wait and unrelated tasks. Use `#[profile]` on the `async fn` or
