@@ -39,10 +39,12 @@
 //! (атрибут, вызов [`capture`], `Mutex::lock`, `profile_message!`),
 //! дальше — наружу. Кадры самого профайлера отрезаются: путь от места
 //! вызова до захвата устроен из встраиваемых всегда обёрток и одной
-//! холодной функции. Если место вызова само встроено в свою вызывающую
+//! холодной функции (у зон безопасного пути — двух: невстраиваемого
+//! начала зоны, как до фазы 5b, и холодной ветки). Если место вызова само встроено в свою вызывающую
 //! функцию, первый кадр — в неё (так же, как у любого профайлера).
-//! Выборка (`CallsiteState::Sampled`) решает после захвата: у колсайта со
-//! стеком и выборкой стек захватывается и у непопавших в выборку зон.
+//! Выборка (`CallsiteState::Sampled`) решает до захвата: у колсайта со
+//! стеком и выборкой стек захватывается только у попавших в выборку зон
+//! ([`StackStats::captures`]).
 
 use crate::format::Level;
 pub use crate::mem::CallstackId;
@@ -149,14 +151,20 @@ pub fn capture(depth: usize) -> CallstackId {
     capture_skip(1, depth)
 }
 
-/// Стек **вызывающего вызывающего**: для холодных функций профайлера,
-/// которые место вызова зовёт напрямую (весь путь до них — встраиваемые
-/// всегда обёртки). Звать прямо из такой функции.
+/// Стек места вызова профайлера: для функций профайлера, до которых от
+/// места вызова `HOPS` кадров — 1, если место вызова зовёт функцию,
+/// откуда вызвана эта, напрямую (весь путь до неё — встраиваемые всегда
+/// обёртки); 2 — если между ними ещё одна невстраиваемая функция
+/// ([`crate::Profiler::begin`]), зовущая её не хвостовым вызовом. Звать
+/// прямо из такой функции.
+///
+/// Пропуск — константа: с пропуском в аргументе цикл раскрутки терял
+/// ≈ 1 нс на кадр (этап D).
 #[inline(never)]
-pub(crate) fn capture_caller(depth: usize) -> CallstackId {
-    // Кадр 0 — возврат в эту функцию, 1 — в холодную функцию профайлера,
-    // 2 — в место вызова.
-    capture_skip(2, depth)
+pub(crate) fn capture_caller<const HOPS: u32>(depth: usize) -> CallstackId {
+    // Кадр 0 — возврат в эту функцию, 1..=HOPS — в функции профайлера,
+    // HOPS + 1 — в место вызова.
+    capture_skip(1 + HOPS, depth)
 }
 
 /// Захват с пропуском `skip` кадров над функцией, куда встроена эта.
@@ -170,6 +178,7 @@ fn capture_skip(skip: u32, depth: usize) -> CallstackId {
         let Some(table) = imp::ensure() else {
             return CallstackId::NONE;
         };
+        count_capture();
         let mut buf = [0u64; 64];
         let n = depth.min(prof_stack::MAX_FRAMES).min(buf.len());
         let got = prof_stack::capture(skip, &mut buf[..n]);
@@ -209,6 +218,11 @@ pub struct StackStats {
     pub dropped: u64,
     /// Записей журнала пропущено (поток убит посреди публикации стека).
     pub abandoned: u64,
+    /// Захватов стека этим крейтом (зоны, сообщения, ожидания,
+    /// [`capture`]) — с повторами, в отличие от [`StackStats::stacks`];
+    /// стеки выделений `prof-alloc` не считаются. Точен до 64 потоков,
+    /// захватывавших стеки, дальше — нижняя оценка.
+    pub captures: u64,
 }
 
 /// Счётчики таблицы стеков (нули — стеков не было).
@@ -222,6 +236,7 @@ pub fn stats() -> StackStats {
             frames: s.frames,
             dropped: s.dropped,
             abandoned: s.abandoned,
+            captures: captures(),
         }
     }
     #[cfg(not(feature = "callstack"))]
@@ -229,6 +244,53 @@ pub fn stats() -> StackStats {
         StackStats::default()
     }
 }
+
+/// Счётчик захватов ([`StackStats::captures`]): полосы по потокам, каждая
+/// в своей строке кэша — потоки, захватывающие стеки одновременно, не
+/// делят строку. Полосу пишет только её поток — загрузка и запись без
+/// `lock` (атомарное сложение стоило захвату несколько нс); потоки сверх
+/// [`STRIPES`] делят полосы, и счёт может недосчитать.
+#[cfg(feature = "callstack")]
+mod counter {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    pub(super) const STRIPES: usize = 64;
+
+    #[repr(align(64))]
+    struct Stripe(AtomicU64);
+
+    static STRIPES_OF: [Stripe; STRIPES] = [const { Stripe(AtomicU64::new(0)) }; STRIPES];
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        /// Полоса потока (`usize::MAX` — ещё не выбрана).
+        static MINE: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    #[inline]
+    pub(super) fn count() {
+        let i = MINE
+            .try_with(|m| {
+                let mut i = m.get();
+                if i == usize::MAX {
+                    i = NEXT.fetch_add(1, Ordering::Relaxed) % STRIPES;
+                    m.set(i);
+                }
+                i
+            })
+            .unwrap_or(0);
+        let c = &STRIPES_OF[i].0;
+        c.store(c.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+
+    pub(super) fn total() -> u64 {
+        STRIPES_OF.iter().map(|s| s.0.load(Ordering::Relaxed)).sum()
+    }
+}
+
+#[cfg(feature = "callstack")]
+use counter::{count as count_capture, total as captures};
 
 #[cfg(feature = "callstack")]
 mod imp {

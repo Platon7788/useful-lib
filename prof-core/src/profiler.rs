@@ -1034,16 +1034,25 @@ impl Profiler {
     /// Начало зоны без проверки `enabled` (макросы уже проверили
     /// [`is_armed`]). Учитывает состояние и стек колсайта (§4.6, фаза 5b):
     /// одна загрузка слова колсайта, ненулевое — холодная ветка.
-    /// Встраивается всегда: холодную ветку место вызова зовёт напрямую —
-    /// первый кадр стека зоны указывает в него ([`crate::callstack`]).
+    ///
+    /// Не встраивается никогда — как до фазы 5b, у места вызова один
+    /// вызов (этап D: встроенные в каждое место вызова обе полосы записи
+    /// раздували его, и пара зон теряла ≈ 0,5 нс).
+    /// Место вызова зовёт `begin` напрямую (обёртки встраиваются всегда),
+    /// холодная ветка — из `begin`: стек зоны пропускает оба кадра
+    /// профайлера и начинается в месте вызова ([`crate::callstack`]).
     #[doc(hidden)]
-    #[inline(always)]
+    #[inline(never)]
     pub fn begin(&self, id: LocationId) -> Guard<'_> {
         let word = control::hot_word(id);
         if word != 0 {
-            return self.begin_controlled(id, word);
+            let guard = self.begin_controlled(id, word);
+            // Не хвостовой вызов: кадр `begin` остаётся в стеке (пропуск
+            // кадров захвата на него рассчитан).
+            std::hint::black_box(());
+            return guard;
         }
-        self.begin_sampled(id, 0)
+        self.begin_sampled::<false>(id, 0)
     }
 
     /// Колсайт не «вкл без стека»: выключен — ничего, выборка — 1 из N,
@@ -1058,13 +1067,26 @@ impl Profiler {
         };
         let depth = self.zone_stack_depth(control::word_stack(word));
         if depth > 0 {
-            // Прямо из этой функции: кадр 0 стека — место вызова.
-            let stack = crate::callstack::capture_caller(depth);
-            if stack != CallstackId::NONE {
-                return self.begin_stacked(id, sample, stack, None);
+            // Выборка — до захвата: зоне вне выборки стек не нужен.
+            if !self.pick(sample) {
+                return Guard::disabled();
             }
+            // Прямо из этой функции, её зовёт `begin`: кадр 0 стека — место
+            // вызова `begin`.
+            let stack = crate::callstack::capture_caller::<2>(depth);
+            if stack != CallstackId::NONE {
+                return self.begin_stacked(id, 0, stack, None);
+            }
+            return self.begin_sampled::<true>(id, 0);
         }
-        self.begin_sampled(id, sample)
+        self.begin_sampled::<true>(id, sample)
+    }
+
+    /// Выбор 1/`n` зоны колсайта со стеком — до захвата стека (решение
+    /// выборки у такой зоны принимается здесь, запись идёт с `sample = 0`).
+    /// `false` — зона не пишется (полоса занята — тоже).
+    fn pick(&self, n: u16) -> bool {
+        n <= 1 || with_lane!(self, |b| Some(b.sample(n))).unwrap_or(false)
     }
 
     /// Зона со стеком вызовов `stack` (сырая запись `BEGIN_STACK`, `arg` —
@@ -1196,8 +1218,13 @@ impl Profiler {
         usize::from(((w >> 8) & 0xFF) as u8)
     }
 
+    /// Запись начала зоны. `COLD` — экземпляр холодной ветки: у каждого
+    /// экземпляра свои замыкания (и свои экземпляры доступа к полосе), так
+    /// что у горячего он один вызывающий — `begin`, и LLVM встраивает запись
+    /// целиком. Общий экземпляр с двумя вызывающими он не встраивал, и
+    /// безопасный путь терял ≈ 0,5 нс (этап D фазы 5b).
     #[inline(always)]
-    fn begin_sampled(&self, id: LocationId, sample: u16) -> Guard<'_> {
+    fn begin_sampled<const COLD: bool>(&self, id: LocationId, sample: u16) -> Guard<'_> {
         #[cfg(all(feature = "fast", not(loom)))]
         if self.fast_route() {
             return fast_guard(fast_open(Some(self), id, sample));
@@ -1225,16 +1252,21 @@ impl Profiler {
         }
     }
 
-    /// Начало зоны с текстом (макросы уже проверили [`is_armed`]).
-    /// Встраивается всегда, как [`Profiler::begin`].
-    #[inline(always)]
+    /// Начало зоны с текстом (макросы уже проверили [`is_armed`]). Не
+    /// встраивается никогда, как [`Profiler::begin`]: форматирование и
+    /// две полосы записи, встроенные в каждое место вызова, стоили дороже
+    /// вызова (замер фазы 5b).
+    #[inline(never)]
     #[doc(hidden)]
     pub fn begin_arg(&self, id: LocationId, arg: &dyn Display) -> Guard<'_> {
         let word = control::hot_word(id);
         if word != 0 {
-            return self.begin_arg_controlled(id, arg, word);
+            let guard = self.begin_arg_controlled(id, arg, word);
+            // Не хвостовой вызов (см. [`Profiler::begin`]).
+            std::hint::black_box(());
+            return guard;
         }
-        self.begin_arg_sampled(id, arg, 0)
+        self.begin_arg_sampled::<false>(id, arg, 0)
     }
 
     /// [`Profiler::begin_controlled`] для зоны с текстом.
@@ -1248,20 +1280,31 @@ impl Profiler {
         };
         let depth = self.zone_stack_depth(control::word_stack(word));
         if depth > 0 {
-            // Прямо из этой функции: кадр 0 стека — место вызова.
-            let stack = crate::callstack::capture_caller(depth);
-            if stack != CallstackId::NONE {
-                return self.begin_stacked(id, sample, stack, Some(arg));
+            // Выборка — до захвата (как у [`Profiler::begin_controlled`]).
+            if !self.pick(sample) {
+                return Guard::disabled();
             }
+            // Прямо из этой функции, её зовёт `begin_arg`: кадр 0 стека —
+            // место вызова `begin_arg`.
+            let stack = crate::callstack::capture_caller::<2>(depth);
+            if stack != CallstackId::NONE {
+                return self.begin_stacked(id, 0, stack, Some(arg));
+            }
+            return self.begin_arg_sampled::<true>(id, arg, 0);
         }
-        self.begin_arg_sampled(id, arg, sample)
+        self.begin_arg_sampled::<true>(id, arg, sample)
     }
 
-    /// Тело зоны с текстом — отдельной функцией: форматирование и две
-    /// полосы записи, встроенные в каждое место вызова, стоили дороже
-    /// вызова (замер фазы 5b).
-    #[inline(never)]
-    fn begin_arg_sampled(&self, id: LocationId, arg: &dyn Display, sample: u16) -> Guard<'_> {
+    /// Тело зоны с текстом (в [`Profiler::begin_arg`] и в холодной ветке;
+    /// `COLD` — как у [`Profiler::begin_sampled`]). Запись текста в полосу
+    /// встраивается сюда целиком ([`LaneOps::write_zone_text`], этап D).
+    #[inline(always)]
+    fn begin_arg_sampled<const COLD: bool>(
+        &self,
+        id: LocationId,
+        arg: &dyn Display,
+        sample: u16,
+    ) -> Guard<'_> {
         let clock = &self.shared.hot.clock;
         let fast = self.fast_route();
         let depth = with_lane!(self, |b| {
@@ -1270,16 +1313,22 @@ impl Profiler {
                 return None;
             }
             let time = clock.now();
-            if !push_text(
-                b,
-                raw::BEGIN_TEXT,
-                depth,
-                id.raw(),
+            let rec = TextRecord {
+                kind: raw::BEGIN_TEXT,
+                aux: depth,
+                id: id.raw(),
                 time,
-                &[],
-                MAX_ARG_BYTES,
-                format_args!("{arg}"),
-            ) {
+                extra: &[],
+                max_bytes: MAX_ARG_BYTES,
+            };
+            // Холодной ветке — общий путь текста: у встроенного целиком
+            // остаётся один вызывающий.
+            let written = if COLD {
+                b.write_text(rec, format_args!("{arg}"))
+            } else {
+                b.write_zone_text(rec, format_args!("{arg}"))
+            };
+            if !written {
                 return None;
             }
             b.set_depth(depth + 1);
@@ -1629,7 +1678,7 @@ impl Profiler {
         let depth = self.message_stack_depth(level);
         let stack = if depth > 0 {
             // Прямо из этой функции: кадр 0 стека — место вызова.
-            crate::callstack::capture_caller(depth)
+            crate::callstack::capture_caller::<1>(depth)
         } else {
             CallstackId::NONE
         };
@@ -2307,12 +2356,16 @@ pub(crate) fn fast_route_installed() -> bool {
 #[inline(always)]
 pub(crate) fn fast_scope(id: LocationId) -> Guard<'static> {
     let word = control::hot_word(id);
-    let depth = if word == 0 {
-        fast_open(None, id, 0)
-    } else {
-        fast_open_controlled(id, word)
-    };
-    fast_guard(depth)
+    if word != 0 {
+        return fast_guard(fast_open_controlled(id, word));
+    }
+    // Гард — прямо в каждой ветке (не через общий `Option<u16>`): иначе
+    // LLVM сводит ветки перед `drop` гарда, и горячий путь пары зон
+    // получает лишние сравнение и переход (≈ 0,5 нс, этап D фазы 5b).
+    match fast::zone_begin(id.raw(), 0) {
+        fast::Begin::Open(depth) => Guard::fast(depth),
+        other => fast_guard(fast_open_other(None, id, 0, other)),
+    }
 }
 
 /// Колсайт не «вкл без стека» на быстром пути: выключен, выборка, стек
@@ -2335,11 +2388,16 @@ fn fast_open_controlled(id: LocationId, word: u32) -> Option<u16> {
     {
         let depth = p.zone_stack_depth(code);
         if depth > 0 {
-            // Прямо из этой функции: кадр 0 стека — место вызова.
-            let stack = crate::callstack::capture_caller(depth);
-            if stack != CallstackId::NONE {
-                return p.open_stacked(id, sample, stack, None);
+            // Выборка — до захвата: зоне вне выборки стек не нужен.
+            if !p.pick(sample) {
+                return None;
             }
+            // Прямо из этой функции: кадр 0 стека — место вызова.
+            let stack = crate::callstack::capture_caller::<1>(depth);
+            if stack != CallstackId::NONE {
+                return p.open_stacked(id, 0, stack, None);
+            }
+            return fast_open(None, id, 0);
         }
     }
     fast_open(None, id, sample)
@@ -3690,6 +3748,12 @@ trait LaneOps {
     /// Запись с текстом ([`TextRecord`]); `args` форматируются прямо в
     /// слова записи.
     fn write_text(&mut self, rec: TextRecord<'_>, args: fmt::Arguments<'_>) -> bool;
+    /// [`LaneOps::write_text`] для тела зоны с текстом
+    /// ([`Profiler::begin_arg`]): встраивается в него целиком, отдельным
+    /// экземпляром. Общий путь текста зовут пять мест, и с пятым (зоны со
+    /// стеком, фаза 5b) LLVM перестал встраивать его в зону с текстом —
+    /// вызовы стоили ей ≈ 2–3 нс (этап D).
+    fn write_zone_text(&mut self, rec: TextRecord<'_>, args: fmt::Arguments<'_>) -> bool;
     /// Запись расширения: заголовок, время, длина, байты.
     fn write_ext(&mut self, aux: u16, id: u32, time: u64, bytes: &[u8]) -> bool;
 }
@@ -3751,6 +3815,7 @@ impl WordSink for Vec<u64> {
 }
 
 /// Сложить запись с текстом в `sink`. Возвращает её длину, слов.
+#[inline(always)]
 fn fill_text<S: WordSink>(sink: &mut S, rec: TextRecord<'_>, args: fmt::Arguments<'_>) -> usize {
     let fixed = rec.fixed();
     let mut text = RingText {
@@ -3942,6 +4007,15 @@ impl LaneOps for Binding {
         self.writer.publish(words);
         true
     }
+    #[inline(always)]
+    fn write_zone_text(&mut self, rec: TextRecord<'_>, args: fmt::Arguments<'_>) -> bool {
+        if !self.reserve(rec.max_words(), rec.time) {
+            return false;
+        }
+        let words = fill_text(&mut RingSink(&self.writer), rec, args);
+        self.writer.publish(words);
+        true
+    }
     fn write_ext(&mut self, aux: u16, id: u32, time: u64, bytes: &[u8]) -> bool {
         let words = 3 + raw::text_words(bytes.len());
         if words > raw::MAX_RECORD_WORDS || !self.reserve(words, time) {
@@ -3967,6 +4041,7 @@ thread_local! {
 
 /// Сложить запись в буфер потока и записать её в полосу.
 #[cfg(all(feature = "fast", not(loom)))]
+#[inline(always)]
 fn write_via_scratch(
     lane: &mut prof_fast::LaneRef<'_>,
     time: u64,
@@ -4008,6 +4083,12 @@ impl LaneOps for prof_fast::LaneRef<'_> {
         prof_fast::LaneRef::write(self, words, time)
     }
     fn write_text(&mut self, rec: TextRecord<'_>, args: fmt::Arguments<'_>) -> bool {
+        write_via_scratch(self, rec.time, |buf| Some(fill_text(buf, rec, args)))
+    }
+    /// Своё замыкание — свой экземпляр `write_via_scratch` с единственным
+    /// вызывающим: LLVM встраивает его в тело зоны целиком.
+    #[inline(always)]
+    fn write_zone_text(&mut self, rec: TextRecord<'_>, args: fmt::Arguments<'_>) -> bool {
         write_via_scratch(self, rec.time, |buf| Some(fill_text(buf, rec, args)))
     }
     fn write_ext(&mut self, aux: u16, id: u32, time: u64, bytes: &[u8]) -> bool {

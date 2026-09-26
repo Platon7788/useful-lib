@@ -203,7 +203,7 @@ impl Tracer {
         let depth = self.profiler.lock_wait_stack_depth();
         let stack = if depth > 0 {
             // Прямо из этой функции: кадр 0 стека — место ожидания.
-            crate::callstack::capture_caller(depth)
+            crate::callstack::capture_caller::<1>(depth)
         } else {
             crate::CallstackId::NONE
         };

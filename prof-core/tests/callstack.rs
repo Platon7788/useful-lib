@@ -22,9 +22,9 @@ use prof_core::callstack::{self, function_start};
 use prof_core::export::{load_capture, save_capture};
 use prof_core::sync::Mutex;
 use prof_core::{
-    CallsiteStack, CallstackConfig, CallstackId, Capture, Level, Location, LocationId, Profiler,
-    TimeRange, install, intern, profile_message, profile_scope, set_callsite_stack,
-    set_callsite_stack_by_name,
+    CallsiteStack, CallsiteState, CallstackConfig, CallstackId, Capture, Level, Location,
+    LocationId, Profiler, TimeRange, install, intern, profile_message, profile_scope,
+    set_callsite_stack, set_callsite_stack_by_name, set_callsite_state_by_name,
 };
 
 /// Настройки стеков тестов: сообщения от `Warn`, ожидания блокировок.
@@ -512,4 +512,51 @@ fn stacks_survive_save_and_load() {
             }
         }
     }
+}
+
+/// Зоны колсайтов `names` в истории: (всего, со стеком).
+fn zones_of(c: &Capture, names: &[&str]) -> (usize, usize) {
+    let sites: Vec<LocationId> = names.iter().map(|n| site(c, n)).collect();
+    let (mut total, mut stacked) = (0, 0);
+    for lane in c.lanes() {
+        for depth in 0..lane.depth_count() {
+            for z in lane.zones(depth).iter() {
+                if sites.contains(&z.location) {
+                    total += 1;
+                    stacked += usize::from(lane.zone_callstack(z).is_some());
+                }
+            }
+        }
+    }
+    (total, stacked)
+}
+
+#[test]
+fn sampled_callsite_captures_stacks_only_for_sampled_zones() {
+    let (p, _s) = profiler();
+    // Правила раньше первого выполнения: выборка 1/4 и стек у зоны с
+    // текстом; простая зона объявляет стек макросом.
+    set_callsite_state_by_name("cs_sampled*", CallsiteState::Sampled(4));
+    set_callsite_stack_by_name("cs_sampled_text", CallsiteStack::Default);
+    const N: usize = 2000;
+    let before = callstack::stats().captures;
+    deep(5, &mut || {
+        for i in 0..N {
+            let _z = profile_scope!("cs_sampled", callstack);
+            let _t = profile_scope!("cs_sampled_text", "row {}", i);
+        }
+    });
+    let captures = callstack::stats().captures - before;
+    let c = history(p);
+    let (total, stacked) = zones_of(&c, &["cs_sampled", "cs_sampled_text"]);
+    assert_eq!(total, stacked, "записанные зоны — со стеком");
+    assert!(
+        (700..1300).contains(&total),
+        "выборка 1/4 из {N} × 2 (≈ 1000): записано {total}"
+    );
+    assert_eq!(
+        captures, total as u64,
+        "стек захвачен только у попавших в выборку зон"
+    );
+    prof_core::clear_callsite_rules();
 }
