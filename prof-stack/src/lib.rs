@@ -7,6 +7,7 @@ mod sys;
 mod table;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod unwind;
+mod zeroed;
 
 pub use sys::{
     MAX_FRAMES, ModuleIdentity, ModuleInfo, SUPPORTED, capture, capture_os, function_start,
@@ -39,6 +40,10 @@ pub struct Stats {
     /// после [`watch_modules`]): кэши рецептов раскрутки потоков
     /// сбрасываются.
     pub module_changes: u64,
+    /// Стеков, чьи модули журнал разрешил по текущему состоянию, а не на
+    /// момент захвата: между захватом и сливом загрузчик сменил модули
+    /// больше раз, чем помнит кольцо событий (64).
+    pub stale_modules: u64,
 }
 
 /// Счётчики таблицы стеков (нули — таблица не заведена).
@@ -51,6 +56,7 @@ pub fn stats() -> Stats {
         dropped: t.map_or(0, StackTable::dropped),
         abandoned: t.map_or(0, StackTable::abandoned),
         module_changes: module_generation(),
+        stale_modules: table::stale_modules(),
     }
 }
 
@@ -92,6 +98,19 @@ pub mod __test {
     pub fn check_image_of(addr: u64) -> Option<ImageCheck> {
         let base = crate::sys::module_of(addr)?.base;
         Some(crate::unwind::check_image(base))
+    }
+
+    /// Рабочий набор процесса, байт (`None` — цель без стеков).
+    #[must_use]
+    pub fn working_set() -> Option<u64> {
+        #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            crate::sys::working_set()
+        }
+        #[cfg(not(all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        {
+            None
+        }
     }
 
     /// Подписаться на загрузку и выгрузку модулей и вернуть поколение

@@ -16,7 +16,15 @@
 //! (другой поток в середине записи), — стек этого события не пишется
 //! (редкая гонка первого появления одного стека). Память таблицы
 //! выделяется один раз, при включении стеков ([`table`]), а не на горячем
-//! пути.
+//! пути, — обнулённой у ОС (`crate::zeroed`): физические страницы
+//! появляются по мере роста.
+//!
+//! Таблица полна (id кончились или арена адресов) — флаг `full`: новый
+//! стек на пустом слоте получает 0, **не захватывая** слот. Проба
+//! кончается на первом пустом слоте, заполнено не больше половины слотов
+//! — поиск остаётся `O(1)` и после переполнения (раньше каждый новый стек
+//! захватывал слот, и через `2^18` попыток `intern` проходил всю таблицу:
+//! десятки микросекунд в хуке `GlobalAlloc`).
 //!
 //! Журнал определений — сами записи по id: коллектор (поток «тихий»)
 //! читает их по порядку до первой неопубликованной ([`definitions`]),
@@ -27,15 +35,30 @@
 //! не проходит) и отдаёт событию «без стека» — id без определения в
 //! событиях не появляется.
 //!
-//! Модули различаются по базе **и** пути: поколение загрузчика
-//! ([`crate::module_generation`]) сбрасывает кэш диапазонов, и модуль,
-//! загруженный по базе выгруженного, получает новый id.
+//! Модули различаются по базе, пути **и** идентичности сборки: поколение
+//! загрузчика ([`crate::module_generation`]) сбрасывает кэш диапазонов, и
+//! модуль, загруженный по базе выгруженного, получает новый id.
+//!
+//! # Модуль адреса — на момент захвата
+//!
+//! Запись стека хранит поколение загрузчика на момент заведения (модули
+//! адресов живого стека потока выгрузиться до этого не могут: код в них
+//! ещё выполняется). Журнал разрешает модули при сливе: если с тех пор
+//! загрузчик что-то загружал или выгружал, события с этого поколения
+//! (`sys::module_events` — кольцо снимков уведомлений) решают, чем был
+//! адрес при захвате: выгруженный модуль — его снимок (база, размер,
+//! путь), загруженный позже — «модуля не было»; адрес, которого события
+//! не касаются, — текущий модуль. Так выгрузка и перезагрузка DLL между
+//! захватом и сливом не дают неверной привязки (аудит 5b). Кольцо
+//! перезаписано (больше `sys::EVENTS` событий между захватом и сливом) —
+//! по текущему состоянию, как раньше, со счётом `Stats::stale_modules`.
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::atomics::{AtomicU32, AtomicU64, Ordering};
+use crate::atomics::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::sys;
+use crate::zeroed::Zeroed;
 
 /// Слотов ключей (степень двойки): не больше половины заполняется.
 const SLOTS: usize = 1 << 18;
@@ -55,13 +78,19 @@ pub const GIVE_UP: Duration = Duration::from_secs(1);
 
 /// Таблица стеков (см. модуль): процессная — [`table`].
 pub struct StackTable {
-    keys: Box<[AtomicU64]>,
-    ids: Box<[AtomicU32]>,
+    keys: Zeroed<AtomicU64>,
+    ids: Zeroed<AtomicU32>,
     /// По id: `смещение << 8 | длина`; 0 — ещё не опубликована.
-    entries: Box<[AtomicU64]>,
-    frames: Box<[AtomicU64]>,
+    entries: Zeroed<AtomicU64>,
+    /// По id: поколение загрузчика при заведении (пишется до публикации
+    /// записи, читается после неё).
+    gens: Zeroed<AtomicU64>,
+    frames: Zeroed<AtomicU64>,
     next_id: AtomicU32,
     next_frame: AtomicU64,
+    /// Id или арена кончились: новые стеки не заводятся, слоты не
+    /// захватываются.
+    full: AtomicBool,
     dropped: AtomicU64,
     /// Записей брошено (журнал пропустил неопубликованную).
     abandoned: AtomicU64,
@@ -78,8 +107,26 @@ impl std::fmt::Debug for StackTable {
     }
 }
 
-fn atomics64(n: usize) -> Box<[AtomicU64]> {
+/// `n` нулевых `AtomicU64` (см. `crate::zeroed`).
+#[cfg(not(loom))]
+fn atomics64(n: usize) -> Zeroed<AtomicU64> {
+    Zeroed::new(n)
+}
+
+/// `n` нулевых `AtomicU32`.
+#[cfg(not(loom))]
+fn atomics32(n: usize) -> Zeroed<AtomicU32> {
+    Zeroed::new(n)
+}
+
+#[cfg(loom)]
+fn atomics64(n: usize) -> Zeroed<AtomicU64> {
     (0..n).map(|_| AtomicU64::new(0)).collect()
+}
+
+#[cfg(loom)]
+fn atomics32(n: usize) -> Zeroed<AtomicU32> {
+    (0..n).map(|_| AtomicU32::new(0)).collect()
 }
 
 /// Хеш адресов стека (не ноль).
@@ -100,11 +147,13 @@ impl StackTable {
         debug_assert!(slots.is_power_of_two());
         Self {
             keys: atomics64(slots),
-            ids: (0..slots).map(|_| AtomicU32::new(0)).collect(),
+            ids: atomics32(slots),
             entries: atomics64(stacks + 1),
+            gens: atomics64(stacks + 1),
             frames: atomics64(frames),
             next_id: AtomicU32::new(0),
             next_frame: AtomicU64::new(0),
+            full: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
             abandoned: AtomicU64::new(0),
         }
@@ -113,28 +162,41 @@ impl StackTable {
     /// Id стека `frames` (завести, если нового). 0 — без стека (пусто,
     /// длиннее [`MAX_STACK_FRAMES`], таблица полна, стек публикуется другим
     /// потоком прямо сейчас). Без выделений и блокировок — годится для
-    /// хука `GlobalAlloc`.
+    /// хука `GlobalAlloc`; `O(1)` в среднем и после переполнения таблицы.
+    #[inline]
     #[must_use]
     pub fn intern(&self, frames: &[u64]) -> u32 {
+        self.intern_probed(frames).0
+    }
+
+    /// [`StackTable::intern`] и число просмотренных слотов (тесты).
+    fn intern_probed(&self, frames: &[u64]) -> (u32, usize) {
         if frames.is_empty() || frames.len() > MAX_STACK_FRAMES {
-            return 0;
+            return (0, 0);
         }
         let h = hash(frames);
         let mask = self.keys.len() - 1;
         let mut i = (h as usize) & mask;
-        for _ in 0..self.keys.len() {
+        for probe in 1..=self.keys.len() {
             let mut k = self.keys[i].load(Ordering::Acquire);
             if k == 0 {
+                // Пустой слот — конец пробы: стека в таблице нет. Полная
+                // таблица слот не захватывает (иначе слоты кончились бы
+                // один за другим, а проба — прошла бы всю таблицу).
+                if self.full.load(Ordering::Relaxed) {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    return (0, probe);
+                }
                 match self.keys[i].compare_exchange(0, h, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_) => return self.publish(i, frames),
+                    Ok(_) => return (self.publish(i, frames), probe),
                     Err(current) => k = current,
                 }
             }
             if k == h {
                 match self.ids[i].load(Ordering::Acquire) {
                     // Публикуется другим потоком / не поместился.
-                    0 | FULL => return 0,
-                    id if self.same(id, frames) => return id,
+                    0 | FULL => return (0, probe),
+                    id if self.same(id, frames) => return (id, probe),
                     // Коллизия хеша — дальше.
                     _ => {}
                 }
@@ -142,7 +204,7 @@ impl StackTable {
             i = (i + 1) & mask;
         }
         self.dropped.fetch_add(1, Ordering::Relaxed);
-        0
+        (0, self.keys.len())
     }
 
     /// Записать стек в слот `slot` (ключ уже наш).
@@ -152,6 +214,8 @@ impl StackTable {
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
         let Some(entry) = self.entries.get(id as usize) else {
+            // Id кончились: дальше новые стеки слотов не захватывают.
+            self.full.store(true, Ordering::Relaxed);
             self.ids[slot].store(FULL, Ordering::Release);
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return 0;
@@ -159,8 +223,10 @@ impl StackTable {
         let n = frames.len() as u64;
         let off = self.next_frame.fetch_add(n, Ordering::Relaxed);
         if off + n > self.frames.len() as u64 {
-            // Арена полна: запись помечена пропущенной — читатель журнала
-            // не встанет на ней.
+            // Арена полна (счётчик без отката — места больше не будет):
+            // запись помечена пропущенной — читатель журнала не встанет на
+            // ней; новые стеки слотов не захватывают.
+            self.full.store(true, Ordering::Relaxed);
             entry.store(SKIPPED, Ordering::Release);
             self.ids[slot].store(FULL, Ordering::Release);
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -169,6 +235,9 @@ impl StackTable {
         for (k, &f) in frames.iter().enumerate() {
             self.frames[off as usize + k].store(f, Ordering::Relaxed);
         }
+        // Поколение загрузчика — модули адресов на момент захвата (до
+        // публикации записи: журнал читает его после `Acquire` записи).
+        self.gens[id as usize].store(sys::module_generation(), Ordering::Relaxed);
         if entry
             .compare_exchange(0, (off << 8) | n, Ordering::Release, Ordering::Relaxed)
             .is_err()
@@ -258,16 +327,23 @@ impl StackTable {
         self.abandoned.load(Ordering::Relaxed)
     }
 
+    /// Таблица полна: новые стеки не заводятся.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.full.load(Ordering::Relaxed)
+    }
+
     /// Журнал: опубликованные стеки с id после `from` по порядку до
-    /// первого неопубликованного — `f(id, адреса)` (пропущенные — без
-    /// вызова). Неопубликованную запись, за которой уже заведены
-    /// следующие, `give_up(id)` может объявить брошенной — журнал её
-    /// пропускает. Возвращает последний пройденный id.
+    /// первого неопубликованного — `f(id, адреса, поколение загрузчика
+    /// при заведении)` (пропущенные — без вызова). Неопубликованную
+    /// запись, за которой уже заведены следующие, `give_up(id)` может
+    /// объявить брошенной — журнал её пропускает. Возвращает последний
+    /// пройденный id.
     pub(crate) fn scan(
         &self,
         from: u32,
         mut give_up: impl FnMut(u32) -> bool,
-        mut f: impl FnMut(u32, &[u64]),
+        mut f: impl FnMut(u32, &[u64], u64),
     ) -> u32 {
         let mut buf = Vec::new();
         let mut last = from;
@@ -285,7 +361,7 @@ impl StackTable {
                 Some(None) => {}
                 Some(Some(_)) => {
                     if self.read(id, &mut buf) {
-                        f(id, &buf);
+                        f(id, &buf, self.gens[id as usize].load(Ordering::Relaxed));
                     }
                 }
             }
@@ -314,11 +390,12 @@ impl StackTable {
 
 static TABLE: OnceLock<StackTable> = OnceLock::new();
 
-/// Таблица стеков процесса; первый вызов заводит её (≈ 20 МиБ
-/// виртуальной памяти: ключи, id, записи и арена адресов — страницы
-/// заполняются по мере роста). Первый вызов выделяет память: звать вне
-/// хука аллокатора или на «тихом» участке учёта памяти (prof-core
-/// `mem::quiet`) — иначе блок таблицы попадёт в учёт программы.
+/// Таблица стеков процесса; первый вызов заводит её (≈ 21 МиБ
+/// виртуальной памяти у ОС, мимо аллокатора программы: ключи, id, записи,
+/// поколения и арена адресов — обнулёнными, физические страницы
+/// появляются по мере роста, заведение не пишет в них). Первый вызов
+/// выделяет память (`System`) — звать вне хука аллокатора; в учёт памяти
+/// программы таблица не попадает.
 pub fn table() -> &'static StackTable {
     TABLE.get_or_init(|| StackTable::new(SLOTS, MAX_STACKS as usize, ARENA_FRAMES))
 }
@@ -341,13 +418,75 @@ struct Modules {
     list: Vec<sys::ModuleInfo>,
     /// Поколение загрузчика, при котором заполнен кэш диапазонов.
     generation: u64,
+    /// Стеков, чьи модули разрешены по текущему состоянию, хотя с захвата
+    /// событий загрузчика было больше, чем помнит кольцо.
+    stale: u64,
 }
 
+/// Попыток разрешить модули стека, пока загрузчик меняет модули прямо во
+/// время разрешения.
+const RESOLVE_TRIES: usize = 4;
+
 impl Modules {
-    /// Модуль адреса (найти у ОС, если нового). Загрузка или выгрузка
-    /// модулей (поколение) сбрасывает кэш диапазонов: модуль по базе
-    /// выгруженного с другим путём или размером — новый id; тот же
-    /// модуль — прежний id.
+    /// Модули адресов стека `frames`, заведённого при поколении загрузчика
+    /// `captured` (см. модуль, «Модуль адреса — на момент захвата»).
+    fn resolve_stack(&mut self, frames: &[u64], captured: u64) {
+        for _ in 0..RESOLVE_TRIES {
+            let now = sys::module_generation();
+            let events = if captured < now {
+                sys::module_events(captured, now)
+            } else {
+                Some(Vec::new())
+            };
+            let Some(events) = events else {
+                // Кольцо перезаписано: точной картины на момент захвата
+                // нет — по текущему состоянию.
+                self.stale += 1;
+                for &f in frames {
+                    self.resolve(f);
+                }
+                return;
+            };
+            for &f in frames {
+                match events.iter().find(|e| f.wrapping_sub(e.base) < e.size) {
+                    // Выгружен после захвата — модуль из снимка.
+                    Some(e) if e.unloaded => self.unloaded(e),
+                    // Загружен после захвата — тогда модуля там не было.
+                    Some(_) => {}
+                    None => self.resolve(f),
+                }
+            }
+            // Загрузчик не менялся во время разрешения — картина точна.
+            if sys::module_generation() == now {
+                return;
+            }
+        }
+    }
+
+    /// Модуль, выгруженный после захвата стека: прежний id, если модуль
+    /// с той же базой, размером и путём уже известен (с его
+    /// идентичностью), иначе — новый из снимка события (идентичность
+    /// неизвестна: образ уже выгружен).
+    fn unloaded(&mut self, e: &sys::ModuleEvent) {
+        if self
+            .list
+            .iter()
+            .any(|m| m.base == e.base && m.size == e.size && m.path == e.path)
+        {
+            return;
+        }
+        self.list.push(sys::ModuleInfo {
+            base: e.base,
+            size: e.size,
+            path: e.path.clone(),
+            identity: sys::ModuleIdentity::Unknown,
+        });
+    }
+
+    /// Модуль адреса по текущему состоянию (найти у ОС, если нового).
+    /// Загрузка или выгрузка модулей (поколение) сбрасывает кэш
+    /// диапазонов: модуль по базе выгруженного с другим путём, размером
+    /// или идентичностью — новый id; тот же модуль — прежний id.
     fn resolve(&mut self, addr: u64) {
         let generation = sys::module_generation();
         if generation != self.generation {
@@ -383,7 +522,15 @@ static MODULES: Mutex<Modules> = Mutex::new(Modules {
     ranges: Vec::new(),
     list: Vec::new(),
     generation: 0,
+    stale: 0,
 });
+
+/// Стеков, чьи модули разрешены по текущему состоянию, а не на момент
+/// захвата (событий загрузчика между захватом и сливом больше, чем помнит
+/// кольцо).
+pub(crate) fn stale_modules() -> u64 {
+    MODULES.lock().unwrap_or_else(PoisonError::into_inner).stale
+}
 
 /// Неопубликованная запись журнала, замеченная первой: `(id, когда)`.
 static STUCK: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
@@ -440,15 +587,13 @@ pub fn definitions(from: u64, emit: &mut dyn FnMut(Definition<'_>)) -> u64 {
         return from;
     };
     let (mods_sent, stacks_sent) = ((from >> 32) as usize, from as u32);
-    let mut fresh: Vec<(u32, Vec<u64>)> = Vec::new();
-    let last = table.scan(stacks_sent, give_up, |id, frames| {
-        fresh.push((id, frames.to_vec()));
+    let mut fresh: Vec<(u32, Vec<u64>, u64)> = Vec::new();
+    let last = table.scan(stacks_sent, give_up, |id, frames, generation| {
+        fresh.push((id, frames.to_vec(), generation));
     });
     let mut modules = MODULES.lock().unwrap_or_else(PoisonError::into_inner);
-    for (_, frames) in &fresh {
-        for &f in frames {
-            modules.resolve(f);
-        }
+    for (_, frames, generation) in &fresh {
+        modules.resolve_stack(frames, *generation);
     }
     for (i, m) in modules.list.iter().enumerate().skip(mods_sent) {
         emit(Definition::Module {
@@ -461,7 +606,7 @@ pub fn definitions(from: u64, emit: &mut dyn FnMut(Definition<'_>)) -> u64 {
     }
     let mods = modules.list.len();
     drop(modules);
-    for (id, frames) in &fresh {
+    for (id, frames, _) in &fresh {
         emit(Definition::Callstack { id: *id, frames });
     }
     ((mods as u64) << 32) | u64::from(last)
@@ -480,10 +625,10 @@ mod tests {
         assert_eq!(t.intern(&[1, 2, 3]), 1, "повтор — тот же id");
         assert_eq!(t.intern(&[]), 0);
         let mut seen = Vec::new();
-        let last = t.scan(0, |_| false, |id, f| seen.push((id, f.to_vec())));
+        let last = t.scan(0, |_| false, |id, f, _| seen.push((id, f.to_vec())));
         assert_eq!(last, 2);
         assert_eq!(seen, [(1, vec![1, 2, 3]), (2, vec![4, 5])]);
-        assert_eq!(t.scan(2, |_| false, |_, _| panic!("нового нет")), 2);
+        assert_eq!(t.scan(2, |_| false, |_, _, _| panic!("нового нет")), 2);
     }
 
     #[test]
@@ -496,10 +641,12 @@ mod tests {
         assert_eq!(t.intern(&[9]), 0);
         assert_eq!(t.intern(&[1, 2, 3]), 1, "заведённый стек находится");
         let mut ids = Vec::new();
-        // Пропущенные id 2 и 3 журнал проходит, не вставая на них.
-        assert_eq!(t.scan(0, |_| false, |id, _| ids.push(id)), 3);
+        // Пропущенный id 2 журнал проходит; стек [9] id не получил
+        // (таблица полна — слот не захвачен).
+        assert_eq!(t.scan(0, |_| false, |id, _, _| ids.push(id)), 2);
         assert_eq!(ids, [1]);
         assert_eq!(t.dropped(), 2);
+        assert!(t.is_full());
     }
 
     /// Поток убит между выдачей id и публикацией: журнал не встаёт
@@ -513,14 +660,71 @@ mod tests {
         assert_eq!(dead, 1);
         assert_eq!(t.intern(&[4, 5]), 2);
         let mut ids = Vec::new();
-        assert_eq!(t.scan(0, |_| false, |id, _| ids.push(id)), 0, "ждёт");
+        assert_eq!(t.scan(0, |_| false, |id, _, _| ids.push(id)), 0, "ждёт");
         assert!(ids.is_empty());
-        assert_eq!(t.scan(0, |id| id == 1, |id, _| ids.push(id)), 2);
+        assert_eq!(t.scan(0, |id| id == 1, |id, _, _| ids.push(id)), 2);
         assert_eq!(ids, [2]);
         assert_eq!(t.abandoned(), 1);
         // Опоздавший публикатор той же записи: его CAS `0 → запись` не
         // проходит — запись остаётся пропущенной.
         assert_eq!(t.entries[1].load(Ordering::Relaxed), SKIPPED);
+    }
+
+    /// Переполнение (id кончились): новые стеки не захватывают слоты —
+    /// проба кончается на первом пустом, `intern` остаётся `O(1)`.
+    /// Раньше каждый новый стек после переполнения захватывал слот: через
+    /// `SLOTS` попыток таблица забита, и каждый `intern` проходил её всю.
+    #[test]
+    fn overflowed_table_does_not_fill_its_slots() {
+        let t = StackTable::new(1024, 16, 1 << 16);
+        for k in 0..16u64 {
+            assert_eq!(t.intern(&[k + 1, 7]), (k + 1) as u32);
+        }
+        assert!(!t.is_full());
+        let mut worst = 0;
+        for k in 0..100_000u64 {
+            let (id, probes) = t.intern_probed(&[k + 1000, 9]);
+            assert_eq!(id, 0, "таблица полна");
+            worst = worst.max(probes);
+        }
+        assert!(t.is_full());
+        let claimed = t
+            .keys
+            .iter()
+            .filter(|k| k.load(Ordering::Relaxed) != 0)
+            .count();
+        // 16 стеков и один стек, открывший переполнение.
+        assert_eq!(claimed, 17, "слоты после переполнения не захватываются");
+        assert!(worst <= claimed + 1, "проба — до первого пустого: {worst}");
+        // Заведённые стеки по-прежнему находятся.
+        for k in 0..16u64 {
+            assert_eq!(t.intern(&[k + 1, 7]), (k + 1) as u32);
+        }
+    }
+
+    /// Процессная таблица (реальных размеров) после переполнения: время
+    /// `intern` нового стека — как у пустой (раньше — сотни микросекунд на
+    /// забитой таблице).
+    #[test]
+    fn overflowed_full_size_table_interns_in_constant_time() {
+        let t = StackTable::new(SLOTS, MAX_STACKS as usize, ARENA_FRAMES);
+        for k in 0..u64::from(MAX_STACKS) {
+            assert_ne!(t.intern(&[k + 1, 3]), 0);
+        }
+        let mut worst = 0;
+        let started = Instant::now();
+        let n = 2 * SLOTS as u64;
+        for k in 0..n {
+            let (id, probes) = t.intern_probed(&[k + (1 << 40), 5]);
+            assert_eq!(id, 0);
+            worst = worst.max(probes);
+        }
+        let per = started.elapsed() / u32::try_from(n).unwrap();
+        // Заполнено не больше половины слотов (+1): пробы — кластеры
+        // линейной адресации при заполнении 1/2 (десятки слотов), а не
+        // вся таблица (2^18).
+        assert!(worst < 1024, "самая длинная проба: {worst}");
+        eprintln!("intern после переполнения: {per:?}, проба ≤ {worst}");
     }
 
     #[test]
@@ -565,7 +769,7 @@ mod loom_model {
                 let t = Arc::clone(&t);
                 thread::spawn(move || {
                     let mut seen = Vec::new();
-                    t.scan(0, |_| false, |id, f| seen.push((id, f.to_vec())));
+                    t.scan(0, |_| false, |id, f, _| seen.push((id, f.to_vec())));
                     seen
                 })
             };
@@ -588,7 +792,7 @@ mod loom_model {
             assert!(seen.windows(2).all(|w| w[0].0 < w[1].0));
             // После всех — полный журнал.
             let mut all = Vec::new();
-            t.scan(0, |_| false, |id, _| all.push(id));
+            t.scan(0, |_| false, |id, _, _| all.push(id));
             assert_eq!(all.len(), 2);
         });
     }

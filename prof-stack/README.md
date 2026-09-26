@@ -21,18 +21,27 @@ deny`).
   ≈ 75 ns for `ntdll!RtlCaptureStackBackTrace`, which stays the fallback
   (only if the very first frame fails) and the only walker on AArch64.
   The recipe cache is reset when a module is loaded or unloaded
-  (`LdrRegisterDllNotification` bumps a process-wide generation); code
+  (`LdrRegisterDllNotification` bumps a process-wide generation; there is
+  no unregistration, so `watch_modules` first pins the module holding the
+  handler — `LdrAddRefDll(LDR_ADDREF_DLL_PIN)` — and does not subscribe
+  if pinning fails: a DLL embedding this crate can never leave the loader
+  a handler in unmapped code); code
   outside loaded images (JIT, dynamic function tables) is never looked
   up — the walk stops there, so the walker never runs a function-table
   callback and can be used from inside a `GlobalAlloc` hook.
 * **Stack table** (`StackTable`, `table()`): lock-free open addressing on
   a 64-bit hash with frames compared on a hash match, dense ids from 1,
   an append-only arena of frames; no allocation and no locks on the
-  capture path (`intern`), ≈ 20 MiB of virtual memory reserved on first
-  use and touched as it fills (2^17 stacks, 2^21 frames). A stack whose
-  publisher is still writing it is returned as "no stack" to a racing
-  thread; a full table or arena gives "no stack" too (counted in
-  `stats().dropped`).
+  capture path (`intern`). ≈ 21 MiB (2^17 stacks, 2^21 frames) come
+  zeroed straight from the OS allocator (`System::alloc_zeroed`, bypassing
+  the program's global allocator) on first use and are touched as they
+  fill: creating the table costs ≈ 20 µs and ≈ 30 KiB of working set
+  instead of writing 19 MiB of zeros (≈ 4 ms). A stack whose publisher is
+  still writing it is returned as "no stack" to a racing thread; a full
+  table or arena gives "no stack" too (counted in `stats().dropped`) —
+  and a full table stops claiming key slots, so a probe still ends at the
+  first empty slot and `intern` stays O(1) (≈ 20 ns in release) no
+  matter how many new stacks keep arriving after the overflow.
 * **Definition journal** (`definitions(from, emit)`): the collector reads
   newly published stacks in id order and, for their addresses, the
   modules (`DefModule`: base, size, full path via `RtlPcToFileHeader`,
@@ -42,8 +51,17 @@ deny`).
   transport) keeps its own position. An entry whose publisher died
   between taking an id and publishing is skipped after `GIVE_UP` (1 s)
   instead of stalling the journal (`stats().abandoned`). Modules are
-  keyed by base **and** path: a module loaded at the base of an unloaded
-  one gets a new id.
+  keyed by base, path **and** build identity: a module loaded at the base
+  of an unloaded one gets a new id. The module of an address is the one
+  **at capture time**, not at drain time: each stack records the loader
+  generation when it was interned (the frames' modules cannot unload
+  while the capturing thread still runs in them), and the loader
+  notification handler keeps a ring of the last 64 load/unload snapshots
+  (base, size, path; seqlock slots, no allocation, no lock shared with
+  anyone waiting on the loader). A DLL unloaded between capture and drain
+  is still defined from its snapshot; an address a DLL was loaded at only
+  after the capture is not attributed to it. More than 64 loader events
+  in between — current state, counted in `stats().stale_modules`.
 * `function_start(addr)` — start of the function containing a code
   address (`RtlLookupFunctionEntry`), for checks and "function + offset";
   `module_of(addr)` — image of an address: base, size, path and **build
@@ -97,8 +115,15 @@ compiles and works.
   `kernelbase` and `kernel32` against `RtlVirtualUnwind` on a fake stack
   (return address, caller's `RSP` and `RBP`); module load and unload
   reset the recipe cache.
+* `tests/modules.rs` — build identity from memory equals the `RSDS`
+  record in the image file; system DLLs have one too.
+  `tests/module_journal.rs` — a DLL unloaded between capture and drain is
+  still defined, an address a DLL was loaded at after the capture is not
+  attributed. `tests/table_init.rs` — creating the process table grows
+  the working set by < 2 MiB (measured ≈ 30 KiB, ≈ 20 µs).
 * Unit tests of the table (dedup, full arena, abandoned entry, hash
-  collisions) and a loom model: two threads interning the same and
+  collisions, overflow keeps probes short — slot count and the full-size
+  table) and a loom model: two threads interning the same and
   different stacks while a third reads the journal —
   `RUSTFLAGS="--cfg loom" cargo test -p prof-stack --lib --release loom_model`.
 * Miri — the table (no OS calls): `cargo +nightly miri test -p prof-stack --lib table`.

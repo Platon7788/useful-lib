@@ -76,7 +76,7 @@ pub enum ModuleIdentity {
 mod imp {
     use core::ffi::c_void;
     use core::ptr::null_mut;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
     use super::{ModuleIdentity, ModuleInfo};
 
@@ -141,33 +141,200 @@ mod imp {
     }
 
     /// Поколение модулей: загрузок и выгрузок, замеченных
-    /// `LdrRegisterDllNotification` ([`watch_modules`]).
+    /// `LdrRegisterDllNotification` ([`watch_modules`]) — номер следующего
+    /// события кольца [`EVENT_RING`].
     static MODULE_GEN: AtomicU64 = AtomicU64::new(0);
     /// Уведомления зарегистрированы (один раз на процесс).
     static WATCHING: AtomicBool = AtomicBool::new(false);
 
-    /// Обратный вызов загрузчика: поднять поколение. Идёт под блокировкой
-    /// загрузчика — ни выделений, ни блокировок, одна атомарная операция.
-    unsafe extern "system" fn on_dll(
-        _reason: u32,
-        _data: *const DllNotification,
-        _ctx: *mut c_void,
-    ) {
-        MODULE_GEN.fetch_add(1, Ordering::AcqRel);
+    /// Снимков событий загрузчика в кольце: столько загрузок и выгрузок
+    /// между захватом стека и сливом журнал разрешает точно.
+    pub(crate) const EVENTS: usize = 64;
+    /// Символов пути в снимке (длиннее — обрезается).
+    const NAME_CHARS: usize = 512;
+    /// Слов `u64` под путь (4 символа UTF-16 в слове).
+    const NAME_WORDS: usize = NAME_CHARS / 4;
+    /// Метка слота «пишется».
+    const WRITING: u64 = u64::MAX;
+    /// `LDR_DLL_NOTIFICATION_REASON_UNLOADED`.
+    const REASON_UNLOADED: u64 = 2;
+
+    /// Снимок уведомления загрузчика (seqlock: `stamp` = номер события + 1
+    /// — записано, [`WRITING`] — пишется). Поля — атомики: читатель
+    /// (коллектор) читает их, пока загрузчик может писать следующий круг.
+    struct EventSlot {
+        stamp: AtomicU64,
+        base: AtomicU64,
+        /// `SizeOfImage << 8 | причина`.
+        size_reason: AtomicU64,
+        name_len: AtomicU64,
+        name: [AtomicU64; NAME_WORDS],
     }
+
+    impl EventSlot {
+        const fn new() -> Self {
+            Self {
+                stamp: AtomicU64::new(0),
+                base: AtomicU64::new(0),
+                size_reason: AtomicU64::new(0),
+                name_len: AtomicU64::new(0),
+                name: [const { AtomicU64::new(0) }; NAME_WORDS],
+            }
+        }
+    }
+
+    /// Кольцо снимков событий загрузчика: событие `g` — в слоте
+    /// `g % EVENTS`.
+    static EVENT_RING: [EventSlot; EVENTS] = [const { EventSlot::new() }; EVENTS];
+    /// Писатель кольца (уведомления идут под блокировкой загрузчика, но
+    /// кольцо на это не полагается). Читатели его не берут — обратный
+    /// вызов никогда не ждёт коллектор.
+    static WRITER: AtomicBool = AtomicBool::new(false);
+
+    /// Событие загрузчика ([`module_events`]).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct ModuleEvent {
+        /// Выгрузка (иначе загрузка).
+        pub(crate) unloaded: bool,
+        /// Адрес загрузки.
+        pub(crate) base: u64,
+        /// Размер образа.
+        pub(crate) size: u64,
+        /// Полный путь (не длиннее 512 символов).
+        pub(crate) path: String,
+    }
+
+    /// Обратный вызов загрузчика: снимок события в кольцо, затем
+    /// поколение. Идёт под блокировкой загрузчика — без выделений и без
+    /// блокировок, общих с кем-то, кто ждёт загрузчик (только спин между
+    /// самими уведомлениями).
+    unsafe extern "system" fn on_dll(reason: u32, data: *const DllNotification, _ctx: *mut c_void) {
+        while WRITER
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let g = MODULE_GEN.load(Ordering::Relaxed);
+        let slot = &EVENT_RING[(g % EVENTS as u64) as usize];
+        slot.stamp.store(WRITING, Ordering::Relaxed);
+        fence(Ordering::Release);
+        // SAFETY: загрузчик передаёт `LDR_DLL_NOTIFICATION_DATA`,
+        // действительные на время вызова (null не бывает — проверено).
+        let info = unsafe { data.as_ref() };
+        let (base, size, name) = info.map_or((0, 0, core::ptr::null()), |d| {
+            (d.base as u64, u64::from(d.size), d.full_name)
+        });
+        slot.base.store(base, Ordering::Relaxed);
+        slot.size_reason
+            .store(size << 8 | u64::from(reason & 0xFF), Ordering::Relaxed);
+        // SAFETY: `FullDllName` — `UNICODE_STRING` загрузчика, живая на
+        // время вызова (или null).
+        let name = unsafe { name.as_ref() };
+        let (buf, chars) = name
+            .filter(|n| !n.buffer.is_null())
+            .map_or((core::ptr::null(), 0), |n| {
+                (n.buffer.cast_const(), usize::from(n.length) / 2)
+            });
+        let chars = chars.min(NAME_CHARS);
+        for w in 0..chars.div_ceil(4) {
+            let mut word = 0u64;
+            for k in 0..4 {
+                let i = w * 4 + k;
+                if i < chars {
+                    let at = buf.wrapping_add(i);
+                    // SAFETY: `i < Length / 2` — символ внутри буфера
+                    // строки загрузчика; невыровненное чтение на всякий
+                    // случай.
+                    let c = unsafe { at.read_unaligned() };
+                    word |= u64::from(c) << (16 * k);
+                }
+            }
+            slot.name[w].store(word, Ordering::Relaxed);
+        }
+        slot.name_len.store(chars as u64, Ordering::Relaxed);
+        slot.stamp.store(g + 1, Ordering::Release);
+        MODULE_GEN.store(g + 1, Ordering::Release);
+        WRITER.store(false, Ordering::Release);
+    }
+
+    /// События загрузчика с номерами `from..to` (поколения, см.
+    /// [`module_generation`]) по порядку. `None` — часть уже перезаписана
+    /// (больше [`EVENTS`] событий) или пишется прямо сейчас.
+    pub(crate) fn module_events(from: u64, to: u64) -> Option<Vec<ModuleEvent>> {
+        if to.saturating_sub(from) > EVENTS as u64 {
+            return None;
+        }
+        let mut out = Vec::new();
+        for g in from..to {
+            let slot = &EVENT_RING[(g % EVENTS as u64) as usize];
+            let stamp = slot.stamp.load(Ordering::Acquire);
+            if stamp != g + 1 {
+                return None;
+            }
+            let base = slot.base.load(Ordering::Relaxed);
+            let size_reason = slot.size_reason.load(Ordering::Relaxed);
+            let chars = (slot.name_len.load(Ordering::Relaxed) as usize).min(NAME_CHARS);
+            let mut name = Vec::with_capacity(chars);
+            for w in 0..chars.div_ceil(4) {
+                let word = slot.name[w].load(Ordering::Relaxed);
+                for k in 0..4 {
+                    if w * 4 + k < chars {
+                        name.push((word >> (16 * k)) as u16);
+                    }
+                }
+            }
+            fence(Ordering::Acquire);
+            if slot.stamp.load(Ordering::Relaxed) != stamp {
+                return None;
+            }
+            out.push(ModuleEvent {
+                unloaded: size_reason & 0xFF == REASON_UNLOADED,
+                base,
+                size: size_reason >> 8,
+                path: String::from_utf16_lossy(&name),
+            });
+        }
+        Some(out)
+    }
+
+    /// `LDR_ADDREF_DLL_PIN`: модуль не выгружается до конца процесса.
+    const LDR_ADDREF_DLL_PIN: u32 = 1;
 
     /// Подписаться на загрузку и выгрузку модулей (один раз на процесс):
     /// кэши рецептов раскрутки потоков и кэш модулей журнала сбрасываются
-    /// по поколению ([`module_generation`]).
+    /// по поколению ([`module_generation`]), снимки событий — в кольцо
+    /// ([`module_events`]).
+    ///
+    /// Отписки нет, поэтому модуль с обработчиком (этот крейт — exe или
+    /// DLL, куда он собран) **закрепляется** до конца процесса
+    /// (`LdrAddRefDll` с `LDR_ADDREF_DLL_PIN`): выгрузка DLL со стеками
+    /// иначе оставила бы загрузчику обработчик в освобождённом коде.
+    /// Закрепить не удалось — подписки нет (поколение не растёт: кэш
+    /// рецептов не сбрасывается, модули журнала — по текущему состоянию).
     pub fn watch_modules() {
         if WATCHING.swap(true, Ordering::AcqRel) {
             return;
         }
+        let mut own: *mut c_void = null_mut();
+        let handler = on_dll as *const () as *mut c_void;
+        // SAFETY: `own` — записываемый указатель; адрес обработчика —
+        // число (функция ищет его в списке образов, память не читает).
+        let found = unsafe { RtlPcToFileHeader(handler, &raw mut own) };
+        if found.is_null() || own.is_null() {
+            return;
+        }
+        // SAFETY: `own` — база загруженного образа с этим кодом (найдена
+        // выше; образ выполняется — не выгружен); закрепление только
+        // запрещает его выгрузку, память не трогает.
+        if unsafe { LdrAddRefDll(LDR_ADDREF_DLL_PIN, own) } < 0 {
+            return;
+        }
         let mut cookie: *mut c_void = null_mut();
         // SAFETY: обратный вызов — `extern "system"` с сигнатурой
-        // `PLDR_DLL_NOTIFICATION_FUNCTION`, статический (живёт всю жизнь
-        // процесса; отписки нет); контекст не нужен; `cookie` —
-        // записываемое слово.
+        // `PLDR_DLL_NOTIFICATION_FUNCTION` в образе, закреплённом выше до
+        // конца процесса (отписка не нужна); контекст не нужен; `cookie`
+        // — записываемое слово.
         let _ = unsafe { LdrRegisterDllNotification(0, on_dll, null_mut(), &raw mut cookie) };
     }
 
@@ -279,6 +446,42 @@ mod imp {
         };
         let (rip, new_rsp, new_rbp) = (word(RIP), word(RSP), word(RBP));
         (new_rsp > lo && new_rsp <= hi).then_some((rip, new_rsp, new_rbp))
+    }
+
+    /// Рабочий набор процесса, байт (`NtQueryInformationProcess`,
+    /// `ProcessVmCounters`): для проверки, что заведение таблицы не трогает
+    /// её страницы (тесты).
+    pub(crate) fn working_set() -> Option<u64> {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtQueryInformationProcess(
+                process: *mut c_void,
+                class: u32,
+                info: *mut c_void,
+                len: u32,
+                ret: *mut u32,
+            ) -> i32;
+        }
+        /// `ProcessVmCounters`.
+        const VM_COUNTERS: u32 = 3;
+        // `NtCurrentProcess()`.
+        let current = usize::MAX as *mut c_void;
+        // `VM_COUNTERS` x64/AArch64: 11 слов; `WorkingSetSize` — пятое.
+        let mut counters = [0u64; 11];
+        let mut ret = 0u32;
+        // SAFETY: буфер — 88 записываемых байт (`VM_COUNTERS` 64-битных
+        // целей), длина передана точно; `ret` — записываемое слово;
+        // псевдодескриптор текущего процесса.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                current,
+                VM_COUNTERS,
+                counters.as_mut_ptr().cast(),
+                88,
+                &raw mut ret,
+            )
+        };
+        (status >= 0).then_some(counters[4])
     }
 
     /// Адрес `pc` — внутри загруженного образа (`RtlPcToFileHeader`:
@@ -644,6 +847,20 @@ mod imp {
     /// Уведомлений загрузчика нет.
     pub fn watch_modules() {}
 
+    /// Событие загрузчика (на цели их нет).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct ModuleEvent {
+        pub(crate) unloaded: bool,
+        pub(crate) base: u64,
+        pub(crate) size: u64,
+        pub(crate) path: String,
+    }
+
+    /// Событий нет: поколение всегда 0.
+    pub(crate) fn module_events(from: u64, to: u64) -> Option<Vec<ModuleEvent>> {
+        (from >= to).then(Vec::new)
+    }
+
     /// Поколение модулей — всегда 0.
     #[must_use]
     pub fn module_generation() -> u64 {
@@ -651,8 +868,11 @@ mod imp {
     }
 }
 
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) use imp::working_set;
 pub use imp::{
     MAX_FRAMES, capture, capture_os, function_start, module_generation, module_of, watch_modules,
 };
+pub(crate) use imp::{ModuleEvent, module_events};
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use imp::{exception_table, in_image, lookup_function, virtual_unwind};
