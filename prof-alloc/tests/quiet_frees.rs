@@ -45,9 +45,12 @@ fn frees_are_written_everywhere_and_internal_blocks_stay_silent() {
     };
     col.update();
     col.update();
+    // Освобождения без выделения — оба вида: блоки сценария выделены
+    // после начала учёта, и сирота с новым адресом (записанное
+    // освобождение внутреннего блока) попала бы в `pre_start_frees`.
     let (unknown_before, missed_before) = {
         let i = col.capture().mem().integrity();
-        (i.unknown_frees, i.missed_frees)
+        (i.unknown_frees + i.pre_start_frees, i.missed_frees)
     };
 
     // 1. Блок программы освобождает внутренний поток.
@@ -101,7 +104,7 @@ fn frees_are_written_everywhere_and_internal_blocks_stay_silent() {
     let m = cap.mem();
     let integrity = m.integrity();
     assert_eq!(
-        integrity.unknown_frees - unknown_before,
+        integrity.unknown_frees + integrity.pre_start_frees - unknown_before,
         0,
         "освобождений без выделения нет: {integrity:?}"
     );

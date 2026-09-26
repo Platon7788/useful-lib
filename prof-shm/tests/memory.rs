@@ -9,6 +9,13 @@
 //! «освобождений без выделения», ни потерянных освобождений, ни ложных
 //! утечек. Свой процесс: учёт памяти пишет только установленный
 //! профайлер.
+//!
+//! Здесь нарезка выдач приёма между сообщениями одного слива зависит от
+//! планировщика (поток приёма обычно забирает слив целиком), поэтому
+//! этот тест неверную границу слива ловит не всегда. Детерминированная
+//! проверка границы — `server::tests::flush_split_across_messages_is_whole_only_at_flush_end`
+//! (тот же путь «продюсер → сообщения → входящий слив → приём», выдача
+//! на каждое сообщение; без флага — красный).
 
 #![cfg(windows)]
 
@@ -110,6 +117,7 @@ fn flushes_spanning_many_messages_give_no_false_leaks_or_orphans() {
     let m = cap.mem();
     let integrity = m.integrity();
     assert_eq!(integrity.unknown_frees, 0, "{integrity:?}");
+    assert_eq!(integrity.pre_start_frees, 0, "{integrity:?}");
     assert_eq!(integrity.missed_frees, 0, "{integrity:?}");
     assert_eq!(m.totals().allocs, total + 1);
     assert_eq!(m.totals().frees, total + 1);

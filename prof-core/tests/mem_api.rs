@@ -147,7 +147,8 @@ fn byte_sampling_estimates_the_total_and_tracks_only_samples() {
     let m = c.mem();
     assert_eq!(m.totals().frees - before, sampled.len() as u64);
     assert_eq!(m.live_bytes(), 0);
-    assert_eq!(m.integrity().unknown_frees, 0);
+    let i = m.integrity();
+    assert_eq!(i.unknown_frees + i.pre_start_frees, 0, "{i:?}");
     mem::set_sample_bytes(0);
     // Смена шага семплинга — перезапуск учёта.
     drain(p, &mut c);

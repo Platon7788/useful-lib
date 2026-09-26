@@ -117,8 +117,12 @@ pub struct MemSummary {
     pub sampled: bool,
     /// Шаг семплинга, байт (0 — каждое выделение).
     pub sample_bytes: u64,
-    /// Освобождений неизвестных адресов (за всё время).
+    /// Освобождений без выделения после начала учёта — аномалия (за всё
+    /// время; [`crate::MemIntegrity::unknown_frees`]).
     pub unknown_frees: u64,
+    /// Освобождений блоков, выделенных до начала учёта — не аномалия (за
+    /// всё время; [`crate::MemIntegrity::pre_start_frees`]).
+    pub pre_start_frees: u64,
     /// Потерянных освобождений (за всё время).
     pub missed_frees: u64,
     /// Потери событий в захвате — числа неполные.
@@ -1121,6 +1125,7 @@ impl State {
             sampled: m.is_sampled(),
             sample_bytes: m.sample_bytes(),
             unknown_frees: integrity.unknown_frees,
+            pre_start_frees: integrity.pre_start_frees,
             missed_frees: integrity.missed_frees,
             incomplete: !capture.integrity().is_complete(),
             ..MemSummary::default()

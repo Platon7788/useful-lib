@@ -277,21 +277,7 @@ impl Session {
                     st.dropped_bytes += payload.len() as u64;
                     return Err(ByeReason::Protocol);
                 }
-                let (mut dropped, mut dropped_bytes) = (0u64, 0u64);
-                let mut accept = |block: &[u8], always: bool| {
-                    if !push(&mut inbox, block, always) {
-                        dropped += 1;
-                        dropped_bytes += block.len() as u64;
-                    }
-                };
-                if h.ty == proto::DEFS {
-                    accept(payload, true);
-                } else {
-                    for block in proto::blocks(payload) {
-                        accept(block, false);
-                    }
-                    inbox.flush_end = h.flags & proto::FLAG_FLUSH_END != 0;
-                }
+                let (dropped, dropped_bytes) = receive_blocks(&mut inbox, h.ty, h.flags, payload);
                 drop(inbox);
                 if dropped > 0 {
                     let mut st = lock(&self.stats);
@@ -309,6 +295,28 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// `DEFS` / `DATA` → входящий слив (граница слива продюсера — по
+/// [`proto::FLAG_FLUSH_END`] последнего `DATA`). Возвращает выброшенные
+/// блоки и их байты ([`push`]).
+fn receive_blocks(inbox: &mut Inbox, ty: u8, flags: u8, payload: &[u8]) -> (u64, u64) {
+    let (mut dropped, mut dropped_bytes) = (0u64, 0u64);
+    let mut accept = |inbox: &mut Inbox, block: &[u8], always: bool| {
+        if !push(inbox, block, always) {
+            dropped += 1;
+            dropped_bytes += block.len() as u64;
+        }
+    };
+    if ty == proto::DEFS {
+        accept(inbox, payload, true);
+    } else {
+        for block in proto::blocks(payload) {
+            accept(inbox, block, false);
+        }
+        inbox.flush_end = flags & proto::FLAG_FLUSH_END != 0;
+    }
+    (dropped, dropped_bytes)
 }
 
 /// Блок во входящий слив. Блок потока сверх [`INBOX_LIMIT`] (приём не
@@ -621,6 +629,7 @@ impl Drop for ShmServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::producer::data_payloads;
 
     /// Граница целых сливов (`FLAG_FLUSH_END`): вход, кончающийся
     /// сообщением с флагом, отдаётся приёму с `whole_flush = true`;
@@ -642,5 +651,175 @@ mod tests {
             source.take(&mut out, &mut stats);
             assert_eq!(out.whole_flush, whole, "флаги {flags}");
         }
+    }
+
+    /// Слив продюсера из блоков `(поток, байты)`.
+    fn flush_of(blocks: Vec<(u32, Vec<u8>)>) -> Snapshot {
+        let mut snap = Snapshot::new();
+        snap.blocks = blocks
+            .into_iter()
+            .map(|(stream_id, bytes)| WireBlock {
+                stream_id,
+                bytes,
+                meta: BlockMeta::default(),
+            })
+            .collect();
+        snap
+    }
+
+    /// Пар выделение/освобождение в блоке потоков-«наполнителей»: блок —
+    /// больше половины сообщения `DATA`.
+    const PAIRS: u64 = 1_700;
+
+    /// Блок потока `thread` (в `w` уже начат) — пары выделение/освобождение
+    /// своих адресов от `t0`: больше половины сообщения `DATA`.
+    fn fill(w: &mut prof_core::format::BlockWriter, thread: u32, t0: u64) {
+        let base = u64::from(thread) << 32;
+        for k in 0..PAIRS {
+            let t = t0 + 100 + k * 150;
+            w.mem_alloc(
+                t,
+                &prof_core::format::AllocRecord {
+                    ptr: base + k * 64,
+                    size: 64,
+                    align: 8,
+                    ..prof_core::format::AllocRecord::default()
+                },
+            );
+            w.mem_free(t + 100, base + k * 64, 0, 0);
+        }
+    }
+
+    /// Блок — на своё сообщение `DATA`.
+    fn big(bytes: Vec<u8>) -> Vec<u8> {
+        assert!(
+            bytes.len() > proto::MAX_PAYLOAD / 2
+                && bytes.len() <= prof_core::format::MAX_BLOCK_BYTES,
+            "{}",
+            bytes.len()
+        );
+        bytes
+    }
+
+    /// Сливы сценария: освобождающий поток зарегистрирован первым — его
+    /// блок в сливе **раньше** блока выделяющего (кольца — в порядке
+    /// регистрации); освобождения — сразу за выделением на другом потоке,
+    /// адреса переиспользуются. Блоки потоков, кроме выделяющего, — каждый
+    /// на своё сообщение `DATA`: слив идёт 4 сообщениями, выделения — в
+    /// последнем.
+    fn cross_thread_flushes() -> Vec<Snapshot> {
+        use prof_core::format::{AllocRecord, BlockWriter};
+        let alloc = |ptr: u64| AllocRecord {
+            ptr,
+            size: 64,
+            align: 8,
+            ..AllocRecord::default()
+        };
+        let mut w = BlockWriter::new();
+        let mut seq = [0u64; 6];
+        let mut begin = |w: &mut BlockWriter, thread: u32| {
+            w.begin(Vec::new(), thread, seq[thread as usize], 0);
+            seq[thread as usize] += 1;
+        };
+        let mut flushes = Vec::new();
+        for f in 0..3u64 {
+            let t0 = 1_000_000 + f * 1_000_000;
+            let mut blocks = Vec::new();
+            // Поток 2 — освобождающий: адреса потока 1, выделенные чуть
+            // раньше (0x1000 — дважды: адрес переиспользован).
+            begin(&mut w, 2);
+            w.mem_free(t0 + 20, 0x1000, 0, 0);
+            w.mem_free(t0 + 40, 0x2000, 0, 0);
+            w.mem_free(t0 + 60, 0x1000, 0, 0);
+            fill(&mut w, 2, t0);
+            w.mem_alloc(t0 + 900_000, &alloc(0x9000));
+            w.mem_free(t0 + 900_010, 0x9000, 0, 0);
+            blocks.push((2, big(w.finish())));
+            // Потоки 3–5: свои пары выделение/освобождение.
+            for th in 3..=5u32 {
+                begin(&mut w, th);
+                fill(&mut w, th, t0);
+                blocks.push((th, big(w.finish())));
+            }
+            // Поток 1 — выделяющий, последним в сливе.
+            begin(&mut w, 1);
+            w.mem_alloc(t0 + 10, &alloc(0x1000));
+            w.mem_alloc(t0 + 30, &alloc(0x2000));
+            w.mem_alloc(t0 + 50, &alloc(0x1000));
+            blocks.push((1, w.finish()));
+            flushes.push(flush_of(blocks));
+        }
+        flushes
+    }
+
+    /// Принять сообщения `DATA` через входящий слив сессии, отдавая приёму
+    /// каждое **отдельно** (приём успевает между сообщениями одного слива —
+    /// худший случай нарезки). `honor_flag == false` — вьюер, считающий
+    /// целым сливом любую выдачу (без `FLAG_FLUSH_END`).
+    fn ingest_messages(payloads: &[(u8, Vec<u8>)], honor_flag: bool) -> prof_core::Capture {
+        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let mut source = InboxSource(Arc::clone(&inbox));
+        let mut stats = CollectorStats::default();
+        let mut snap = Snapshot::new();
+        let mut capture = prof_core::Capture::new();
+        lock(&inbox).info = Some(Arc::new(StreamInfo::default()));
+        for (flags, payload) in payloads {
+            let (dropped, _) = receive_blocks(&mut lock(&inbox), proto::DATA, *flags, payload);
+            assert_eq!(dropped, 0);
+            source.take(&mut snap, &mut stats);
+            if !honor_flag {
+                snap.whole_flush = true;
+            }
+            capture.ingest(&snap);
+        }
+        capture
+    }
+
+    /// Граница целых сливов (`FLAG_FLUSH_END`) в сквозном пути
+    /// «продюсер → сообщения → входящий слив → приём»: слив, разбитый на
+    /// несколько сообщений, освобождение блока потока A потоком B в
+    /// сообщении **раньше** выделения, переиспользование адресов, выдачи
+    /// режутся между сообщениями одного слива. С флагом — ни сирот, ни
+    /// потерянных освобождений, ни ложных утечек. Вьюер, считающий целым
+    /// сливом любую выдачу, на том же входе ошибается (проверка, что
+    /// сценарий ловит ошибку, ради которой флаг сделан).
+    #[test]
+    fn flush_split_across_messages_is_whole_only_at_flush_end() {
+        let payloads = data_payloads(&cross_thread_flushes());
+        let ends = payloads
+            .iter()
+            .filter(|(f, _)| f & proto::FLAG_FLUSH_END != 0)
+            .count();
+        assert_eq!(ends, 3, "флаг — на последнем сообщении каждого слива");
+        assert_eq!(payloads.len(), 12, "слив — 4 сообщения");
+
+        let summary = |c: &prof_core::Capture| {
+            let m = c.mem();
+            let i = m.integrity();
+            (
+                i.unknown_frees + i.pre_start_frees,
+                i.missed_frees,
+                m.live_len(),
+                m.totals().allocs,
+                m.totals().frees,
+            )
+        };
+        let pairs = 3 * (3 + 4 * PAIRS + 1);
+        let good = ingest_messages(&payloads, true);
+        assert_eq!(good.mem().pending_len(), 0, "граница целого слива");
+        assert_eq!(
+            summary(&good),
+            (0, 0, 0, pairs, pairs),
+            "{:?}",
+            good.mem().integrity()
+        );
+
+        let bad = ingest_messages(&payloads, false);
+        let (orphans, missed, live, ..) = summary(&bad);
+        assert!(
+            orphans > 0 && live > 0,
+            "без флага: сироты {orphans}, потерянные {missed}, живые {live} — \
+             сценарий должен ловить неверную границу слива"
+        );
     }
 }

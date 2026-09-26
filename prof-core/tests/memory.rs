@@ -243,7 +243,7 @@ fn rich_capture() -> Capture {
     );
     w.zone_end(300, false);
     w.mem_free(310, 0xC, 2, 0);
-    w.mem_free(320, 0xFFFF, 0, 0); // неизвестный адрес
+    w.mem_free(320, 0xFFFF, 0, 0); // блок, выделенный до начала учёта
     c.ingest_block(&w.finish());
     w.begin(Vec::new(), 0, 1, 0);
     w.mem_sample_mark(350, 0);
@@ -263,7 +263,8 @@ fn rich_capture() -> Capture {
 fn saved_history_keeps_memory() {
     let c = rich_capture();
     let m = c.mem();
-    assert_eq!(m.integrity().unknown_frees, 1);
+    assert_eq!(m.integrity().pre_start_frees, 1);
+    assert_eq!(m.integrity().unknown_frees, 0);
     assert_eq!(m.live_len(), 3, "A (старое), D, E");
     assert_eq!(m.uncertain().1, 1000 + 40, "живые до перезапуска");
     let mut bytes = Vec::new();
@@ -591,8 +592,13 @@ fn assert_clean(c: &Capture, events: usize, what: &str) {
     assert_eq!(m.live_bytes(), 0, "{what}");
     assert_eq!(m.total().last(), 0, "{what}");
     assert_eq!(
-        (i.unknown_frees, i.missed_frees, i.lost_frees),
-        (0, 0, 0),
+        (
+            i.unknown_frees,
+            i.pre_start_frees,
+            i.missed_frees,
+            i.lost_frees
+        ),
+        (0, 0, 0, 0),
         "{what}"
     );
     assert_eq!(m.events().len(), events, "{what}");
@@ -695,8 +701,9 @@ fn block_per_packet_ingest_costs_about_the_same_as_whole_flushes() {
 #[test]
 fn silent_thread_does_not_freeze_the_memory_frontier() {
     // Поток 2 выделил и замолчал; поток 1 пишет дальше блоками. Сирота
-    // (освобождение неизвестного адреса) окончательна через `settle_ns`,
-    // а не держится вечно; отложенных событий — не больше окна.
+    // (освобождение блока, выделенного до начала учёта) окончательна
+    // через `settle_ns`, а не держится вечно; отложенных событий — не
+    // больше окна.
     let mut c = Capture::new();
     c.set_settle_ns(1_000_000);
     let mut w = BlockWriter::new();
@@ -713,7 +720,12 @@ fn silent_thread_does_not_freeze_the_memory_frontier() {
     }
     let m = c.mem();
     // Конец истории ≈ 9,9 мс, окно 1 мс: сироты старше 8,9 мс — окончательны.
-    assert!(m.integrity().unknown_frees >= 85, "{:?}", m.integrity());
+    assert!(m.integrity().pre_start_frees >= 85, "{:?}", m.integrity());
+    assert_eq!(
+        m.integrity().unknown_frees,
+        0,
+        "адреса сирот не встречались"
+    );
     assert_eq!(m.pending_len(), 0, "знак — последний момент потока 1");
     assert_eq!(m.live_len(), 1, "блок молчащего потока жив");
 }
@@ -1081,4 +1093,135 @@ fn alloc_rules_count_every_leak_group_and_only_the_frame_thread_churn() {
         .find(|i| i.key().subject == "exit")
         .expect("живые на выходе");
     assert_eq!(exit.severity, Severity::Warn);
+}
+
+// ── Освобождения без выделения: до начала учёта или аномалия ────────────
+
+/// Сценарий классификации сирот (SPEC §5.6): блоки потоков 1 и 2 и
+/// отметка перезапуска учёта (поток 0) в `350`.
+fn orphan_blocks() -> Vec<(u32, Vec<u8>)> {
+    let mut w = BlockWriter::new();
+    let mut out = Vec::new();
+    w.begin(Vec::new(), 1, 0, 0);
+    // Блок, выделенный до начала учёта: освобождение — первое касание
+    // адреса. Адрес сразу переиспользован (кучи отдают его снова) — сирота
+    // окончательна позже касаний после неё, это не делает её аномалией.
+    w.mem_free(100, 0xA000, 0, 0);
+    w.mem_alloc(110, &alloc(0xA000, 8));
+    w.mem_free(120, 0xA000, 0, 0);
+    // Аномалия: адрес уже встречался с начала учёта (выделен и
+    // освобождён), второе освобождение — без выделения.
+    w.mem_alloc(130, &alloc(0xB000, 16));
+    w.mem_free(140, 0xB000, 0, 0);
+    w.mem_free(150, 0xB000, 0, 0);
+    // Освобождение блока потока 2, чьё выделение придёт позже (блоки
+    // потоков сливаются друг за другом) — не сирота.
+    w.mem_free(180, 0xE000, 0, 0);
+    // Своё пространство пула: то же правило по паре (пространство, адрес).
+    w.mem_free(190, 0xB000, 7, 0);
+    // Перед паузой: блок выделен и освобождён.
+    w.mem_alloc(200, &alloc(0xF000, 4));
+    w.mem_free(210, 0xF000, 0, 0);
+    out.push((1, w.finish()));
+    w.begin(Vec::new(), 2, 0, 0);
+    w.mem_alloc(170, &alloc(0xE000, 32));
+    w.mem_alloc(300, &alloc(0xC000, 64));
+    out.push((2, w.finish()));
+    // Пауза учёта (220..350): адрес 0xF000 выделен снова без записи.
+    w.begin(Vec::new(), 0, 0, 0);
+    w.mem_sample_mark(350, 0);
+    out.push((0, w.finish()));
+    w.begin(Vec::new(), 1, 1, 0);
+    // После перезапуска: блок, выделенный в паузе, — как до начала учёта,
+    // хотя адрес встречался до перезапуска.
+    w.mem_free(400, 0xF000, 0, 0);
+    // После перезапуска: аномалия.
+    w.mem_alloc(410, &alloc(0x1_0000, 8));
+    w.mem_free(420, 0x1_0000, 0, 0);
+    w.mem_free(430, 0x1_0000, 0, 0);
+    out.push((1, w.finish()));
+    // Хвост истории позже всех сирот: рубеж «конец истории» их проходит.
+    w.begin(Vec::new(), 2, 1, 0);
+    w.mem_alloc(1_000, &alloc(0x9_0000, 1));
+    w.mem_free(1_010, 0x9_0000, 0, 0);
+    out.push((2, w.finish()));
+    out
+}
+
+/// Живой приём блок за блоком (потоки сливаются друг за другом), затем
+/// граница целого слива с рубежом «конец истории».
+fn ingest_live(c: &mut Capture, blocks: &[(u32, Vec<u8>)]) {
+    for (_, b) in blocks {
+        c.ingest_block(b);
+    }
+    c.set_settle_ns(0);
+    c.begin_batch();
+}
+
+/// Ожидаемые счётчики сценария: `(unknown, pre_start, lost, missed)`.
+const ORPHANS: (u64, u64, u64, u64) = (2, 3, 0, 0);
+
+fn orphan_counts(c: &Capture) -> (u64, u64, u64, u64) {
+    let i = c.mem().integrity();
+    (
+        i.unknown_frees,
+        i.pre_start_frees,
+        i.lost_frees,
+        i.missed_frees,
+    )
+}
+
+#[test]
+fn orphan_frees_split_into_pre_start_and_anomalies() {
+    let mut c = Capture::new();
+    ingest_live(&mut c, &orphan_blocks());
+    assert_eq!(orphan_counts(&c), ORPHANS, "{:?}", c.mem().integrity());
+    let m = c.mem();
+    assert_eq!(m.pending_len(), 0);
+    // Живой — только 0xC000 (0xE000 сопоставлен с освобождением, пришедшим
+    // раньше выделения).
+    let live: Vec<u64> = m.live().map(|a| a.ptr).collect();
+    assert_eq!(live, [0xC000]);
+
+    // Загрузка файла (одной партией) — те же счётчики.
+    let mut file = Vec::new();
+    prof_core::format::StreamInfo::default().encode(&mut file);
+    for (_, b) in orphan_blocks() {
+        prof_core::format::put_block_frame(&mut file, &b);
+    }
+    let loaded = load_capture(&file).unwrap();
+    assert_eq!(orphan_counts(&loaded), ORPHANS);
+}
+
+#[test]
+fn ingesting_clone_rebuilds_first_touches_from_history() {
+    // Снимок получает индекс первых касаний «устаревшим» (без копии); клон,
+    // продолжающий приём, перестраивает его по хранимой истории — и видит
+    // аномалию по адресу, встречавшемуся до клонирования.
+    let blocks = orphan_blocks();
+    let mut c = Capture::new();
+    ingest_live(&mut c, &blocks[..3]);
+    let mut clone = c.snapshot();
+    ingest_live(&mut c, &blocks[3..]);
+    ingest_live(&mut clone, &blocks[3..]);
+    assert_eq!(orphan_counts(&c), ORPHANS);
+    assert_eq!(orphan_counts(&clone), ORPHANS);
+}
+
+#[test]
+fn orphan_of_a_thread_with_losses_is_neither_anomaly_nor_pre_start() {
+    let mut w = BlockWriter::new();
+    w.begin(Vec::new(), 1, 0, 0);
+    w.mem_alloc(100, &alloc(0x10, 8));
+    w.mem_free(110, 0x10, 0, 0);
+    let first = w.finish();
+    // Разрыв seq: блок 1 потерян.
+    w.begin(Vec::new(), 1, 2, 0);
+    w.mem_free(300, 0x10, 0, 0);
+    w.mem_free(310, 0x20, 0, 0);
+    w.mem_alloc(400, &alloc(0x30, 1));
+    let second = w.finish();
+    let mut c = Capture::new();
+    ingest_live(&mut c, &[(1, first), (1, second)]);
+    assert_eq!(orphan_counts(&c), (0, 0, 2, 0));
 }

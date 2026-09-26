@@ -2,6 +2,13 @@
 
 ## Не выпущено
 
+### Освобождения без выделения
+
+- Строка памяти: «N free(s) without an allocation after start» (аномалии,
+  `unknown_frees`) отдельно от «N free(s) of blocks allocated before
+  start» (`pre_start_frees`, не ошибка); в `--json` — ключ
+  `pre_start_frees`.
+
 ### Аудит фазы 6
 
 - Итоги утечек — по всем группам (`MemoryReport::leak_groups_total`,

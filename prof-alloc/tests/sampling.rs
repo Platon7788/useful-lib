@@ -90,7 +90,8 @@ fn byte_sampling_estimates_live_memory_from_few_weighted_samples() {
         left < actual * 0.05,
         "после освобождения осталось {left:.0}"
     );
-    assert_eq!(m.integrity().unknown_frees, 0);
+    let i = m.integrity();
+    assert_eq!(i.unknown_frees + i.pre_start_frees, 0, "{i:?}");
 }
 
 /// Дефект аудита фазы 6 (п. 1): отсчёт потока не засевался до первого

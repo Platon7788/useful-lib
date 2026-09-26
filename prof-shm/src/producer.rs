@@ -1157,6 +1157,32 @@ fn pack_blocks(
     dropped
 }
 
+/// Payload-ы `DATA` сливов профайлера `flushes` — так, как их шлёт
+/// продюсер (блоки слива по порядку, последний закрывает сообщение
+/// флагом [`proto::FLAG_FLUSH_END`]): для тестов приёма вьюера.
+#[cfg(test)]
+pub(crate) fn data_payloads(flushes: &[Snapshot]) -> Vec<(u8, Vec<u8>)> {
+    let mut blocks = Vec::new();
+    for snap in flushes {
+        let last = snap.blocks.len().saturating_sub(1);
+        for (i, b) in snap.blocks.iter().enumerate() {
+            blocks.push(Block {
+                id: blocks.len() as u64,
+                system: b.stream_id == 0,
+                flush_end: i == last,
+                bytes: Arc::from(&b.bytes[..]),
+            });
+        }
+    }
+    let mut out = Vec::new();
+    let mut payload = Vec::new();
+    let dropped = pack_blocks(0, &blocks, &mut payload, |flags, p| {
+        out.push((flags, p.to_vec()));
+    });
+    assert_eq!(dropped, 0);
+    out
+}
+
 /// Сообщение с заголовком и очередным номером.
 fn message(state: &State, ty: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
     let mut msg = Vec::with_capacity(proto::HEADER + payload.len());

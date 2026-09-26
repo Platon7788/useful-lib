@@ -45,6 +45,40 @@
 //! память), освобождения без выделения в этом потоке после потери —
 //! `lost_frees`, а не `unknown_frees`.
 //!
+//! # Освобождения без выделения: до начала учёта или аномалия
+//!
+//! Блок, выделенный до начала учёта (до `install`, в паузе учёта, до
+//! начала принятой истории), освобождается уже при учёте: освобождение
+//! записано, выделения нет. Это не ошибка — так ведёт себя любая
+//! программа, чья инициализация (окно, шрифты, сам профайлер) шла до
+//! включения учёта. Отличить его от настоящей аномалии (выделение после
+//! начала учёта не записано) по одному освобождению нельзя, по истории
+//! адреса — можно в одну сторону: блок, живой в момент начала учёта,
+//! занимает свой адрес непрерывно до своего освобождения, поэтому **до**
+//! этого освобождения с начала учёта (последнего перезапуска) адрес не
+//! встречается ни в одном событии. Значит, если адрес уже встречался
+//! (выделен или освобождён после начала учёта раньше сироты), блок
+//! выделен после начала учёта и его выделение не записано —
+//! `unknown_frees`, аномалия. Иначе — `pre_start_frees`, нейтрально:
+//! освобождение блока, выделенного до начала учёта (невидимая отсюда
+//! аномалия по никогда не встречавшемуся адресу тоже попадает сюда —
+//! этот счётчик верхняя оценка, `unknown_frees` — нижняя, без ложных
+//! срабатываний).
+//!
+//! Для этого приём держит «первое касание» адресов (`Touched`: адрес →
+//! самый ранний момент выделения освобождённого блока по нему — или его
+//! освобождения, если блок выделен до перезапуска; касание до
+//! перезапуска вытесняется новым). Сирота в `t` — аномалия, если первое
+//! касание её адреса раньше `t` и не раньше последнего перезапуска до
+//! `t`. Цена — запись 16 Б на каждый освобождавшийся адрес кучи (кучи
+//! переиспользуют адреса; худший случай — синтетика без повторов, бенч
+//! `memory`: ≈ +9 Б/событие). Индекс только для приёма, как у живого
+//! множества: снимок получает его «устаревшим» без копии, и клон,
+//! который сам начнёт принимать события, перестраивает его по хранимой
+//! истории (события, срезанные удержанием, и блоки своих пространств
+//! пулов там не учтены — классификация остаётся консервативной:
+//! аномалия не выдумывается).
+//!
 //! # Снимок
 //!
 //! Живое множество — слоты в кусочном хранилище с индексом только для
@@ -358,9 +392,17 @@ impl MemTotals {
 /// Счётчики целостности учёта памяти (за всё время приёма).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemIntegrity {
-    /// Освобождений неизвестных адресов (выделены до начала учёта или
-    /// выделение потеряно) — пропущены.
+    /// Освобождений без выделения **после начала учёта** (аномалия): адрес
+    /// с начала учёта (последнего перезапуска) уже встречался раньше
+    /// освобождения, значит блок выделен при учёте, а его выделение не
+    /// записано (или освобождение повторное). Пропущены. Потоки,
+    /// терявшие события, сюда не попадают — `lost_frees`. См. модуль,
+    /// «Освобождения без выделения».
     pub unknown_frees: u64,
+    /// Освобождений блоков, выделенных **до начала учёта** (до `install`,
+    /// в паузе учёта, до начала принятой истории): адрес с начала учёта
+    /// не встречался. Не аномалия — пропущены (размер блока неизвестен).
+    pub pre_start_frees: u64,
     /// Выделений, чьё освобождение потеряно: адрес выделен снова, блок
     /// считается освобождённым в момент нового выделения.
     pub missed_frees: u64,
@@ -1031,6 +1073,58 @@ struct Pending {
     op: Op,
 }
 
+/// Первое касание адресов с начала (последнего перезапуска) учёта:
+/// `(пространство, адрес) →` самый ранний момент выделения или
+/// освобождения блока по адресу, не раньше перезапуска. Только для
+/// приёма (см. модуль, «Освобождения без выделения»).
+#[derive(Debug, Default)]
+struct Touched {
+    /// Куча (пространство 0): ключ — только адрес, запись 16 Б.
+    heap: FastMap<u64, u64>,
+    /// Свои пространства пулов.
+    spaces: FastMap<(u32, u64), u64>,
+    /// Индекс верен (клон — устаревший, перестраивается по истории).
+    valid: bool,
+}
+
+impl Touched {
+    /// Первое касание адреса.
+    fn get(&self, space: u32, ptr: u64) -> Option<u64> {
+        if space == 0 {
+            self.heap.get(&ptr).copied()
+        } else {
+            self.spaces.get(&(space, ptr)).copied()
+        }
+    }
+
+    /// Касание адреса в `t` при перезапуске учёта `epoch` (последнем не
+    /// позже `t`): самое раннее касание с перезапуска; касание до него
+    /// вытесняется (блок, выделенный в паузе, мог занять встречавшийся
+    /// адрес).
+    fn touch(&mut self, space: u32, ptr: u64, t: u64, epoch: u64) {
+        let slot = if space == 0 {
+            self.heap.entry(ptr).or_insert(t)
+        } else {
+            self.spaces.entry((space, ptr)).or_insert(t)
+        };
+        *slot = if *slot < epoch { t } else { (*slot).min(t) };
+    }
+
+    /// Занятая куча, байт (запись и байт управления на ячейку).
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.heap.capacity() * (size_of::<(u64, u64)>() + 1)
+            + self.spaces.capacity() * (size_of::<((u32, u64), u64)>() + 1)
+    }
+}
+
+impl Clone for Touched {
+    /// Клон — устаревший индекс, без копии таблицы (снимку он не нужен).
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// Освобождение, выделение которого ещё не пришло.
 #[derive(Copy, Clone, Debug)]
 struct Orphan {
@@ -1084,6 +1178,8 @@ pub struct MemTrack {
     /// Потери событий потоков: поток → `(начало первой, конец последней)`,
     /// нс.
     losses: CowCell<FastMap<u32, (u64, u64)>>,
+    /// Первое касание адресов с начала учёта — только для приёма.
+    touched: Touched,
     /// Загрузка файла: партия — весь файл, порядок после сортировки
     /// окончателен (сирот и повторов нет).
     bulk: bool,
@@ -1705,7 +1801,8 @@ impl MemTrack {
             .remove_best(space, ptr, |e| (e.time_ns <= t).then_some(e.time_ns));
         match removed {
             Some(a) => self.free_event(&a, t, p.thread, p.callsite, realloc, 0),
-            None if self.bulk => self.integrity.unknown_frees += 1,
+            // Файл — весь по времени: всё раньше уже применено.
+            None if self.bulk => self.count_orphan(space, ptr, t, p.thread),
             None => self
                 .orphans
                 .get_mut()
@@ -1761,6 +1858,78 @@ impl MemTrack {
         });
         let bytes = i64::try_from(a.bytes).unwrap_or(i64::MAX);
         self.account(a.pool, t, -1, -bytes, fate);
+        let touch = self.free_touch(a.time_ns, t);
+        self.touch(a.space, a.ptr, touch);
+    }
+
+    /// Последний перезапуск учёта не позже `t` (0 — не было).
+    fn epoch_at(&self, t: u64) -> u64 {
+        let i = self.epochs.partition_point(|e| e.0 <= t);
+        i.checked_sub(1).map_or(0, |i| self.epochs[i].0)
+    }
+
+    /// Первое касание адреса освобождённым блоком `a` в `t`: его
+    /// выделение, если оно после перезапуска учёта, иначе само
+    /// освобождение (блок «неизвестной судьбы»).
+    fn free_touch(&self, alloc_ns: u64, t: u64) -> u64 {
+        if alloc_ns >= self.epoch_at(t) {
+            alloc_ns
+        } else {
+            t
+        }
+    }
+
+    /// Индекс первых касаний верен (клон перестраивает его по хранимой
+    /// истории: освобождения — по [`MemTrack::free_touch`]; блоки своих
+    /// пространств пулов — без пространства в событии — не учитываются,
+    /// консервативно).
+    fn ensure_touched(&mut self) {
+        if self.touched.valid {
+            return;
+        }
+        let mut touched = Touched {
+            valid: true,
+            ..Touched::default()
+        };
+        for e in self.events.view().iter() {
+            if e.is_alloc() || e.flags & mem_flags::OWN_SPACE != 0 {
+                continue;
+            }
+            let touch = self.free_touch(e.alloc_ns, e.time_ns);
+            touched.touch(0, e.ptr, touch, self.epoch_at(touch));
+        }
+        self.touched = touched;
+    }
+
+    /// Адрес `(space, ptr)` встретился в `t`.
+    fn touch(&mut self, space: u32, ptr: u64, t: u64) {
+        self.ensure_touched();
+        let epoch = self.epoch_at(t);
+        self.touched.touch(space, ptr, t, epoch);
+    }
+
+    /// Окончательное освобождение без выделения `(space, ptr)` в `t`
+    /// потоком `thread` (см. модуль, «Освобождения без выделения»): у
+    /// потока, терявшего события раньше, — `lost_frees`; адрес уже
+    /// встречался с начала учёта раньше — `unknown_frees` (аномалия);
+    /// иначе — `pre_start_frees` (блок выделен до начала учёта).
+    fn count_orphan(&mut self, space: u32, ptr: u64, t: u64, thread: u32) {
+        if self.losses.get(&thread).is_some_and(|l| l.0 < t) {
+            self.integrity.lost_frees += 1;
+        } else {
+            self.ensure_touched();
+            let epoch = self.epoch_at(t);
+            if self
+                .touched
+                .get(space, ptr)
+                .is_some_and(|f| f < t && f >= epoch)
+            {
+                self.integrity.unknown_frees += 1;
+            } else {
+                self.integrity.pre_start_frees += 1;
+            }
+        }
+        self.touch(space, ptr, t);
     }
 
     /// Самое раннее освобождение-сирота адреса не раньше `t`.
@@ -1798,9 +1967,9 @@ impl MemTrack {
         }
     }
 
-    /// Рубеж: сироты старше — освобождения неизвестных адресов (у потока,
-    /// терявшего события раньше сироты, — `lost_frees`); повторы старше —
-    /// потерянные освобождения.
+    /// Рубеж: сироты старше — окончательные освобождения без выделения
+    /// ([`MemTrack::count_orphan`]: до начала учёта, аномалия или после
+    /// потерь); повторы старше — потерянные освобождения.
     fn settle(&mut self, frontier: u64) {
         // Проверка без записи: сироты, общие со снимком, копируются, только
         // если есть что списать.
@@ -1809,24 +1978,22 @@ impl MemTrack {
             .values()
             .any(|l| l.iter().any(|o| o.time_ns < frontier))
         {
-            let (mut unknown, mut lost) = (0u64, 0u64);
-            let losses = &self.losses;
-            self.orphans.get_mut().retain(|_, list| {
+            let mut done: Vec<(u64, u32, u64, u32)> = Vec::new();
+            self.orphans.get_mut().retain(|&(space, ptr), list| {
                 list.retain(|o| {
                     let keep = o.time_ns >= frontier;
                     if !keep {
-                        if losses.get(&o.thread).is_some_and(|l| l.0 < o.time_ns) {
-                            lost += 1;
-                        } else {
-                            unknown += 1;
-                        }
+                        done.push((o.time_ns, space, ptr, o.thread));
                     }
                     keep
                 });
                 !list.is_empty()
             });
-            self.integrity.unknown_frees += unknown;
-            self.integrity.lost_frees += lost;
+            // По времени: вторая сирота адреса видит касание первой.
+            done.sort_unstable();
+            for (t, space, ptr, thread) in done {
+                self.count_orphan(space, ptr, t, thread);
+            }
         }
         if self.dups.iter().any(|d| d.2 < frontier) {
             let mut dups = std::mem::take(self.dups.get_mut());
@@ -2040,6 +2207,7 @@ impl MemTrack {
             + self.callsites.len() * size_of::<(u32, CallsiteMem)>() * 2
             + (self.pending.capacity() + self.batch.capacity()) * size_of::<Pending>()
             + self.out.capacity() * size_of::<MemEvent>()
+            + self.touched.heap_bytes()
             + self.total_delta.capacity() * size_of::<(u64, i64)>()
             + self
                 .orphans
@@ -2256,8 +2424,9 @@ mod tests {
         m.flush(550, 100);
         assert!(m.orphans.same_as(&snap.orphans));
         m.flush(u64::MAX, 1_000);
-        assert_eq!(m.integrity().unknown_frees, 1);
-        assert_eq!(snap.integrity().unknown_frees, 0);
+        // Адрес 0x9 с начала учёта не встречался: блок выделен до него.
+        assert_eq!(m.integrity().pre_start_frees, 1);
+        assert_eq!(snap.integrity().pre_start_frees, 0);
         assert_eq!(snap.orphans.len(), 1, "снимок не тронут");
     }
 

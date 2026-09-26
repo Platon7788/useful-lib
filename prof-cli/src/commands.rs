@@ -303,8 +303,15 @@ fn memory_line(c: &Capture, r: &MemoryReport) -> String {
     if s.unknown_frees + s.missed_frees > 0 {
         let _ = write!(
             line,
-            "; {} free(s) of unknown blocks, {} lost free(s)",
+            "; {} free(s) without an allocation after start, {} lost free(s)",
             s.unknown_frees, s.missed_frees
+        );
+    }
+    if s.pre_start_frees > 0 {
+        let _ = write!(
+            line,
+            "; {} free(s) of blocks allocated before start",
+            s.pre_start_frees
         );
     }
     if s.lost_frees > 0 {
@@ -401,7 +408,8 @@ fn memory_json(c: &Capture, r: &MemoryReport, top: usize) -> Value {
         "sampled": s.sampled, "sample_bytes": s.sample_bytes,
         "uncertain": { "blocks": s.uncertain.0, "bytes": s.uncertain.1 },
         "lost": { "blocks": s.lost.0, "bytes": s.lost.1 },
-        "unknown_frees": s.unknown_frees, "missed_frees": s.missed_frees,
+        "unknown_frees": s.unknown_frees, "pre_start_frees": s.pre_start_frees,
+        "missed_frees": s.missed_frees,
         "lost_frees": s.lost_frees,
         "leak_groups_total": r.leak_groups_total,
         "leak_bytes_total": r.leak_bytes_total,
