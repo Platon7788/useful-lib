@@ -184,10 +184,14 @@ allocations of the thread, `record_alloc` / `record_free` /
 `record_realloc` for your own allocators and arenas), byte sampling
 (`mem::set_sample_bytes`, unbiased weights), `mem::quiet()` for code whose
 allocations are not the program's (a viewer panel's frame, say),
-`mem::register_internal_thread(name)` for helper threads that must be quiet
-from their very first allocation (the start-up allocations of `std` run
-before any code of the thread), and `Profiler::record_mem_*` for direct
-records. The profiler's own call-site table is quiet too. Records `MemAlloc` / `MemFree` / `MemRealloc` /
+`mem::spawn_internal` / `mem::quiet_thread()` for helper threads (a TLS
+flag — the allocator hook never asks `std::thread::current`), and
+`Profiler::record_mem_*` for direct records. Allocations in quiet code are
+kept in a lock-free table of internal blocks; frees are recorded
+everywhere except for those blocks, so nothing freed by the profiler or
+inside quiet code turns into a false leak or an unknown free
+(`mem::alloc_hook` / `free_hook` / `realloc_hook` — the hook API used by
+`prof-alloc`). The profiler's own call-site table is quiet too. Records `MemAlloc` / `MemFree` / `MemRealloc` /
 `MemSampleMark`, `DefModule` / `DefCallstack` — format minor 2 (SPEC §3.4).
 
 ```rust
@@ -232,8 +236,20 @@ drained earlier) wait in the batch until the ingest frontier; lost frees
 are counted (`MemTrack::integrity`). `analysis::memory_report` gives the
 summary, top callsites (`MemOrder`), pools, leaks grouped by stack (or
 zone; `MemoryQuery::by_callsite` groups by the allocating zone even with
-stacks), churn per frame, growth without return, and
-`analysis::callstack_text` prints a stack as `module+offset`. Insights
+stacks; `leak_*_total` are the full totals before the group limit),
+per-stack rows (`MemoryReport::stacks`), churn per frame, growth without
+return (judged only on frames after the last accounting restart), and
+`analysis::callstack_text` prints a stack as `module+offset`. A live
+viewer keeps `analysis::MemoryReportCache`: the same report computed
+from the already counted prefix plus the new events (events cut by
+retention are subtracted per 64 K block, frames are appended) — 0.1 ms
+per refresh instead of ≈ 50 ms for 2 M events; equal to the full report
+(property test). `StackTree::build` turns the per-stack rows into a
+top-down or bottom-up allocation stack tree in `O(stacks × depth)`
+(frames are labelled `module+offset` via `write_frame_label` and a
+`FrameNames` resolver — plug symbols in later), `alloc_list` lists
+individual allocations of a window as event indices with free time and
+"unknown fate" (live only, pool, thread, minimum size). Insights
 `alloc.churn` / `alloc.leak` use budgets `[alloc] per_frame_max,
 bytes_per_frame_max, leak_frames, leak_min_bytes,
 live_at_exit_max_bytes`. Ingest: ≈ 0.4 s for 1.74 M events (262 k live),
@@ -322,7 +338,8 @@ assert!(report.has_errors());                            // frame.budget, zone.r
 | `analysis::find_zones` | all instances of a callsite / name / substring: exact summary, log and linear histograms, groups by thread/parent/text, next/prev, longest |
 | `analysis::overhead`, `data_loss` | instrumentation cost from the calibrated pair cost (`StreamInfo::zone_pair_ns`), flagged callsites; drops, `Gap` records (`Capture::gaps`), lost blocks |
 | `analysis::compare` | two captures matched by `(name, file, function)`: Δ time per frame or per call, bootstrap / Welch noise, symmetric significance |
-| `analysis::memory_report` | memory in a window: totals, peak, per-callsite alloc/free/net, pools, leaks grouped by stack, churn per frame, size histogram, growth without return; `callstack_text` |
+| `analysis::memory_report`, `MemoryReportCache` | memory in a window: totals, peak, per-callsite alloc/free/net, per-stack rows, pools, leaks grouped by stack (with full totals), churn per frame, size histogram, growth without return; incremental recompute for live captures; `callstack_text` |
+| `analysis::StackTree`, `alloc_list` | allocation stack tree (top-down / bottom-up, all or live, `FrameNames` resolver for labels); individual allocations of a window (event indices, free time, fate) |
 | `analysis::synth` | deterministic synthetic captures written through the real wire format (tests, benches) |
 | `insights::run`, `Rule`, `Budgets` | rules `frame.hitch`, `frame.budget`, `zone.budget`, `zone.regression`, `overhead.*`, `data.loss`, `data.restricted`, `thread.idle_main`, `zone.noisy`, `lock.hotspot`, `lock.long_hold`, `alloc.churn`, `alloc.leak`; reserved `thread.starved`; `Report` with evidence links (time range, callsite, thread, frame, lock, call stack) |
 
