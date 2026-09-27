@@ -34,9 +34,9 @@ pub use capture::{
     LiveAlloc, LockHold, LockKey, LockTrack, LockWaitSpan, LodRun, MEM_EVENT_ZONES, MemBucket,
     MemEvent, MemEventKind, MemIntegrity, MemSeries, MemTotals, MemTrack, MemoryUsage,
     MessageEvent, Module, NO_NODE, OPEN, PoolTrack, RecordingSettings, Retention, SIZE_BUCKETS,
-    ScopeStats, Series, SeriesKind, SizeHistogram, StateChange, StatsOrder, StatsQuery,
-    StatsScratch, ThreadWait, ThreadWaits, TimeRange, TreeQuery, WaitRun, WaitRuns, Zone, ZoneRef,
-    Zones, mem_flags,
+    ScopeStats, Series, SeriesBucket, SeriesKind, SizeHistogram, StateChange, StatsOrder,
+    StatsQuery, StatsScratch, ThreadWait, ThreadWaits, TimeRange, TreeQuery, WaitRun, WaitRuns,
+    Zone, ZoneRef, Zones, envelope_bucket_ns, mem_flags,
 };
 pub use clock::{CALIBRATION_WINDOW, ClockSource, clock_calibrated, invariant_tsc};
 pub use collector::{Collector, CollectorStats};

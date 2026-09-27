@@ -443,8 +443,17 @@ p50/p90/p95/p99 (log histogram, 16 buckets per octave, ≤ 3.125 % error;
 per frame. The
 whole-history call tree is maintained incrementally at ingest and
 retention. Frame sets are continuous (`FrameMark`) or discontinuous
-(`FrameStart`/`FrameEnd`); plots carry `PlotDef` (units, style, color);
-annotations, app info and clock calibration pairs are kept too.
+(`FrameStart`/`FrameEnd`); plots carry `PlotDef` (units, style, color).
+Plot and counter series keep a min/max pyramid (fan-out 16):
+`Series::envelope_into(range, buckets, &mut out)` gives one bucket per
+pixel on a **fixed time grid** (`envelope_bucket_ns`: a power-of-two width,
+buckets at multiples of it) with first/last point, min, max and count, so a
+one-sample spike stays visible at any pan or zoom and the line does not
+flicker while the window scrolls; `O(buckets × log n)`, no allocation per
+frame. `Series::value_range` is exact after retention (an outlier that left
+the history no longer stretches the scale), `value_range_in` gives a
+window's range. `MemSeries::envelope_aligned_into` is the same grid for
+memory usage series. Annotations, app info and clock calibration pairs are kept too.
 
 ## Analyze
 

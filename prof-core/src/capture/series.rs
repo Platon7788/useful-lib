@@ -14,8 +14,9 @@ use std::ops::Range;
 use crate::location::LocationId;
 
 use super::TimeRange;
-use super::chunked::{ChunkSlice, ChunkedVec};
+use super::chunked::{ChunkCursor, ChunkSlice, ChunkedVec};
 use super::cow::CowCell;
+use super::minmax::MinMaxPyramid;
 
 /// Набор кадров одного колсайта.
 ///
@@ -317,6 +318,35 @@ impl FrameData {
     }
 }
 
+/// Корзина огибающей графика или счётчика ([`Series::envelope_into`]).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SeriesBucket {
+    /// Начало корзины сетки, нс (кратно ширине корзины).
+    pub start_ns: u64,
+    /// Конец корзины, нс (исключительно).
+    pub end_ns: u64,
+    /// Точек в корзине (≥ 1).
+    pub count: u64,
+    /// Первая точка корзины `(время, значение)`.
+    pub first: (u64, f64),
+    /// Последняя точка корзины.
+    pub last: (u64, f64),
+    /// Наименьшее конечное значение (`NaN` — конечных нет).
+    pub min: f64,
+    /// Наибольшее конечное значение (`NaN` — конечных нет).
+    pub max: f64,
+}
+
+/// Ширина корзины огибающей ([`Series::envelope_into`],
+/// [`super::MemSeries::envelope_aligned_into`]) окна `range` на `buckets`
+/// корзин: наименьшая степень двойки нс, не меньше `range.len() /
+/// buckets` (≥ 1 нс). Зависит только от длины окна — не от его начала.
+#[must_use]
+pub fn envelope_bucket_ns(range: TimeRange, buckets: usize) -> u64 {
+    let raw = range.len().div_ceil((buckets as u64).max(1)).max(1);
+    raw.checked_next_power_of_two().unwrap_or(1 << 63)
+}
+
 /// Вид ряда.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SeriesKind {
@@ -339,8 +369,10 @@ struct SeriesData {
     points: ChunkedVec<(u64, f64)>,
     /// Поток, записавший точку (параллельно `points`).
     threads: ChunkedVec<u32>,
-    min: f64,
-    max: f64,
+    /// Абсолютный номер точки `points[0]` (удержание срезает начало).
+    first_abs: u64,
+    /// Пирамида min/max значений точек (огибающая, диапазон значений).
+    pyramid: MinMaxPyramid,
     /// Сумма приростов счётчика.
     total: f64,
     /// Накопленное значение перед первой хранимой точкой (после удаления
@@ -357,8 +389,8 @@ impl Default for SeriesData {
             total_before_first: 0.0,
             points: ChunkedVec::default(),
             threads: ChunkedVec::default(),
-            min: f64::INFINITY,
-            max: f64::NEG_INFINITY,
+            first_abs: 0,
+            pyramid: MinMaxPyramid::default(),
         }
     }
 }
@@ -385,16 +417,13 @@ impl Series {
             d.push_delta(t, if v.is_finite() { v } else { 0.0 }, thread);
             return;
         }
-        if v.is_finite() {
-            d.min = d.min.min(v);
-            d.max = d.max.max(v);
-        }
         let at = match d.points.last() {
             Some(&(last, _)) if t < last => d.points.view().partition_point(|p| p.0 <= t),
             _ => d.points.len(),
         };
         d.points.insert(at, (t, v));
         d.threads.insert(at, thread);
+        d.index_from(at);
     }
 
     /// Колсайт.
@@ -437,11 +466,129 @@ impl Series {
         points.slice(from..to.max(from))
     }
 
-    /// Диапазон конечных значений за всю историю, `None` — нет точек.
+    /// Диапазон конечных значений хранимых точек, `None` — ни одного
+    /// конечного значения. Точки, срезанные удержанием, в него не входят:
+    /// выброс, ушедший из истории, шкалу больше не держит. `O(log n)` по
+    /// пирамиде min/max ряда.
     #[must_use]
     pub fn value_range(&self) -> Option<(f64, f64)> {
         let d = &*self.data;
-        (d.min <= d.max).then_some((d.min, d.max))
+        let m = d
+            .pyramid
+            .query(d.points.view(), d.first_abs, 0, d.points.len());
+        (!m.is_empty()).then_some((m.min, m.max))
+    }
+
+    /// Диапазон конечных значений точек окна `range` (без соседних точек
+    /// за его краями), `None` — ни одного. `O(log n)`.
+    #[must_use]
+    pub fn value_range_in(&self, range: TimeRange) -> Option<(f64, f64)> {
+        let d = &*self.data;
+        let points = d.points.view();
+        let from = points.partition_point(|p| p.0 < range.start_ns);
+        let to = from + points.tail(from).partition_point(|p| p.0 < range.end_ns);
+        let m = d.pyramid.query(points, d.first_abs, from, to);
+        (!m.is_empty()).then_some((m.min, m.max))
+    }
+
+    /// Огибающая окна для отрисовки: корзины **сетки** шириной
+    /// [`envelope_bucket_ns`]`(range, buckets)` — степень двойки нс, не
+    /// меньше `range.len() / buckets`; корзина `k` — `[k·w, (k+1)·w)` в
+    /// абсолютном времени захвата. В `out` (очищается) — непустые корзины,
+    /// пересекающие окно, по времени, плюс по одной непустой соседней
+    /// корзине с каждой стороны (линия доходит до краёв окна); всего не
+    /// больше `buckets + 3`.
+    ///
+    /// Граница корзин не зависит от начала окна, поэтому корзина с тем же
+    /// номером при любом сдвиге окна — те же точки и те же min/max: пик в
+    /// одну точку виден при любом сдвиге и масштабе (он — max своей
+    /// корзины), линия не мерцает при прокрутке. Ширина корзины меняется
+    /// только при масштабе — ступенями ×2 (уровни LOD).
+    ///
+    /// `O(корзин × log n)` по пирамиде min/max ряда, сколько бы точек ни
+    /// было в окне; буфер `out` переиспользуется — без выделений памяти в
+    /// установившемся режиме.
+    pub fn envelope_into(&self, range: TimeRange, buckets: usize, out: &mut Vec<SeriesBucket>) {
+        out.clear();
+        if range.is_empty() || buckets == 0 {
+            return;
+        }
+        let d = &*self.data;
+        let points = d.points.view();
+        let n = points.len();
+        if n == 0 {
+            return;
+        }
+        let w = envelope_bucket_ns(range, buckets);
+        let bucket_of = |t: u64| t - t % w;
+        // Начало: корзина последней точки до окна (или первая в окне).
+        let first_in = points.partition_point(|p| p.0 < range.start_ns);
+        let mut i = match first_in.checked_sub(1) {
+            Some(j) => {
+                let b = bucket_of(points[j].0);
+                points.slice(0..j).partition_point(|p| p.0 < b)
+            }
+            None => 0,
+        };
+        let mut cur = points.cursor();
+        let mut qc = d.pyramid.cursor(points);
+        let mut last_count = 1usize;
+        while i < n {
+            let Some(&(t0, v0)) = cur.get(i) else { break };
+            let start = bucket_of(t0);
+            let end = start.saturating_add(w);
+            // Конец корзины: галопом от начала (корзины идут подряд — чтение
+            // курсором внутри уже найденной части хранилища), затем двоичный
+            // поиск в последнем шаге.
+            let before_end = |cur: &mut ChunkCursor<'_, (u64, f64)>, k: usize| {
+                cur.get(k).is_some_and(|p| p.0 < end)
+            };
+            // Догадка — столько же точек, сколько в прошлой корзине
+            // (плотность обычно ровная): два чтения вместо галопа.
+            let guess = (i + last_count).clamp(i + 1, n);
+            let (mut lo, mut hi);
+            if before_end(&mut cur, guess - 1) {
+                lo = guess;
+                let mut step = 1usize;
+                while lo + step <= n && before_end(&mut cur, lo + step - 1) {
+                    lo += step;
+                    step *= 2;
+                }
+                hi = (lo + step).min(n + 1) - 1;
+            } else {
+                (lo, hi) = (i + 1, guess - 1);
+            }
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if before_end(&mut cur, mid) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let j = lo;
+            last_count = j - i;
+            let (t1, v1) = cur.get(j - 1).copied().unwrap_or((t0, v0));
+            let m = d.pyramid.query_with(&mut qc, d.first_abs, i, j);
+            let (min, max) = if m.is_empty() {
+                (f64::NAN, f64::NAN)
+            } else {
+                (m.min, m.max)
+            };
+            out.push(SeriesBucket {
+                start_ns: start,
+                end_ns: end,
+                count: (j - i) as u64,
+                first: (t0, v0),
+                last: (t1, v1),
+                min,
+                max,
+            });
+            i = j;
+            if start >= range.end_ns {
+                break;
+            }
+        }
     }
 
     pub(crate) fn retain_since(&mut self, cut: u64) {
@@ -454,6 +601,8 @@ impl Series {
             d.total_before_first = d.points.get(k - 1).map_or(d.total_before_first, |p| p.1);
             d.points.drain_front(k);
             d.threads.drain_front(k);
+            d.first_abs += k as u64;
+            d.pyramid.retain(d.first_abs);
         }
     }
 
@@ -474,7 +623,9 @@ impl Series {
 
     /// Оценка занятой кучи, байт.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.data.points.heap_bytes() + self.data.threads.heap_bytes()
+        self.data.points.heap_bytes()
+            + self.data.threads.heap_bytes()
+            + self.data.pyramid.heap_bytes()
     }
 
     /// Те же данные, что у `other` (снимок их не копировал) — для тестов.
@@ -485,6 +636,19 @@ impl Series {
 }
 
 impl SeriesData {
+    /// Пирамида после вставки точки `at`: в конец — дописать, в середину
+    /// (запоздавшая точка) или правка хвоста — пересчитать с неё.
+    fn index_from(&mut self, at: usize) {
+        let abs = self.first_abs + at as u64;
+        if at + 1 == self.points.len() {
+            let v = self.points.get(at).map_or(f64::NAN, |p| p.1);
+            self.pyramid.extend(abs, v);
+        } else {
+            self.pyramid
+                .rebuild_from(abs, self.points.view(), self.first_abs);
+        }
+    }
+
     /// Прирост счётчика: точки хранят накопленное значение. Прирост из
     /// прошлого (другой поток слит позже) сдвигает все последующие точки
     /// (обычно их немного — копируется только их кусок).
@@ -500,17 +664,134 @@ impl SeriesData {
         let v = before + delta;
         self.points.insert(at, (t, v));
         self.threads.insert(at, thread);
-        self.min = self.min.min(v);
-        self.max = self.max.max(v);
-        let (mut min, mut max) = (self.min, self.max);
-        self.points.update_while(at + 1, |_, &(pt, pv)| {
-            let v = pv + delta;
-            min = min.min(v);
-            max = max.max(v);
-            Some((pt, v))
-        });
-        self.min = min;
-        self.max = max;
+        self.points
+            .update_while(at + 1, |_, &(pt, pv)| Some((pt, pv + delta)));
+        self.index_from(at);
         self.total += delta;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Пила с шагом 10 нс и одиночным пиком (одна точка).
+    fn saw(n: u64, spike_at: u64) -> (Series, Vec<(u64, f64)>) {
+        let mut s = Series::new(LocationId::NONE, SeriesKind::Plot);
+        let mut model = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let v = if i == spike_at { 1e6 } else { (i % 100) as f64 };
+            s.push(i * 10 + 5, v, 0);
+            model.push((i * 10 + 5, v));
+        }
+        (s, model)
+    }
+
+    fn naive(model: &[(u64, f64)], a: u64, b: u64) -> Option<(f64, f64, usize)> {
+        let pts: Vec<f64> = model
+            .iter()
+            .filter(|p| p.0 >= a && p.0 < b)
+            .map(|p| p.1)
+            .collect();
+        (!pts.is_empty()).then(|| {
+            (
+                pts.iter().copied().fold(f64::INFINITY, f64::min),
+                pts.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                pts.len(),
+            )
+        })
+    }
+
+    /// Приёмка этапа 4 аудита UI: на миллионе точек — `O(корзин)`
+    /// корзин, min/max каждой = наивный проход, корзины выровнены по
+    /// сетке; пик в одну точку — max своей корзины при любом сдвиге и
+    /// масштабе; общие корзины сдвинутых окон совпадают (нет мерцания).
+    #[test]
+    fn envelope_matches_naive_and_is_phase_independent() {
+        let n = if cfg!(miri) { 3_000 } else { 1_000_000 };
+        let spike = n / 2 + 7;
+        let (s, model) = saw(n, spike);
+        let spike_t = spike * 10 + 5;
+        let mut out = Vec::new();
+        // Всё окно: корзин не больше buckets + 3, каждая = наивный проход.
+        let all = TimeRange::new(0, n * 10 + 100);
+        s.envelope_into(all, 1920, &mut out);
+        let w = envelope_bucket_ns(all, 1920);
+        assert!(out.len() <= 1923, "{} корзин", out.len());
+        assert!(out.windows(2).all(|p| p[0].end_ns <= p[1].start_ns));
+        for b in &out {
+            assert_eq!(b.start_ns % w, 0);
+            assert_eq!(b.end_ns - b.start_ns, w);
+            let (mn, mx, cnt) = naive(&model, b.start_ns, b.end_ns).expect("пустая корзина");
+            assert_eq!((b.min, b.max, b.count as usize), (mn, mx, cnt));
+            assert!(b.first.0 >= b.start_ns && b.last.0 < b.end_ns);
+        }
+        // Сдвиги на доли корзины и масштабы: пик виден, корзины устойчивы.
+        let steps = if cfg!(miri) { 4 } else { 60 };
+        for span in [2_000u64, 50_000, 3_000_000] {
+            let mut prev: Vec<SeriesBucket> = Vec::new();
+            for k in 0..steps {
+                let start = spike_t.saturating_sub(span / 2) + k * 13;
+                let r = TimeRange::new(start, start + span);
+                s.envelope_into(r, 800, &mut out);
+                assert!(out.len() <= 803);
+                let peak = out.iter().map(|b| b.max).fold(f64::NEG_INFINITY, f64::max);
+                assert_eq!(peak, 1e6, "окно {span} сдвиг {k}: пик пропал");
+                for b in &out {
+                    if let Some(p) = prev.iter().find(|p| p.start_ns == b.start_ns) {
+                        assert_eq!(p, b, "окно {span} сдвиг {k}: корзина зависит от фазы");
+                    }
+                }
+                // Соседние корзины: линия доходит до краёв окна.
+                assert!(out.first().unwrap().first.0 < r.start_ns);
+                assert!(out.last().unwrap().last.0 >= r.end_ns);
+                prev.clone_from(&out);
+            }
+        }
+    }
+
+    /// Диапазон значений честный после удержания: выброс, ушедший из
+    /// истории, `value_range` больше не держит (аудит D16).
+    #[test]
+    fn value_range_forgets_outliers_cut_by_retention() {
+        let (mut s, _) = saw(10_000, 100);
+        assert_eq!(s.value_range(), Some((0.0, 1e6)));
+        assert_eq!(
+            s.value_range_in(TimeRange::new(5_000, 6_000)),
+            Some((0.0, 99.0))
+        );
+        s.retain_since(50_000);
+        assert_eq!(s.value_range(), Some((0.0, 99.0)));
+        let mut out = Vec::new();
+        s.envelope_into(TimeRange::new(0, 200_000), 100, &mut out);
+        assert!(out.iter().all(|b| b.max < 100.0));
+    }
+
+    /// Счётчик: запоздавший прирост сдвигает хвост — пирамида пересчитана.
+    #[test]
+    fn counter_late_delta_keeps_pyramid_exact() {
+        let mut s = Series::new(LocationId::NONE, SeriesKind::Counter);
+        for i in 0..5_000u64 {
+            s.push(i * 10, 1.0, 0);
+        }
+        s.push(15, 1_000.0, 0);
+        assert_eq!(s.value_range(), Some((1.0, 6_000.0)));
+        let pts = s.points().to_vec();
+        let mut out = Vec::new();
+        s.envelope_into(TimeRange::new(0, 50_000), 64, &mut out);
+        for b in &out {
+            let (mn, mx, _) = naive(&pts, b.start_ns, b.end_ns).unwrap();
+            assert_eq!((b.min, b.max), (mn, mx));
+        }
+        // Не конечные значения графика в min/max не входят.
+        let mut p = Series::new(LocationId::NONE, SeriesKind::Plot);
+        p.push(1, f64::NAN, 0);
+        assert_eq!(p.value_range(), None);
+        p.push(2, 3.0, 0);
+        assert_eq!(p.value_range(), Some((3.0, 3.0)));
+        p.envelope_into(TimeRange::new(0, 10), 4, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].min, out[0].max, out[0].count), (3.0, 3.0, 2));
+        assert!(out[0].first.1.is_nan());
     }
 }

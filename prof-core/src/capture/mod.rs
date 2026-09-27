@@ -15,6 +15,7 @@ mod liveset;
 mod locks;
 mod lod;
 mod memory;
+mod minmax;
 mod series;
 mod stats;
 mod tree;
@@ -43,7 +44,7 @@ pub use memory::{
     CallsiteMem, LiveAlloc, MemBucket, MemEvent, MemEventKind, MemIntegrity, MemSeries, MemTotals,
     MemTrack, Module, PoolTrack, SIZE_BUCKETS, SizeHistogram, mem_flags,
 };
-pub use series::{FrameSet, Series, SeriesKind};
+pub use series::{FrameSet, Series, SeriesBucket, SeriesKind, envelope_bucket_ns};
 pub use stats::{Histogram, ScopeStats, StatsOrder, StatsScratch};
 
 pub(crate) use stats::{Acc, stddev_from_sums};

@@ -958,6 +958,52 @@ impl MemSeries {
         }
     }
 
+    /// Огибающая окна по корзинам **сетки** (для отрисовки): ширина
+    /// корзины — [`super::envelope_bucket_ns`]`(range, buckets)` (степень
+    /// двойки нс), корзина `k` — `[k·w, (k+1)·w)` в абсолютном времени
+    /// захвата; в `out` (очищается) — все корзины, пересекающие окно, по
+    /// порядку (не больше `buckets + 1`), с теми же полями, что у
+    /// [`MemSeries::envelope`]. Границы не зависят от начала окна: при
+    /// сдвиге корзина с тем же номером — те же min/max, пик не пропадает и
+    /// не мерцает. `O(корзин × log n)`, без выделений памяти в
+    /// установившемся режиме.
+    pub fn envelope_aligned_into(
+        &self,
+        range: TimeRange,
+        buckets: usize,
+        out: &mut Vec<MemBucket>,
+    ) {
+        out.clear();
+        if range.is_empty() || buckets == 0 {
+            return;
+        }
+        let w = super::envelope_bucket_ns(range, buckets);
+        let d = &*self.data;
+        let points = d.points.view();
+        let mut t0 = range.start_ns - range.start_ns % w;
+        let mut i0 = points.partition_point(|p| p.0 < t0);
+        while t0 < range.end_ns {
+            let t1 = t0.saturating_add(w);
+            let i1 = i0 + points.tail(i0).partition_point(|p| p.0 < t1);
+            let mut agg = Agg::point(t0, d.value_before(i0));
+            if let Some(a) = d.query_agg(d.first_abs + i0 as u64, d.first_abs + i1 as u64) {
+                agg.merge(&a);
+            }
+            out.push(MemBucket {
+                start_ns: t0,
+                end_ns: t1,
+                min: agg.min,
+                max: agg.max,
+                last: d.value_before(i1),
+            });
+            if t1 == u64::MAX {
+                break;
+            }
+            t0 = t1;
+            i0 = i1;
+        }
+    }
+
     #[cfg(test)]
     fn add(&mut self, t: u64, delta: i64) {
         self.add_batch(&mut vec![(t, delta)]);
@@ -2393,6 +2439,49 @@ mod tests {
         for b in &env {
             let r = TimeRange::new(b.start_ns, b.end_ns);
             assert_eq!(b.max, s.max_in(r).unwrap().0);
+        }
+    }
+
+    /// Огибающая по сетке: корзины выровнены и не зависят от начала окна —
+    /// пик в одно событие виден при любом сдвиге, общие корзины двух
+    /// сдвинутых окон совпадают; min/max корзины = прямой запрос.
+    #[test]
+    fn aligned_envelope_is_phase_independent() {
+        let mut s = MemSeries::default();
+        let n = if cfg!(miri) { 400 } else { 50_000 };
+        for i in 0..n {
+            s.add(i * 7 + 3, if i % 2 == 0 { 5 } else { -5 });
+        }
+        // Пик — одно событие.
+        let spike_t = (n / 2) * 7 + 4;
+        s.add(spike_t, 1_000_000);
+        s.add(spike_t + 1, -1_000_000);
+        let mut out = Vec::new();
+        let mut prev: Vec<MemBucket> = Vec::new();
+        for shift in 0..40u64 {
+            let start = spike_t - 3_000 + shift * 37;
+            let r = TimeRange::new(start, start + 20_000);
+            s.envelope_aligned_into(r, 300, &mut out);
+            let w = super::super::envelope_bucket_ns(r, 300);
+            assert!(out.len() <= 301);
+            assert!(
+                out.iter()
+                    .all(|b| b.start_ns % w == 0 && b.end_ns - b.start_ns == w)
+            );
+            assert!(out.first().unwrap().start_ns <= r.start_ns);
+            assert!(out.last().unwrap().end_ns >= r.end_ns);
+            let peak = out.iter().map(|b| b.max).max().unwrap();
+            assert_eq!(peak, s.max_in(r).unwrap().0, "сдвиг {shift}");
+            assert!(peak >= 1_000_000, "сдвиг {shift}: пик пропал");
+            for b in &out {
+                let q = TimeRange::new(b.start_ns, b.end_ns);
+                assert_eq!(b.max, s.max_in(q).unwrap().0);
+                assert_eq!(b.min, s.min_in(q).unwrap());
+                if let Some(p) = prev.iter().find(|p| p.start_ns == b.start_ns) {
+                    assert_eq!(p, b, "сдвиг {shift}: корзина зависит от фазы окна");
+                }
+            }
+            prev.clone_from(&out);
         }
     }
 

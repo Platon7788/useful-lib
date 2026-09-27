@@ -195,3 +195,49 @@ fn insights_check(b: Bencher, n: u64) {
     );
     b.bench(|| insights::run(s, &budgets, Some(a)).insights.len());
 }
+
+/// Огибающая графика на 1908 корзин (ширина 1080p) по всей истории ряда
+/// в 2,5 млн точек (`Series::envelope_into`, пирамида min/max; аудит UI,
+/// этап 4) — огибающая на кадр для одной дорожки графика.
+#[divan::bench]
+fn series_envelope_2_5m(b: Bencher) {
+    static CAP: OnceLock<Capture> = OnceLock::new();
+    let cap = CAP.get_or_init(|| {
+        use prof_core::format::{BlockWriter, MAX_BLOCK_BYTES};
+        use prof_core::{Location, LocationId};
+        let mut cap = Capture::new();
+        let mut sys = BlockWriter::new();
+        sys.begin(Vec::new(), 0, 0, 0);
+        sys.def_callsite(
+            LocationId::from_raw(1),
+            &Location::new("plot", "bench.rs", 1, "bench"),
+        );
+        sys.def_thread(1, 1, "main");
+        cap.ingest_block(&sys.finish());
+        let mut w = BlockWriter::new();
+        let mut seq = 0;
+        w.begin(Vec::new(), 1, seq, 0);
+        for k in 0..2_500_000u64 {
+            w.plot(
+                1_000 + k * 100,
+                LocationId::from_raw(1),
+                (k % 1000) as f64,
+                false,
+            );
+            if w.len() > MAX_BLOCK_BYTES - 4096 {
+                cap.ingest_block(&w.finish());
+                seq += 1;
+                w.begin(Vec::new(), 1, seq, 0);
+            }
+        }
+        cap.ingest_block(&w.finish());
+        cap
+    });
+    let s = &cap.series()[0];
+    let r = TimeRange::new(cap.start_ns(), cap.end_ns());
+    let mut out = Vec::new();
+    b.bench_local(|| {
+        s.envelope_into(black_box(r), 1908, &mut out);
+        out.len()
+    });
+}
