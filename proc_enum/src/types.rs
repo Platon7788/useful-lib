@@ -2,22 +2,25 @@
 //! every consumer (CLI tools, GUI widgets, daemons …).
 //!
 //! Minimal 5-field [`ProcessInfo`] matching the `IMGUI_NXT` reference
-//! engine: `pid`, `name`, `bits`, `status`, `create_time`. Serializable
-//! with `serde`; no external dependencies beyond that.
+//! engine: `pid`, `name`, `bits`, `status`, `create_time`. Optionally
+//! serializable with `serde` (crate feature `serde`, on by default —
+//! disable via `default-features = false` for minimal builds).
 //!
 //! `name` is an [`Arc<str>`] so the enumerator can hand the same heap
-//! allocation to every snapshot of a given PID — only the first sighting
-//! pays the UTF-16 → UTF-8 decode + alloc; every subsequent tick is just
-//! an `Arc::clone` (single atomic refcount bump).
+//! allocation to every snapshot of a given `(pid, create_time)` — only
+//! the first sighting pays the UTF-16 → UTF-8 decode + alloc; every
+//! subsequent tick is just an `Arc::clone` (single atomic refcount bump).
 
 use std::sync::Arc;
 
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 // ─── Process status ───────────────────────────────────────────────────────────
 
 /// Process running state.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum ProcStatus {
     /// Process is running normally.
     #[default]
@@ -28,6 +31,7 @@ pub enum ProcStatus {
 
 impl ProcStatus {
     /// Returns a static label for the status.
+    #[must_use]
     pub const fn label(&self) -> &'static str {
         match self {
             Self::Running => "Running",
@@ -47,22 +51,28 @@ impl ProcStatus {
 ///
 /// `name` is `Arc<str>` so cloning a `ProcessInfo` is just a refcount
 /// bump (no UTF-16 decode, no heap copy). The enumerator caches one
-/// `Arc<str>` per PID and clones it for every emitted snapshot.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `Arc<str>` per `(pid, create_time)` and clones it for every emitted
+/// snapshot.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ProcessInfo {
     /// Process ID.
     pub pid: u32,
     /// Process name (image name without path). Backed by `Arc<str>` —
     /// see the type-level docs for the per-PID caching contract.
-    #[serde(with = "arc_str_serde")]
+    /// `serde/rc` handles the `Arc<str>` round-trip natively when the
+    /// `serde` feature is enabled.
     pub name: Arc<str>,
-    /// Process bitness: 32 or 64.
+    /// Process bitness: 32 or 64. `0` when the OS refused to open the
+    /// process for bitness probing (protected processes) — treat as
+    /// "unknown" rather than assuming 64.
     pub bits: u8,
     /// Running or suspended.
     pub status: ProcStatus,
     /// Process creation time (NT FILETIME: 100-ns ticks since 1601-01-01).
-    /// Used as a stable sort key — newest first — so rows keep their
-    /// position across PID reuse.
+    /// Used as a stable sort key — newest first — and as part of the
+    /// cache key so a recycled PID with a different birth time gets a
+    /// fresh cache entry rather than stale name/bits from its predecessor.
     pub create_time: i64,
 }
 
@@ -78,25 +88,6 @@ impl Default for ProcessInfo {
     }
 }
 
-/// `Arc<str>` ↔ JSON string — `serde` cannot derive this automatically.
-/// Serialise as the plain string content; deserialise back through
-/// `String → Arc::from` so cross-process round-trips behave identically
-/// to the in-process variant.
-mod arc_str_serde {
-    use std::sync::Arc;
-
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub(super) fn serialize<S: Serializer>(s: &Arc<str>, ser: S) -> Result<S::Ok, S::Error> {
-        ser.serialize_str(s)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Arc<str>, D::Error> {
-        let s = String::deserialize(de)?;
-        Ok(Arc::from(s))
-    }
-}
-
 // ─── Delta update ──────────────────────────────────────────────────────────────
 
 /// Incremental update for the process list.
@@ -106,7 +97,8 @@ mod arc_str_serde {
 /// [`ProcessEnumerator`](crate::ProcessEnumerator) is created contains
 /// every live process in `upsert` and an empty `removed` — equivalent to
 /// a full snapshot.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ProcessDelta {
     /// New or changed processes (upsert).
     pub upsert: Vec<ProcessInfo>,
@@ -154,5 +146,29 @@ mod tests {
     #[test]
     fn proc_status_default_is_running() {
         assert_eq!(ProcStatus::default(), ProcStatus::Running);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_roundtrip_preserves_unknown_bits_and_delta() {
+        let delta = ProcessDelta {
+            upsert: vec![ProcessInfo {
+                pid: 42,
+                name: Arc::from("процесс.exe"),
+                bits: 0,
+                status: ProcStatus::Suspended,
+                create_time: 123,
+            }],
+            removed: vec![44],
+            total: 1,
+        };
+        let json = serde_json::to_string(&delta).unwrap();
+        let decoded: ProcessDelta = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.upsert[0].name, delta.upsert[0].name);
+        assert_eq!(decoded.upsert[0].bits, 0);
+        assert_eq!(decoded.upsert[0].status, ProcStatus::Suspended);
+        assert_eq!(decoded.upsert[0].create_time, 123);
+        assert_eq!(decoded.removed, [44]);
+        assert_eq!(decoded.total, 1);
     }
 }

@@ -1,270 +1,342 @@
-//! SCM (Service Control Manager) enrichment for driver enumeration.
-//!
-//! Provides [`ScmSnapshot`] — a map from **lowercase module basename**
-//! (without `.sys` extension) to SCM service metadata — used by
-//! [`crate::core`] to join the NT module list with SCM service state.
-//!
-//! # Join strategy: basename matching
-//!
-//! We match by `<service_name>.to_lowercase()` against
-//! `<module_name_without_ext>.to_lowercase()`. This covers >99 % of real
-//! Windows drivers (the overwhelming majority have a service name that
-//! equals their filename stem: `ntfs` ↔ `ntfs.sys`, `wdfilter` ↔
-//! `wdfilter.sys`).
-//!
-//! Alternative: join via `QueryServiceConfigW` `lpBinaryPathName` (ImagePath)
-//! per service. This handles edge cases where the service name differs from
-//! the filename (e.g. `PRProt` → `active64.sys`) at the cost of O(N) extra
-//! `QueryServiceConfigW` round-trips, one per active driver service. For a
-//! typical system with ~200 loaded drivers that would add measurable latency
-//! on every enumeration tick. We accept the ~1 % edge-case miss because:
-//!
-//! 1. The consumer's primary use case is a status column in a driver list UI
-//!    where "Unknown" (SCM orphan fallback) is acceptable for exotic services.
-//! 2. The miss is recoverable: affected drivers show `service_name = None`
-//!    and `state = Running` (the safe default), never incorrect data.
-//! 3. A follow-up opt-in `build_with_image_path` constructor can add the
-//!    `QueryServiceConfigW` pass without breaking the existing API.
+//! Снимок активных сервисов драйверов: постраничный SCM-запрос и
+//! ограниченный текущим буфером разбор UTF-16. Сопоставление со списком
+//! модулей по basename — эвристика; неоднозначные ключи не сопоставляются.
 
-#![cfg(windows)]
+#![cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))]
 
+use crate::{error::Error, types::DriverState};
 use std::collections::HashMap;
-
+use std::sync::Arc;
+use windows_sys::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_MORE_DATA, GetLastError};
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, SC_ENUM_PROCESS_INFO,
-    SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE, SERVICE_FILE_SYSTEM_DRIVER,
+    CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
+    SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE, SERVICE_FILE_SYSTEM_DRIVER,
     SERVICE_KERNEL_DRIVER,
 };
 
-use crate::error::Error;
-use crate::types::DriverState;
+const SCM_BUFFER_BYTES: usize = 256 * 1024;
+const SCM_MAX_PAGES: usize = 64;
 
-// ─── SCM state constants ──────────────────────────────────────────────────────
-
-/// `SERVICE_RUNNING` — driver is running.
-const SERVICE_RUNNING: u32 = 4;
-/// `SERVICE_PAUSED` — driver is paused.
-const SERVICE_PAUSED: u32 = 7;
-/// `SERVICE_STOP_PENDING` — stop requested, still in memory.
-const SERVICE_STOP_PENDING: u32 = 3;
-
-// ─── Public surface ───────────────────────────────────────────────────────────
-
-/// Lightweight SCM snapshot used for the module-list join.
-///
-/// Keyed by lowercase service name (no `.sys` extension). Built once per
-/// enumeration tick and discarded after the join loop completes.
 pub(crate) struct ScmSnapshot {
-    /// service_name_lowercase → (original_service_name, state)
-    inner: HashMap<String, (String, DriverState)>,
+    inner: HashMap<String, Option<(Arc<str>, DriverState)>>,
+}
+
+struct ScmHandle(*mut std::ffi::c_void);
+impl Drop for ScmHandle {
+    // Локальное исключение: FFI-вызов или ограниченное чтение NT/SCM-layout.
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: единственный владелец ненулевого дескриптора SCM;
+        // Drop закрывает его один раз, включая возврат ошибки и панику.
+        unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
+struct Page {
+    count: usize,
+    more: bool,
 }
 
 impl ScmSnapshot {
-    /// Query the SCM for all active kernel and file-system driver services.
-    ///
-    /// Returns `Ok(snapshot)` on success. On `OpenSCManagerW` failure the
-    /// caller may choose to continue with no SCM enrichment (all drivers
-    /// will appear as SCM orphans) — this function returns `Err` so the
-    /// caller can decide the policy.
+    // Локальное исключение: FFI-вызов или ограниченное чтение NT/SCM-layout.
+    #[allow(unsafe_code)]
     pub(crate) fn build() -> Result<Self, Error> {
-        // SAFETY: `OpenSCManagerW(null, null, ...)` is the documented way to
-        // connect to the local machine's SCM with no explicit server or
-        // database name.
-        let scm = unsafe {
+        // SAFETY: null выбирает локальную машину и стандартную БД SCM.
+        // Запрашивается только право перечисления.
+        let handle = unsafe {
             OpenSCManagerW(
-                core::ptr::null(),
-                core::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
                 SC_MANAGER_ENUMERATE_SERVICE,
             )
         };
-        if scm.is_null() {
-            // SAFETY: `GetLastError` is always safe to call after a Win32
-            // failure; it reads a per-thread slot written by the kernel.
-            let gle = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        if handle.is_null() {
+            // SAFETY: GetLastError читает код именно предыдущего вызова.
+            let gle = unsafe { GetLastError() };
             return Err(Error::SCMOpenFailed { gle });
         }
-
-        let result = Self::enumerate_services(scm);
-
-        // SAFETY: `scm` is a valid handle obtained above.
-        unsafe { CloseServiceHandle(scm) };
-
-        result
+        let handle = ScmHandle(handle);
+        Self::enumerate_pages(|buffer, resume| {
+            let mut needed = 0;
+            let mut count = 0;
+            // SAFETY: Vec<u64> выровнен для SCM-структур; 256 KiB
+            // и все выходные параметры доступны для записи. Строковые
+            // указатели после вызова проверяются только внутри буфера.
+            let ok = unsafe {
+                EnumServicesStatusExW(
+                    handle.0,
+                    SC_ENUM_PROCESS_INFO,
+                    SERVICE_KERNEL_DRIVER | SERVICE_FILE_SYSTEM_DRIVER,
+                    SERVICE_ACTIVE,
+                    buffer.as_mut_ptr().cast(),
+                    SCM_BUFFER_BYTES as u32,
+                    &raw mut needed,
+                    &raw mut count,
+                    resume,
+                    std::ptr::null(),
+                )
+            };
+            let more = if ok != 0 {
+                false
+            } else {
+                // SAFETY: код считывается до следующего вызова Win32.
+                let gle = unsafe { GetLastError() };
+                if gle != ERROR_MORE_DATA {
+                    return Err(Error::SCMEnumFailed { gle });
+                }
+                true
+            };
+            Ok(Page {
+                count: count as usize,
+                more,
+            })
+        })
     }
 
-    /// Look up SCM metadata by lowercase basename (without `.sys`).
-    pub(crate) fn lookup(&self, basename_lower: &str) -> Option<(&str, DriverState)> {
-        self.inner
-            .get(basename_lower)
-            .map(|(name, state)| (name.as_str(), *state))
-    }
-
-    // ── Private ──────────────────────────────────────────────────────────────
-
-    fn enumerate_services(scm: *mut core::ffi::c_void) -> Result<Self, Error> {
-        let svc_type = SERVICE_KERNEL_DRIVER | SERVICE_FILE_SYSTEM_DRIVER;
-
-        // ── Pass 1: probe required buffer size ────────────────────────────
-        let mut bytes_needed: u32 = 0;
-        let mut services_returned: u32 = 0;
-        let mut resume_handle: u32 = 0;
-
-        // SAFETY: passing null buffer + size 0 is the documented probe idiom;
-        // the call is expected to return FALSE with ERROR_INSUFFICIENT_BUFFER
-        // (122), which fills `bytes_needed`.
-        unsafe {
-            EnumServicesStatusExW(
-                scm,
-                SC_ENUM_PROCESS_INFO,
-                svc_type,
-                SERVICE_ACTIVE,
-                core::ptr::null_mut(),
-                0,
-                &mut bytes_needed,
-                &mut services_returned,
-                &mut resume_handle,
-                core::ptr::null(),
-            )
-        };
-
-        if bytes_needed == 0 {
-            // No active kernel driver services (unusual but valid — return
-            // an empty snapshot rather than an error).
-            return Ok(Self {
-                inner: HashMap::new(),
-            });
-        }
-
-        // ── Pass 2: fill the buffer ──────────────────────────────────────
-        let mut buf = vec![0u8; bytes_needed as usize];
-        resume_handle = 0;
-
-        // SAFETY: `buf` is valid for `bytes_needed` bytes; SCM writes
-        // `ENUM_SERVICE_STATUS_PROCESSW` records at the start of the buffer
-        // with embedded wide-string pointers that also point within `buf`.
-        let ok = unsafe {
-            EnumServicesStatusExW(
-                scm,
-                SC_ENUM_PROCESS_INFO,
-                svc_type,
-                SERVICE_ACTIVE,
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                &mut bytes_needed,
-                &mut services_returned,
-                &mut resume_handle,
-                core::ptr::null(),
-            )
-        };
-
-        if ok == 0 {
-            // SAFETY: safe to call after Win32 failure.
-            let gle = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-            return Err(Error::SCMEnumFailed { gle });
-        }
-
-        let mut map = HashMap::with_capacity(services_returned as usize);
-
-        if services_returned == 0 {
-            return Ok(Self { inner: map });
-        }
-
-        // SAFETY: `buf` holds `services_returned` valid
-        // `ENUM_SERVICE_STATUS_PROCESSW` records. The `lpServiceName` and
-        // `lpDisplayName` pointers within each record point into `buf` itself
-        // (SCM-internal layout) and are valid for the lifetime of `buf`.
-        // We copy the strings immediately into owned `String`s so the pointers
-        // never outlive the buffer.
-        unsafe {
-            use windows_sys::Win32::System::Services::ENUM_SERVICE_STATUS_PROCESSW;
-            let entries = core::slice::from_raw_parts(
-                buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
-                services_returned as usize,
-            );
-
-            for entry in entries {
-                let service_name = wstr_to_string(entry.lpServiceName);
-                let state = map_scm_state(entry.ServiceStatusProcess.dwCurrentState);
-                let key = strip_sys_ext(&service_name).to_lowercase();
-                map.insert(key, (service_name, state));
+    // Локальное исключение: FFI-вызов или ограниченное чтение NT/SCM-layout.
+    #[allow(unsafe_code)]
+    fn enumerate_pages(
+        mut call: impl FnMut(&mut [u64], &mut u32) -> Result<Page, Error>,
+    ) -> Result<Self, Error> {
+        let mut buffer = vec![0u64; SCM_BUFFER_BYTES / 8];
+        let mut resume = 0;
+        let mut inner = HashMap::new();
+        for _ in 0..SCM_MAX_PAGES {
+            let previous_resume = resume;
+            buffer.fill(0);
+            let page = call(&mut buffer, &mut resume)?;
+            // SAFETY: u64 имеет инициализированные байты, буфер не меняется
+            // до завершения разбора; размер соответствует его длине.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), SCM_BUFFER_BYTES)
+            };
+            Self::read_page(bytes, page.count, &mut inner)?;
+            if !page.more {
+                return Ok(Self { inner });
+            }
+            if resume == 0 || resume == previous_resume {
+                return Err(Error::SCMEnumFailed {
+                    gle: ERROR_INVALID_DATA,
+                });
             }
         }
+        Err(Error::SCMEnumFailed {
+            gle: ERROR_MORE_DATA,
+        })
+    }
 
-        Ok(Self { inner: map })
+    // Локальное исключение: FFI-вызов или ограниченное чтение NT/SCM-layout.
+    #[allow(unsafe_code)]
+    fn read_page(
+        bytes: &[u8],
+        count: usize,
+        inner: &mut HashMap<String, Option<(Arc<str>, DriverState)>>,
+    ) -> Result<(), Error> {
+        let entry_size = std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+        let records_end = count
+            .checked_mul(entry_size)
+            .filter(|&end| end <= bytes.len())
+            .ok_or(Error::SCMEnumFailed {
+                gle: ERROR_INVALID_DATA,
+            })?;
+        for i in 0..count {
+            // SAFETY: все записи помещаются в срез; read_unaligned
+            // не требует выравнивания и читает FFI-структуру без ссылок.
+            let entry = unsafe {
+                bytes
+                    .as_ptr()
+                    .add(i * entry_size)
+                    .cast::<ENUM_SERVICE_STATUS_PROCESSW>()
+                    .read_unaligned()
+            };
+            let name = bounded_wstr(bytes, records_end, entry.lpServiceName as usize)
+                .filter(|name| !name.is_empty())
+                .ok_or(Error::SCMEnumFailed {
+                    gle: ERROR_INVALID_DATA,
+                })?;
+            let key = strip_sys_ext_ci(&name).to_lowercase();
+            let value = (
+                Arc::from(name),
+                map_scm_state(entry.ServiceStatusProcess.dwCurrentState),
+            );
+            inner
+                .entry(key)
+                .and_modify(|existing| {
+                    if existing.as_ref() != Some(&value) {
+                        *existing = None;
+                    }
+                })
+                .or_insert(Some(value));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lookup(&self, basename_lower: &str) -> Option<(&Arc<str>, DriverState)> {
+        self.inner
+            .get(basename_lower)?
+            .as_ref()
+            .map(|(name, state)| (name, *state))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_services(services: &[(&str, DriverState)]) -> Self {
+        Self {
+            inner: services
+                .iter()
+                .map(|(name, state)| {
+                    (
+                        strip_sys_ext_ci(name).to_lowercase(),
+                        Some((Arc::from(*name), *state)),
+                    )
+                })
+                .collect(),
+        }
     }
 }
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+fn bounded_wstr(bytes: &[u8], records_end: usize, address: usize) -> Option<String> {
+    let offset = address.checked_sub(bytes.as_ptr() as usize)?;
+    if offset < records_end || !offset.is_multiple_of(2) {
+        return None;
+    }
+    let tail = bytes.get(offset..)?;
+    let pairs = tail.as_chunks::<2>().0;
+    let length = pairs.iter().position(|pair| *pair == [0, 0])?;
+    Some(
+        char::decode_utf16(pairs[..length].iter().map(|pair| u16::from_le_bytes(*pair)))
+            .map(|character| character.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect(),
+    )
+}
 
-/// Map a raw SCM `dwCurrentState` to [`DriverState`].
-///
-/// We only receive services filtered by `SERVICE_ACTIVE`, so
-/// `SERVICE_STOPPED (1)` should never appear. Any unexpected state is
-/// treated as `Running` (the module is in memory, so this is the safe
-/// conservative assumption).
 fn map_scm_state(dw: u32) -> DriverState {
     match dw {
-        SERVICE_RUNNING => DriverState::Running,
-        SERVICE_PAUSED => DriverState::Paused,
-        SERVICE_STOP_PENDING => DriverState::Unloading,
+        7 => DriverState::Paused,
+        3 => DriverState::Unloading,
         _ => DriverState::Running,
     }
 }
 
-/// Strip a trailing `.sys` extension from a service name if present.
-/// Returns the stem as a `&str` slice into the original.
-///
-/// Examples: `"ntfs.sys"` → `"ntfs"`, `"ntfs"` → `"ntfs"`.
-fn strip_sys_ext(name: &str) -> &str {
-    name.strip_suffix(".sys")
-        .or_else(|| name.strip_suffix(".SYS"))
-        .unwrap_or(name)
-}
-
-/// Read a null-terminated UTF-16 pointer into a `String`.
-///
-/// # Safety
-///
-/// `ptr` must be a valid pointer to a null-terminated UTF-16 string. The
-/// caller guarantees the string is contained within the `buf` allocation
-/// obtained from the SCM call above.
-unsafe fn wstr_to_string(ptr: *const u16) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    // SAFETY: caller guarantees `ptr` is valid and null-terminated within
-    // the bounds of the SCM-provided buffer.
-    unsafe {
-        let mut len = 0usize;
-        while *ptr.add(len) != 0 {
-            len += 1;
-        }
-        let slice = core::slice::from_raw_parts(ptr, len);
-        String::from_utf16_lossy(slice)
+pub(crate) fn strip_sys_ext_ci(name: &str) -> &str {
+    match name
+        .len()
+        .checked_sub(4)
+        .and_then(|offset| name.get(offset..).map(|suffix| (offset, suffix)))
+    {
+        Some((offset, suffix)) if suffix.eq_ignore_ascii_case(".sys") => &name[..offset],
+        _ => name,
     }
 }
-
-// ─── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn strip_sys_ext_removes_suffix() {
-        assert_eq!(strip_sys_ext("ntfs.sys"), "ntfs");
-        assert_eq!(strip_sys_ext("WdFilter.SYS"), "WdFilter");
-        assert_eq!(strip_sys_ext("ntoskrnl.exe"), "ntoskrnl.exe");
-        assert_eq!(strip_sys_ext("nosuffix"), "nosuffix");
+    fn suffix_is_unicode_safe_and_case_insensitive() {
+        for name in ["é.sys", "драйвер.Sys", "aéxxx", "😀", "a😀"] {
+            let stripped = strip_sys_ext_ci(name);
+            assert!(name.starts_with(stripped));
+        }
+        assert_eq!(strip_sys_ext_ci("NTFS.sYs"), "NTFS");
+        assert_eq!(strip_sys_ext_ci("aéxxx"), "aéxxx");
+    }
+    #[test]
+    fn strings_are_bounded_by_current_page() {
+        let bytes = [0x41, 0, 0, 0, 0x42, 0];
+        let base = bytes.as_ptr() as usize;
+        assert_eq!(bounded_wstr(&bytes, 0, base).as_deref(), Some("A"));
+        assert_eq!(bounded_wstr(&bytes, 0, base + 4), None);
+        assert_eq!(bounded_wstr(&bytes, 0, base + 1), None);
+        assert_eq!(bounded_wstr(&bytes, 2, base), None);
+        assert_eq!(bounded_wstr(&bytes, 0, usize::MAX), None);
+    }
+    #[test]
+    fn paging_preserves_resume_and_stops_on_success() {
+        let mut calls = 0;
+        let snapshot = ScmSnapshot::enumerate_pages(|_, resume| {
+            calls += 1;
+            assert_eq!(*resume, (calls - 1) as u32);
+            *resume = calls as u32;
+            Ok(Page {
+                count: 0,
+                more: calls < 3,
+            })
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert!(snapshot.inner.is_empty());
+    }
+    #[test]
+    fn paging_rejects_stalled_resume_and_invalid_count() {
+        assert!(
+            ScmSnapshot::enumerate_pages(|_, _| Ok(Page {
+                count: 0,
+                more: true
+            }))
+            .is_err()
+        );
+        assert!(
+            ScmSnapshot::enumerate_pages(|_, _| Ok(Page {
+                count: usize::MAX,
+                more: false
+            }))
+            .is_err()
+        );
+    }
+    #[test]
+    fn paging_propagates_access_denied() {
+        assert!(matches!(
+            ScmSnapshot::enumerate_pages(|_, _| Err(Error::SCMEnumFailed { gle: 5 })),
+            Err(Error::SCMEnumFailed { gle: 5 })
+        ));
+    }
+
+    fn page(names: &[&str]) -> Vec<u8> {
+        let entry_size = std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+        let mut bytes = vec![
+            0;
+            entry_size * names.len()
+                + names
+                    .iter()
+                    .map(|name| (name.encode_utf16().count() + 1) * 2)
+                    .sum::<usize>()
+        ];
+        let mut offset = entry_size * names.len();
+        for (index, name) in names.iter().enumerate() {
+            let pointer = (bytes.as_ptr() as usize + offset).to_ne_bytes();
+            let field = index * entry_size
+                + std::mem::offset_of!(ENUM_SERVICE_STATUS_PROCESSW, lpServiceName);
+            bytes[field..field + pointer.len()].copy_from_slice(&pointer);
+            for unit in name.encode_utf16().chain(std::iter::once(0)) {
+                bytes[offset..offset + 2].copy_from_slice(&unit.to_ne_bytes());
+                offset += 2;
+            }
+        }
+        bytes
     }
 
     #[test]
-    fn map_scm_state_known_values() {
-        assert_eq!(map_scm_state(SERVICE_RUNNING), DriverState::Running);
-        assert_eq!(map_scm_state(SERVICE_PAUSED), DriverState::Paused);
-        assert_eq!(map_scm_state(SERVICE_STOP_PENDING), DriverState::Unloading);
-        // Unknown values fall back to Running (safe default).
-        assert_eq!(map_scm_state(0), DriverState::Running);
-        assert_eq!(map_scm_state(99), DriverState::Running);
+    fn page_copies_unicode_names_and_rejects_ambiguous_keys() {
+        let bytes = page(&["драйвер", "example", "example.Sys"]);
+        let mut inner = HashMap::new();
+        ScmSnapshot::read_page(&bytes, 3, &mut inner).unwrap();
+        drop(bytes);
+        let snapshot = ScmSnapshot { inner };
+        assert_eq!(snapshot.lookup("драйвер").unwrap().0.as_ref(), "драйвер");
+        assert!(snapshot.lookup("example").is_none());
+    }
+
+    #[test]
+    fn page_rejects_pointer_outside_its_allocation() {
+        let mut bytes = page(&["example"]);
+        let field = std::mem::offset_of!(ENUM_SERVICE_STATUS_PROCESSW, lpServiceName);
+        bytes[field..field + std::mem::size_of::<usize>()]
+            .copy_from_slice(&usize::MAX.to_ne_bytes());
+        assert!(matches!(
+            ScmSnapshot::read_page(&bytes, 1, &mut HashMap::new()),
+            Err(Error::SCMEnumFailed {
+                gle: ERROR_INVALID_DATA
+            })
+        ));
     }
 }

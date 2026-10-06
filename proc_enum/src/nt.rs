@@ -1,23 +1,29 @@
 //! Windows NT kernel structure layouts + syscall constants.
 //!
-//! Isolates every Win32-specific type so [`crate::core`] can stay focused
-//! on enumeration logic. Re-exports `syscalls` (syscalls-rust) stubs and the
-//! struct definitions consumed by the linked-list walk.
+//! Isolates every Win32-specific type so [`crate::enumerator`] can stay
+//! focused on enumeration logic. Re-exports `syscalls` (syscalls-rust)
+//! stubs and the struct definitions consumed by the linked-list walk.
 //!
 //! # Why an internal module instead of inlined `#[cfg(windows)]` blocks
 //!
 //! The original `core.rs` had ~120 LOC of `#[cfg(windows)]`-gated FFI
 //! noise interleaved with enumeration logic. Pulling those out into a
-//! dedicated `#[cfg(windows)]` module makes the orchestrator readable
-//! and the FFI surface auditable in one place.
+//! dedicated `#[cfg(windows, x86/x86_64)]` module makes the orchestrator
+//! readable and the FFI surface auditable in one place.
+//!
+//! # Target gating
+//!
+//! `syscalls-rust` currently only ships x86 / x86_64 syscall stubs. This
+//! module is gated on `all(windows, any(target_arch = "x86", target_arch
+//! = "x86_64"))` — everything else falls through to the crate-level
+//! `NotSupported` stub in [`crate::enumerator`].
 //!
 //! # Naming
 //!
-//! `syscalls-rust` exposes syscall stubs in snake_case (`nt_close`), so we
-//! alias them to the conventional PascalCase (`NtClose`) on re-export.
-//! Callers in `core.rs` remain unchanged.
+//! `syscalls-rust` exposes syscall stubs in snake_case (`nt_close`), so
+//! we alias them to the conventional PascalCase (`NtClose`) on re-export.
 
-#![cfg(windows)]
+#![cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))]
 #![allow(non_snake_case, non_camel_case_types)]
 
 pub use syscalls::{CLIENT_ID, HANDLE, OBJECT_ATTRIBUTES, PVOID, ULONG, UNICODE_STRING};
@@ -41,6 +47,9 @@ pub const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
 /// peb pointer) or a native 64-bit process (null peb pointer).
 pub const PROCESS_WOW64_INFORMATION: u32 = 26;
 
+/// ProcessTimes — класс 4, четыре LARGE_INTEGER: create/exit/kernel/user.
+pub const PROCESS_TIMES_INFORMATION: u32 = 4;
+
 // ─── Thread state constants ──────────────────────────────────────────────────
 
 /// `KTHREAD_STATE::Waiting` — thread is parked on a dispatcher object.
@@ -60,6 +69,7 @@ pub const THREAD_WAIT_REASON_SUSPENDED: u32 = 5;
 /// `NextEntryOffset` is in bytes from the start of *this* record;
 /// 0 means end-of-list.
 #[repr(C)]
+#[derive(Default)]
 pub struct SYSTEM_PROCESS_INFORMATION {
     pub NextEntryOffset: u32,
     pub NumberOfThreads: u32,
@@ -101,6 +111,7 @@ pub struct SYSTEM_PROCESS_INFORMATION {
 /// `SYSTEM_THREAD_INFORMATION` — one thread entry trailing a
 /// [`SYSTEM_PROCESS_INFORMATION`] record.
 #[repr(C)]
+#[derive(Default)]
 pub struct SYSTEM_THREAD_INFORMATION {
     pub KernelTime: i64,
     pub UserTime: i64,
@@ -114,3 +125,43 @@ pub struct SYSTEM_THREAD_INFORMATION {
     pub ThreadState: u32,
     pub WaitReason: u32,
 }
+
+// ─── ABI compile-time size assertions ────────────────────────────────────────
+//
+// These pin the on-wire layout so a `#[repr(C)]` field-order mistake (or
+// a future `usize` width change) surfaces at compile time rather than as
+// a mis-aligned read against a live NT buffer. Values come from the
+// `winternl.h` layout that ships in current SDKs.
+
+#[cfg(target_arch = "x86_64")]
+const _: () = {
+    assert!(
+        std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>() == 0x100,
+        "SYSTEM_PROCESS_INFORMATION on x86_64 must be exactly 0x100 bytes"
+    );
+    assert!(
+        std::mem::size_of::<SYSTEM_THREAD_INFORMATION>() == 0x50,
+        "SYSTEM_THREAD_INFORMATION on x86_64 must be exactly 0x50 bytes"
+    );
+};
+
+#[cfg(target_arch = "x86")]
+const _: () = {
+    // x86: usize/pointer = 4 B → SPI = 0xB8, STI = 0x40.
+    assert!(
+        std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>() == 0xB8,
+        "SYSTEM_PROCESS_INFORMATION on x86 must be exactly 0xB8 bytes"
+    );
+    assert!(
+        std::mem::size_of::<SYSTEM_THREAD_INFORMATION>() == 0x40,
+        "SYSTEM_THREAD_INFORMATION on x86 must be exactly 0x40 bytes"
+    );
+};
+
+// SPI alignment guarantees `&SYSTEM_PROCESS_INFORMATION` refs into the
+// syscall buffer are well-aligned iff the buffer is `u64`-aligned. That
+// invariant is enforced by `Vec<u64>` in `enumerator::Caches::sys_buf`.
+const _: () = assert!(
+    std::mem::align_of::<SYSTEM_PROCESS_INFORMATION>() <= std::mem::align_of::<u64>(),
+    "SPI alignment must fit inside u64 alignment (Caches::sys_buf storage)"
+);

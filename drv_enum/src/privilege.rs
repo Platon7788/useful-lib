@@ -21,9 +21,9 @@
 //! addresses) is meaningless without it — every consumer would
 //! otherwise have to remember to enable the privilege itself.
 
-#![cfg(windows)]
+#![cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))]
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, GetLastError, HANDLE, LUID};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
@@ -53,6 +53,8 @@ const SE_DEBUG_NAME_W: [u16; 17] = [
 /// Idempotent — calling repeatedly is harmless.  The cost of one
 /// call is three syscalls + one wide-string scan; insignificant
 /// against the cost of the `NtQuerySystemInformation` it unlocks.
+// Локальное исключение: FFI-вызов или ограниченное чтение NT/SCM-layout.
+#[allow(unsafe_code)]
 pub(crate) fn enable_se_debug() -> bool {
     // ── Step 1: open the current process token with adjust-rights ──────
     //
@@ -68,7 +70,7 @@ pub(crate) fn enable_se_debug() -> bool {
         OpenProcessToken(
             GetCurrentProcess(),
             TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-            &mut token,
+            &raw mut token,
         )
     };
     if opened == 0 || token.is_null() {
@@ -90,7 +92,7 @@ pub(crate) fn enable_se_debug() -> bool {
     // writes only `*luid`.  Passing NULL for `lpSystemName` queries
     // the local machine, which is what we want.
     let lookup_ok =
-        unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_DEBUG_NAME_W.as_ptr(), &mut luid) };
+        unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_DEBUG_NAME_W.as_ptr(), &raw mut luid) };
     if lookup_ok == 0 {
         // SAFETY: `token` was successfully opened above and is not NULL.
         unsafe { CloseHandle(token) };
@@ -117,18 +119,22 @@ pub(crate) fn enable_se_debug() -> bool {
     // restore the old state when the process exits, because the
     // token is per-process and Windows reclaims it on exit.
     let adjusted = unsafe {
-        AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut())
+        AdjustTokenPrivileges(
+            token,
+            0,
+            &raw const tp,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
     };
 
+    // SAFETY: код AdjustTokenPrivileges нужно прочитать до CloseHandle:
+    // ненулевой BOOL не означает, что привилегия была назначена.
+    let last_error = unsafe { GetLastError() };
     // SAFETY: `token` was opened in step 1 and is non-NULL.
     unsafe { CloseHandle(token) };
 
-    // `AdjustTokenPrivileges` returns nonzero even when
-    // `ERROR_NOT_ALL_ASSIGNED` (privilege not in the token at all —
-    // e.g. process is not admin) is set on the last-error slot.  For
-    // our purposes we don't distinguish "enabled" vs "not in token"
-    // — the caller will observe `base_va = 0` in either case and
-    // can surface a hint.  We only return `false` on hard syscall
-    // failure (return value == 0).
-    adjusted != 0
+    // ERROR_NOT_ALL_ASSIGNED также является неуспехом, даже при BOOL != 0.
+    adjusted != 0 && last_error == ERROR_SUCCESS
 }

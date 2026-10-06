@@ -7,7 +7,7 @@
 # (CLI tools, daemons, alternative UIs) without dragging in the UI stack.
 
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["proc_enum", "drv_enum", "disasm-knowledge", "prof-alloc", "prof-core", "prof-core-macros", "prof-cli", "prof-fast", "prof-shm", "prof-stack", "prof-symbols"]
 
 [workspace.package]

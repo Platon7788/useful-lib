@@ -1,35 +1,42 @@
 //! # proc_enum — Windows process enumeration with delta updates
 //!
-//! Headless, UI-agnostic. Single-allocation steady-state hot path,
-//! `Arc<str>` per-PID name caching, and direct NT syscalls through
-//! `syscalls` (syscalls-rust). Designed to drive GUIs (`dear-imgui-custom-mod`),
-//! CLI tools, daemons, and alternative-UI implementations off of one
-//! shared enumeration core.
+//! Headless, UI-agnostic. Single-syscall steady-state hot path,
+//! `Arc<str>` per-(PID, create_time) name caching, and direct NT syscalls
+//! through `syscalls` (syscalls-rust). Designed to drive GUIs, CLI tools,
+//! daemons, and alternative-UI implementations off of one shared
+//! enumeration core.
 //!
 //! ## Feature highlights
 //!
-//! * **Single Vec/tick on steady state** — `live_pids`, `current_pids`,
-//!   `upsert_buf`, `removed_buf`, `sys_buf`, `bits`, `names` all live
-//!   on `Caches` with `mem::take` reuse.
-//! * **`Arc<str>` name dedup** — image name UTF-16 → UTF-8 decode runs
-//!   exactly once per PID; subsequent ticks pay one atomic refcount bump.
-//! * **`foldhash` u32 maps** — non-cryptographic, ~5× faster than the
-//!   stdlib SipHash on PID keys.
-//! * **Delta detection via `Option<prev>`** — `None` until first tick
-//!   committed; replaces the upstream `first_tick: bool` with an
-//!   idiomatic Rust pattern that makes intent self-documenting.
-//! * **Iteration-cap defence** — linked-list walk bails with
-//!   [`Error::KernelLinkedListLoop`] if the kernel buffer's
-//!   `NextEntryOffset` chain produces a cycle.
-//! * **Periodic shrink-to-fit** — `sys_buf` shrinks back at every
-//!   `CACHE_PRUNE_INTERVAL` ticks if it's grown well past steady-state.
-//! * **Cross-platform stub** — non-Windows targets compile (the API
-//!   exists) but every enumeration call returns `Error::NotSupported`.
+//! * **Single syscall/tick in steady state** — the probe/fill dance is
+//!   replaced by a "fill and retry on `STATUS_INFO_LENGTH_MISMATCH`" loop
+//!   that halves kernel work on the hot path.
+//! * **Reused allocations** — `enumerate_into` / `enumerate_delta_into`
+//!   let the caller pass the output vectors back in, keeping their
+//!   capacity across ticks. The by-value variants exist for one-shot use.
+//! * **Aligned syscall buffer** — backed by `Vec<u64>` so a
+//!   `&SYSTEM_PROCESS_INFORMATION` reference over it is well-aligned
+//!   (avoids the technical UB the previous `Vec<u8>` layout carried).
+//! * **PID-reuse-safe caching** — name / bitness caches are keyed by
+//!   `(pid, create_time)`. When Windows recycles a PID within a tick,
+//!   the cache invalidates automatically instead of returning stale data.
+//! * **`Arc<str>` name dedup** — image-name UTF-16 → UTF-8 decode runs
+//!   exactly once per `(pid, create_time)`; subsequent ticks pay one
+//!   atomic refcount bump.
+//! * **`foldhash` u32 maps** — non-cryptographic hashing for PID keys.
+//! * **Bounds-checked linked-list walk** — every `NextEntryOffset` step
+//!   is validated against the record header, and each record's thread
+//!   array is clamped to that record's slot (not to the whole buffer).
+//!   Malformed responses produce [`Error::MalformedBuffer`] rather than UB.
+//! * **Cross-platform stub** — non-Windows targets and Windows on ARM64
+//!   (no `syscalls-rust` stubs) compile against a stub that returns
+//!   [`Error::NotSupported`] from every enumeration call.
 //!
 //! ## Quick start
 //!
-//! ```rust,ignore
+//! ```no_run
 //! use proc_enum::ProcessEnumerator;
+//! # fn main() -> Result<(), proc_enum::Error> {
 //!
 //! let mut enumerator = ProcessEnumerator::new();
 //! loop {
@@ -38,31 +45,29 @@
 //!     for pid in &delta.removed { println!("- {pid}"); }
 //!     std::thread::sleep(std::time::Duration::from_secs(1));
 //! }
+//! # }
 //! ```
 //!
 //! ## Module map
 //!
-//! | Module    | Visibility | Contents                                           |
-//! |-----------|------------|----------------------------------------------------|
-//! | [`types`] | public     | `ProcessInfo`, `ProcessDelta`, `ProcStatus`        |
-//! | [`error`] | public     | `Error` enum (`#[non_exhaustive]`)                 |
-//! | `core`    | public     | `ProcessEnumerator` orchestrator + `Caches`        |
-//! | `ntsys`   | private    | Windows-only NT FFI structs + syscall constants    |
-//!
-//! ## Lineage
-//!
-//! Originally part of `dear_imgui_custom_mod::proc_mon` (commit history
-//! pre-extraction). The widget that consumes this crate's data lives
-//! there; the enumeration core was lifted to `useful-lib/proc_enum` so
-//! Vex0r's domain layer no longer carries any UI dependency.
+//! | Module        | Visibility | Contents                                        |
+//! |---------------|------------|-------------------------------------------------|
+//! | [`types`]     | public     | `ProcessInfo`, `ProcessDelta`, `ProcStatus`     |
+//! | [`error`]     | public     | `Error` enum (`#[non_exhaustive]`)              |
+//! | `enumerator`  | public     | `ProcessEnumerator` orchestrator + `Caches`     |
+//! | `nt`          | private    | Windows-only NT FFI structs + syscall constants |
 
-pub mod core;
+pub mod enumerator;
 pub mod error;
 pub mod types;
 
-#[cfg(windows)]
-mod ntsys;
+/// Совместимый путь прежнего публичного модуля; новые потребители
+/// используют `enumerator` или реэкспорты в корне крейта.
+pub use enumerator as core;
 
-pub use core::ProcessEnumerator;
+#[cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))]
+mod nt;
+
+pub use enumerator::ProcessEnumerator;
 pub use error::Error;
 pub use types::{ProcStatus, ProcessDelta, ProcessInfo};
