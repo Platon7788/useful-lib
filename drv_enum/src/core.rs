@@ -8,8 +8,8 @@
 //!        └──► (every CACHE_PRUNE_INTERVAL ticks) maybe_shrink_buf
 //! ```
 //!
-//! Windows-specific FFI is fully isolated in [`crate::ntsys`] and
-//! [`crate::scm`]; this file contains only orchestration + caching logic.
+//! Windows-specific FFI is fully isolated in `crate::ntsys` and
+//! `crate::scm`; this file contains only orchestration + caching logic.
 //!
 //! # SCM join strategy
 //!
@@ -20,7 +20,7 @@
 //! whose service name differs from the filename stem (rare third-party
 //! drivers, e.g. `PRProt` → `active64.sys`) appear with
 //! `service_name = None` and `state = Running` — an acceptable miss. See
-//! [`crate::scm`] for the full tradeoff discussion.
+//! `crate::scm` for the full tradeoff discussion.
 
 use crate::error::Error;
 use crate::types::{DriverDelta, DriverInfo, DriverState};

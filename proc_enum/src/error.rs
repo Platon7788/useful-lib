@@ -12,12 +12,12 @@ pub enum Error {
     /// Carries the raw status code so callers can map it to a human-friendly
     /// message via `RtlNtStatusToDosError` or a static lookup table.
     SyscallFailed(i32),
-    /// The kernel asked for more bytes than [`SYS_BUF_MAX`](crate::core::SYS_BUF_MAX)
+    /// The kernel asked for more bytes than `SYS_BUF_MAX`
     /// — almost always means an instrumentation driver is leaking entries
     /// or a runaway service spawned tens of thousands of processes.
     BufferTooLarge(usize),
     /// Linked-list traversal exceeded
-    /// [`LINKED_LIST_MAX_ITERATIONS`](crate::core::LINKED_LIST_MAX_ITERATIONS).
+    /// `LINKED_LIST_MAX_ITERATIONS`.
     /// Indicates a malformed `NextEntryOffset` chain — the buffer either
     /// got corrupted in transit or a hostile filter driver is rewriting
     /// the response. Carries the cap so the caller can surface it.

@@ -458,7 +458,6 @@ impl Capture {
 
     /// Дорожки в порядке появления потоков.
     #[inline]
-    #[must_use]
     pub fn lanes(&self) -> impl ExactSizeIterator<Item = &Lane> {
         self.lanes.iter().map(|l| &**l)
     }

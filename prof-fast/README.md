@@ -15,7 +15,7 @@
 (clippy `undocumented_unsafe_blocks` = deny, `unsafe_op_in_unsafe_fn` =
 deny).
 
-Требует **Rust 1.98+** (edition 2024).
+Требует **Rust 1.99+** (edition 2024).
 
 ## Как включить
 

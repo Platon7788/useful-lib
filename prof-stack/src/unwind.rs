@@ -404,7 +404,7 @@ pub(crate) fn cache_generation() -> u64 {
     RECIPES_GEN.try_with(Cell::get).unwrap_or(0)
 }
 
-/// Итог сверки рецептов образа с `RtlVirtualUnwind` ([`check_image`]).
+/// Итог сверки рецептов образа с `RtlVirtualUnwind` (`check_image`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageCheck {
     /// Записей `RUNTIME_FUNCTION` в образе.

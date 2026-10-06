@@ -32,7 +32,7 @@ pub enum Error {
     },
 
     /// The kernel reported a required buffer size above the safety cap
-    /// ([`SYS_BUF_MAX`](crate::core::SYS_BUF_MAX)).
+    /// (`SYS_BUF_MAX`).
     /// Almost always means a runaway driver is inflating the module list.
     BufferTooLarge(usize),
 

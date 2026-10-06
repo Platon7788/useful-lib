@@ -10,9 +10,9 @@
 //!        └──► (every CACHE_PRUNE_INTERVAL ticks) prune_caches + maybe_shrink_buf
 //! ```
 //!
-//! Windows-specific FFI is fully isolated in [`crate::ntsys`]; this file
+//! Windows-specific FFI is fully isolated in `crate::ntsys`; this file
 //! contains only the orchestration + caching logic. The actual `unsafe`
-//! NT-syscall walk lives below in [`Self::query_all_processes`] with
+//! NT-syscall walk lives below in `ProcessEnumerator::query_all_processes` with
 //! tightly-scoped per-block SAFETY justifications.
 
 use crate::error::Error;

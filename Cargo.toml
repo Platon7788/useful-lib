@@ -13,7 +13,7 @@ members = ["proc_enum", "drv_enum", "disasm-knowledge", "prof-alloc", "prof-core
 [workspace.package]
 version      = "0.1.0"
 edition      = "2024"
-rust-version = "1.98"
+rust-version = "1.99"
 license      = "MIT OR Apache-2.0"
 authors      = ["Platon"]
 # Крейты — только path-зависимости (не crates.io): `publish = false`,
@@ -21,10 +21,10 @@ authors      = ["Platon"]
 publish      = false
 
 [workspace.dependencies]
-foldhash = "0.2"
+foldhash = "0.2.0"
 
 [workspace.dependencies.serde]
-version  = "1"
+version  = "1.0.229"
 features = ["derive"]
 
 # Direct NT syscall library. Sibling repo.

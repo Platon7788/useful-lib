@@ -200,7 +200,6 @@ impl FrameSet {
     }
 
     /// Длительности всех кадров по порядку.
-    #[must_use]
     pub fn durations(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
         (0..self.len()).map(|i| self.duration(i).unwrap_or(0))
     }

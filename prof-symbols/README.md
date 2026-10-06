@@ -8,7 +8,7 @@ never symbolizes (SPEC §13, decision 8); `prof-core` stays light and does
 not depend on this crate — the integration point is
 `prof_core::analysis::FrameNames`.
 
-`#![forbid(unsafe_code)]`. Requires **Rust 1.98+** (edition 2024).
+`#![forbid(unsafe_code)]`. Requires **Rust 1.99+** (edition 2024).
 
 ## What it does
 

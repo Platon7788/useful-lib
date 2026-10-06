@@ -2,6 +2,7 @@
 name    = "prof-core-fuzz"
 version = "0.0.0"
 edition = "2024"
+rust-version = "1.99"
 publish = false
 description = "cargo-fuzz: декодер блока, чтение потока/файла, индекс файла prof-core."
 
@@ -9,11 +10,12 @@ description = "cargo-fuzz: декодер блока, чтение потока/
 cargo-fuzz = true
 
 [dependencies]
-libfuzzer-sys = "0.4"
+libfuzzer-sys = "0.4.13"
 prof-core     = { path = ".." }
 
 # Отдельный workspace: fuzz-крейт не входит в useful-lib.
 [workspace]
+resolver = "3"
 members = ["."]
 
 [[bin]]

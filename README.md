@@ -54,7 +54,7 @@ cargo build --release
 cargo test --workspace
 ```
 
-Requires **Rust 1.98+** (edition 2024).
+Requires **Rust 1.99+** (edition 2024). Rust 1.99.0 is pinned in `rust-toolchain.toml`.
 
 ## Non-Windows targets
 

@@ -28,7 +28,7 @@ serde    = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 syscalls = { workspace = true }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_System_Services",
     # SeDebugPrivilege adjustment — Windows ≥ 8.1 zeroes

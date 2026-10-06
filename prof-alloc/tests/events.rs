@@ -25,6 +25,9 @@ fn profiler() -> &'static Profiler {
     P.get_or_init(|| {
         let p = Profiler::builder()
             .enabled(true)
+            // 16 колец памяти по 4 МиБ плюс кольца тестового потока и
+            // бэклог коллектора: проверяем TLS, а не drop-oldest бюджета.
+            .memory_budget(128 << 20)
             .background_collector()
             .build();
         prof_core::install(p).unwrap()
@@ -58,7 +61,7 @@ fn idle_with_memory_accounting_sleeps_and_an_allocation_wakes_it() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let p = profiler();
     let (sink, rx) = prof_core::ChannelSink::new();
-    let _ = p.add_sink(Box::new(sink));
+    let sink_id = p.add_sink(Box::new(sink));
     std::hint::black_box(vec![1u8; 100]);
     rx.recv_timeout(Duration::from_secs(5)).expect("слив");
     // Снимки принимаем в «тихом» участке: их освобождение — память
@@ -101,6 +104,11 @@ fn idle_with_memory_accounting_sleeps_and_an_allocation_wakes_it() {
     };
     assert!(woke, "выделение после сна не разбудило коллектор");
     assert!(p.recorder_stats().collector_wakeups > parked);
+    // Общий профайлер живёт дольше теста: синк и накопленные снимки
+    // не должны удерживать его бюджет в следующем тесте.
+    let _q = prof_alloc::quiet();
+    assert!(p.remove_sink(sink_id));
+    drop(rx);
 }
 
 thread_local! {
@@ -156,10 +164,18 @@ fn threads_exiting_with_allocations_in_tls_destructors_are_accounted() {
     loop {
         col.update();
         let m = col.capture().mem();
-        if m.totals().allocs - before.0 >= 16 * 502 {
+        // Выделения могут прийти раньше освобождений из хвоста TLS.
+        // Ждём обе границы, иначе проверка frees зависит от расписания.
+        if m.totals().allocs - before.0 >= 16 * 502 && m.totals().frees - before.1 >= 16 * 500 {
             break;
         }
-        assert!(Instant::now() < deadline, "хвосты потоков не дошли");
+        assert!(
+            Instant::now() < deadline,
+            "хвосты потоков не дошли: allocs={}, frees={}, integrity={:?}",
+            m.totals().allocs - before.0,
+            m.totals().frees - before.1,
+            m.integrity(),
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     let m = col.capture().mem();
@@ -169,4 +185,6 @@ fn threads_exiting_with_allocations_in_tls_destructors_are_accounted() {
         m.totals().frees - before.1
     );
     assert_eq!(m.integrity().missed_frees, 0);
+    assert_eq!(m.integrity().dropped_events, 0);
+    assert_eq!(m.integrity().lost_blocks, 0);
 }

@@ -53,7 +53,7 @@ impl Meter {
             let b = self.module.load(Relaxed);
             let _ = self
                 .total
-                .fetch_update(Relaxed, Relaxed, |t| Some(t.saturating_sub(b)));
+                .try_update(Relaxed, Relaxed, |t| Some(t.saturating_sub(b)));
         }
     }
 }

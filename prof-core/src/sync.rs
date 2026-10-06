@@ -98,7 +98,7 @@ fn site_slow(name: &'static str, loc: &'static Caller<'static>) -> LocationId {
 /// Следующий номер экземпляра; насыщается на `u32::MAX`.
 fn next_instance() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .unwrap_or(u32::MAX)
 }
 
