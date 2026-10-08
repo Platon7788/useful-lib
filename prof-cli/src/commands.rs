@@ -1582,12 +1582,11 @@ pub(crate) fn diff(a: &DiffArgs) -> Result<Output, Fail> {
 
 pub(crate) fn export_chrome(path: &Path, out_path: &Path) -> Result<Output, Fail> {
     let (c, _) = load::capture(path)?;
-    let file = std::fs::File::create(out_path)
-        .map_err(|e| Fail::input(format!("{}: {e}", out_path.display())))?;
-    let mut w = BufWriter::new(file);
-    prof_core::export::write_chrome_trace(&c, &mut w)
-        .and_then(|()| w.flush())
-        .map_err(|e| Fail::input(format!("{}: {e}", out_path.display())))?;
+    prof_core::export::write_atomic(out_path, |file| {
+        let mut w = BufWriter::new(file);
+        prof_core::export::write_chrome_trace(&c, &mut w).and_then(|()| w.flush())
+    })
+    .map_err(|e| Fail::input(format!("{}: {e}", out_path.display())))?;
     let size = std::fs::metadata(out_path).map_or(0, |m| m.len());
     Ok(Output::ok(format!(
         "wrote {} ({}, {} zones)\n",

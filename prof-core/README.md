@@ -178,8 +178,8 @@ ingests on the calling (UI) thread — ≈ 90 ns per zone, fine for ordinary
 loads. `LiveCapture` (any `LiveSource`) / `LiveCollector` (this process'
 profiler) ingest on their own `prof-ingest` thread and **publish
 snapshots** (RCU): the thread owns the mutable history and publishes an
-`Arc<Capture>` clone (full zone chunks are shared — milliseconds for 10 M
-zones) at most every 16 ms and at most every 8× the clone cost; the UI takes
+`Arc<Capture>` produced by `Capture::snapshot()` (closed event chunks are
+shared) at most every 16 ms and at most every 8× the measured publication cost; the UI takes
 the latest snapshot with `live.read()` — a pointer copy — so the UI never
 waits for ingestion and ingestion never waits for the UI. Everything is
 driven by events: the ingest thread sleeps until the source wakes it
@@ -555,3 +555,133 @@ they are the opt-in crates `prof-alloc` (records `0x80–0x83` here, in
 `prof-alloc`). CPU sampling and context switches (ETW) are planned as
 `prof-sys` (kinds `0xA0–0xBF`). Locks are here (`prof_core::sync`); the
 `unsafe` TLS front-end is `prof-fast` (feature `fast`).
+
+## Capture safety policies
+
+`export::load_capture_with(bytes, LoadLimits::default(), keep_going)` is
+an opt-in bounded loader (256 MiB input, 512 MiB estimated model). The
+callback returns `false` to cancel before decoding or between blocks.
+Cancelled/over-budget captures are not returned. The existing
+`load_capture` retains its unrestricted compatibility behavior.
+
+The model estimate is `Capture::memory().total()`, **not process RSS**.
+It excludes metadata strings, allocator overhead, input bytes, other
+captures and retained snapshots. One header, block or finalization can
+overshoot before the next check; cancellation cannot interrupt a single
+block or finalization. Callers choose larger limits explicitly.
+
+`export::write_atomic` writes a uniquely owned temporary file in the
+same directory, syncs it, then renames it over the destination. A failed
+body preserves the previous file. Concurrent successful saves are
+last-successful-rename-wins; this is not a path lock or a power-loss
+transaction for the parent directory.
+
+Detached `ZoneToken` is now a non-`Send`, non-`Copy` RAII owner. Drop or
+`finish()` closes through its original profiler, including when passed to
+another profiler's compatibility `end_detached` method. Ordinary guards
+retain their existing fast path.
+
+`ProfLayer` keeps current field values (up to 32 fields, bounded UTF-8
+values), not a record-update history. Multiple layers isolate span and
+thread-local state. `Lane::messages_revision()` identifies mutation of
+one lane lineage; clones preserve the unchanged revision.
+
+`Integrity::transport_dropped_blocks` counts explicit inbox overload;
+`lost_blocks` counts sequence gaps that can refer to the same blocks. Do
+not sum them. Both overload-only and malformed-only batches publish
+integrity updates and wake the UI.
+
+Live retention limits are **not a global memory cap**: event retention
+leaves live allocations, metadata definitions, frame/plot series and
+external snapshots to their individual policies. See
+[resource policy follow-up](docs/RESOURCE-POLICY.md).
+
+Native `.prof` save/reload preserves aggregate integrity in the additive
+untimed `CaptureIntegrity` record (0x6A, format minor 2). It is emitted
+after events and merged fieldwise by maximum, avoiding double counting
+metrics reconstructed from those events. Older readers skip this record
+without shifting timestamps but cannot display its saved loss totals.
+
+Recording setters are persistent application commands. Call-site state
+and stack settings are shared by every profiler in the process; transport
+session lifetime does not reset them. Scoped remote rollback is not
+provided by these setters. [Future lease requirements](docs/SCOPED-CONTROL.md)
+cover atomic ownership, local writes and overlapping sessions.
+
+
+### Message ownership and text availability
+
+`Capture::message_snapshot_while` creates a cancellable message-only COW snapshot.
+`MessageSnapshot` retains message events, thread names/revisions and a dedicated message
+text arena; it holds no `Capture`, `Lane`, zone, frame, plot or memory-event owner.
+The consumer must opt into this API: a full `Capture::clone` still retains all history.
+Old message snapshots can retain dead **message** pages until they are released.
+Copying the two open text tails can cost up to two small pages per modified lane;
+this is an ownership improvement, not a measured throughput claim or RSS cap.
+
+`Lane::arg_status` returns `None` for an absent zone argument, `Available` for a
+complete argument (including an empty string), `Unavailable` after a storage refusal,
+and `Incomplete` when an append failed but the previous argument survived.
+`Lane` and `MessageLane::message_text_status` distinguish a known empty message
+from unavailable text. Text getters require events originating from that lane or
+its consistent snapshot: physical spans are not cross-lane identifiers.
+
+`text_storage_losses` is a distinct integrity counter; it is not malformed wire data
+or producer event loss. Namespace/length refusal keeps event timestamps, levels,
+colors and stack IDs. Fallible text storage handles address/length exhaustion,
+**not allocator OOM**. Compaction prepares both replacements before committing;
+a refusal preserves both arenas and events without inventing a data-loss count.
+The private page count limit is a `u32` span-address namespace, not a byte budget:
+long texts occupy their own variable-size page. No total memory cap is promised.
+
+Native files append optional text-status fields to `MESSAGE` and `ZONE_BEGIN_EX`,
+and a seventh optional counter to `CaptureIntegrity`. Existing SDK writer methods
+retain their available-text wire output. Older readers skip the tails but cannot
+show these statuses/counter. Public `Record` constructors/patterns must accommodate
+`text_status`; use `..` when the value is irrelevant. Invalid status tails reject the
+event; the decoder consumes its time delta so a caller continuing to the next framed
+record preserves the temporal chain. The capture importer stops the malformed block.
+Legacy malformed callstack tails keep their established stack-less-zone fallback;
+ambiguous remaining bytes are not reinterpreted as a status.
+
+`locations_revision` is exact across definition appends and placeholder replacement.
+`can_extend_locations_from` keeps append-only cache updates incremental; `clear`
+preserves definitions and their key. Independent mutable clone branches still need
+separate source identities. `LocationSnapshot` clones only the definitions Arc; a
+subsequent definition update can copy all owned strings while that snapshot survives.
+Event-driven exact metadata publication is provided by `LiveCapture`/`with_live`;
+the legacy collector's pre-ingest callback does not inspect arbitrary remote
+same-length definition changes. Keep its configured polling policy where required.
+
+`MessageRef` identifies one message by lane epoch and monotonic ordinal, so two
+messages with identical timestamps remain distinct. Use `message_ref(index)` and
+`Capture::find_message_ref`; retention expires removed references, while text
+compaction preserves retained ones. Clear/recreation and ordinal overflow invalidate
+old references. References across mutable clone branches require a source identity.
+
+For local profiling, first-registration thread provenance is captured once and
+carried only in paired in-process snapshots. It preserves quiet ignored-UI updates
+even when definitions arrive before their zones. Unknown remote/file provenance is
+never guessed: unrelated metadata updates still wake the viewer. Integrity/control/
+name revision comparisons are constant time; the rare appended-definition proof
+scans new definitions and current ignored records. Concurrent foreign metadata
+changes can legitimately notify a collector that ignores its own UI thread.
+
+
+### Publication and ordinary clone domains
+
+`Capture::clone()` shares closed event chunks, but a capture produced by direct
+`ingest` or file decoding can still own its lanes and per-callsite accumulators.
+Cloning that unshared capture copies those owned structures, including accumulator
+histograms and depth lists; repeated clones repeat that work. Closed zones alone
+do not make a high-cardinality capture cheap to clone.
+
+Call `let published = capture.snapshot();` on the owning worker before presenting
+heavy immutable history to UI/background analyses. This converts owned cells to
+shared storage before publication. `LiveCapture` already does this on its ingest
+worker. A synchronous `Collector` and a caller-provided immutable `&Capture` do
+not automatically perform that conversion. Wrapping a raw capture in `Arc` does
+not change its internal ownership. Snapshot creation and subsequent clones still
+visit lanes/callsites and copy some maps and small tails; no constant-time or
+frame-latency guarantee is implied. Retained snapshots also affect the first
+subsequent writer mutation through COW.

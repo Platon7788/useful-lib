@@ -272,6 +272,9 @@ struct HookState {
 /// данными) сами по себе не значимы: иначе поток UI, профилирующий свой
 /// кадр, раз в секунду (калибровка) заказывал бы себе кадр вечно.
 fn significant(snapshot: &Snapshot, ignore: u32) -> bool {
+    if snapshot.malformed_blocks > 0 || snapshot.transport_dropped_blocks > 0 {
+        return true;
+    }
     if ignore == 0 {
         return !snapshot.is_empty() || snapshot.dropped_events > 0;
     }
@@ -280,6 +283,70 @@ fn significant(snapshot: &Snapshot, ignore: u32) -> bool {
             .blocks
             .iter()
             .any(|b| b.stream_id != 0 && b.stream_id != ignore)
+}
+
+/// Редкий append-only путь: quiet допустим лишь при доказанном использовании
+/// КАЖДОГО нового id текущими ignored records. Без происхождения metadata
+/// неизвестное считается значимым; не выводим владельца из наличия stream0.
+fn new_definitions_used_by_ignored(
+    snapshot: &Snapshot,
+    start: usize,
+    end: usize,
+    ignore: u32,
+) -> bool {
+    use crate::format::{BlockReader, Record};
+    if end <= start || end - start > crate::capture::MAX_CALLSITE_INDEX {
+        return false;
+    }
+    let mut referenced = vec![false; end - start];
+    // Только точная локальная provenance: tables и origins одной версии.
+    // Transport/файл/неполная пара не дают права считать определения UI-событием.
+    if snapshot.location_origins.len() == snapshot.locations.len() {
+        for (i, bit) in referenced.iter_mut().enumerate() {
+            *bit = snapshot.location_origin(start + i) == Some(ignore);
+        }
+    }
+
+    let mut mark = |id: crate::LocationId| {
+        if let Some(index) = id.index().and_then(|i| i.checked_sub(start))
+            && let Some(bit) = referenced.get_mut(index)
+        {
+            *bit = true;
+        }
+    };
+    for block in snapshot.blocks.iter().filter(|b| b.stream_id == ignore) {
+        let Ok(reader) = BlockReader::new(&block.bytes) else {
+            return false;
+        };
+        for record in reader.with_minor(snapshot.info.minor) {
+            let Ok(record) = record else {
+                return false;
+            };
+            match record {
+                Record::ZoneBegin { callsite, .. } | Record::Message { callsite, .. } => {
+                    mark(callsite)
+                }
+                Record::FrameMark { frame_set, .. }
+                | Record::FrameStart { frame_set, .. }
+                | Record::FrameEnd { frame_set, .. } => mark(frame_set),
+                Record::Plot { plot, .. } => mark(plot),
+                Record::LockWait { lock, .. }
+                | Record::LockObtain { lock, .. }
+                | Record::LockRelease { lock, .. } => mark(lock),
+                Record::LockMark { lock, site, .. } => {
+                    mark(lock);
+                    mark(site);
+                }
+                Record::MemAlloc { alloc, .. } => mark(crate::LocationId::from_raw(alloc.zone)),
+                Record::MemRealloc { realloc, .. } => {
+                    mark(crate::LocationId::from_raw(realloc.zone))
+                }
+                Record::MemFree { zone, .. } => mark(crate::LocationId::from_raw(zone)),
+                _ => {}
+            }
+        }
+    }
+    referenced.into_iter().all(|used| used)
 }
 
 impl std::fmt::Debug for Shared {
@@ -428,6 +495,12 @@ impl Shared {
         w.source.take(&mut w.snapshot, &mut taken);
         let bytes = w.snapshot.byte_len() as u64;
         let started = Instant::now();
+        let integrity_before = w.capture.integrity();
+        let definitions_before = w.capture.locations_revision();
+        let definitions_len_before = w.capture.locations().len();
+        let control_before = w.capture.control_revision();
+        let ignore = self.ignore.load(Ordering::Relaxed);
+        let names_before = w.capture.thread_names_revision_except(ignore);
         if w.resync.before_ingest(&mut w.capture, &w.snapshot) {
             w.dirty = true;
             w.significant = true;
@@ -454,6 +527,42 @@ impl Shared {
                 w.dirty = true;
             }
             taken.ingest_ns += u64::try_from(started.elapsed().as_nanos()).unwrap_or(0);
+        }
+        // Ошибка записи становится известна только внутри wire-декодера:
+        // snapshot stream0/игнорируемого UI-потока заранее выглядит как
+        // тихие определения. Пробуждаем по изменению integrity, а не по
+        // каждому clock/defs блоку. Integrity/control/names сравниваются O(1);
+        // только новые определения требуют O(newdefs + ignored wire bytes).
+        let ignored_only = ignore != 0
+            && w.snapshot.blocks.iter().any(|b| b.stream_id == ignore)
+            && !w
+                .snapshot
+                .blocks
+                .iter()
+                .any(|b| b.stream_id != 0 && b.stream_id != ignore);
+        let local_self_definitions = ignore != 0
+            && w.capture.can_extend_locations_from(definitions_before)
+            && w.snapshot.location_origins.len() == w.snapshot.locations.len()
+            && w.capture.locations().len() > definitions_len_before
+            && (definitions_len_before..w.capture.locations().len())
+                .all(|i| w.snapshot.location_origin(i) == Some(ignore));
+        let definitions_changed = w.capture.locations_revision() != definitions_before
+            && !local_self_definitions
+            && (!ignored_only
+                || !w.capture.can_extend_locations_from(definitions_before)
+                || !new_definitions_used_by_ignored(
+                    &w.snapshot,
+                    definitions_len_before,
+                    w.capture.locations().len(),
+                    ignore,
+                ));
+        if w.capture.integrity() != integrity_before
+            || definitions_changed
+            || w.capture.thread_names_revision_except(ignore) != names_before
+            || w.capture.control_revision() != control_before
+        {
+            w.dirty = true;
+            w.significant = true;
         }
         lock(&self.stats).accumulate(&taken);
         let (wait, published) = self.maybe_publish(w, flush);
@@ -1239,7 +1348,7 @@ mod tests {
     }
 
     #[test]
-    fn ignored_thread_changes_do_not_call_on_change() {
+    fn live_collector_accepts_ignored_data_and_notifies_other_threads() {
         let p = Profiler::manual();
         p.set_enabled(true);
         let live = LiveCollector::new(p.clone()).unwrap();
@@ -1261,7 +1370,10 @@ mod tests {
         }
         live.flush();
         assert_eq!(live.read().zone_count(), 1, "данные потока UI приняты");
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "но события нет");
+        // Глобальный реестр также принимает определения параллельных продюсеров:
+        // чужая metadata законно будит UI. Точный zero oracle проверяется ниже
+        // контролируемым источником, а здесь — реальная доставка и чужой поток.
+        let before_worker = calls.load(Ordering::SeqCst);
         {
             let p = p.clone();
             std::thread::spawn(move || {
@@ -1276,7 +1388,8 @@ mod tests {
         // Сколько публикаций (начало и конец зоны могут прийти разными
         // сливами) — дело приёма; важно, что событие было.
         let seen = calls.load(Ordering::SeqCst);
-        assert!(seen >= 1, "чужой поток — событие");
+        assert!(seen > before_worker, "чужой поток — новое событие");
+        assert_eq!(live.read().zone_count(), 2, "обе зоны доставлены");
         live.clear();
         assert!(
             calls.load(Ordering::SeqCst) > seen,
@@ -1396,6 +1509,84 @@ mod tests {
         while live.read().zone_count() < 5 {
             assert!(Instant::now() < deadline, "источник не принят");
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn loss_only_snapshot_publishes_and_wakes_even_when_thread_is_ignored() {
+        struct Queue(Arc<Mutex<Vec<Snapshot>>>);
+        impl LiveSource for Queue {
+            fn take(&mut self, into: &mut Snapshot, _: &mut CollectorStats) {
+                into.clear();
+                for snapshot in lock(&self.0).drain(..) {
+                    into.append_copy(&snapshot);
+                }
+            }
+        }
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let waker = LiveCapture::waker();
+        let live = LiveCapture::new(Box::new(Queue(Arc::clone(&queue))), &waker).unwrap();
+        live.set_ignore_thread(Some(123));
+        let (tx, rx) = std::sync::mpsc::channel();
+        live.set_on_change(Some(Arc::new(move || {
+            let _ = tx.send(());
+        })));
+        let mut snapshot = Snapshot::new();
+        snapshot.malformed_blocks = 1;
+        assert!(!snapshot.is_empty());
+        lock(&queue).push(snapshot);
+        waker.wake();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("потеря должна пробудить UI");
+        assert_eq!(live.read().integrity().malformed_records, 1);
+        let mut overload = Snapshot::new();
+        overload.transport_dropped_blocks = 1;
+        lock(&queue).push(overload);
+        waker.wake();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("перегрузка должна пробудить UI");
+        assert_eq!(live.read().integrity().transport_dropped_blocks, 1);
+        assert_eq!(live.read().zone_count(), 0);
+    }
+
+    #[test]
+    fn malformed_record_in_system_or_ignored_stream_still_wakes_ui() {
+        struct Queue(Arc<Mutex<Vec<Snapshot>>>);
+        impl LiveSource for Queue {
+            fn take(&mut self, into: &mut Snapshot, _: &mut CollectorStats) {
+                into.clear();
+                for snapshot in lock(&self.0).drain(..) {
+                    into.append_copy(&snapshot);
+                }
+            }
+        }
+        for stream in [0, 123] {
+            let queue = Arc::new(Mutex::new(Vec::new()));
+            let waker = LiveCapture::waker();
+            let live = LiveCapture::new(Box::new(Queue(Arc::clone(&queue))), &waker).unwrap();
+            live.set_ignore_thread(Some(123));
+            let (tx, rx) = std::sync::mpsc::channel();
+            live.set_on_change(Some(Arc::new(move || {
+                let _ = tx.send(());
+            })));
+            let mut writer = crate::format::BlockWriter::new();
+            writer.begin(Vec::new(), stream, 0, 0);
+            writer.raw(crate::format::kind::APP_INFO, &[0x80]);
+            let mut snapshot = Snapshot::new();
+            snapshot.blocks.push(WireBlock {
+                stream_id: stream,
+                bytes: writer.finish(),
+                meta: crate::format::BlockMeta::default(),
+            });
+            lock(&queue).push(snapshot);
+            waker.wake();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while live.read().integrity().malformed_records == 0 {
+                assert!(Instant::now() < deadline, "ошибка должна попасть в модель");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            rx.recv_timeout(Duration::from_secs(1))
+                .expect("ошибка модели должна пробудить UI");
         }
     }
 
@@ -1563,5 +1754,376 @@ mod tests {
         let c = live.read();
         assert_eq!(c.zone_count(), 1);
         assert!(detached_marks(&c).is_empty(), "до разрыва истории не было");
+    }
+}
+
+#[cfg(test)]
+mod definitions_wake_tests {
+    use super::*;
+    use crate::{
+        Location, LocationId, WireBlock,
+        format::{BlockMeta, BlockWriter},
+    };
+    struct Queue(Arc<Mutex<Vec<Snapshot>>>);
+    impl LiveSource for Queue {
+        fn take(&mut self, into: &mut Snapshot, _: &mut CollectorStats) {
+            into.clear();
+            for s in lock(&self.0).drain(..) {
+                into.append_copy(&s);
+            }
+        }
+    }
+    fn definition(queue: &Arc<Mutex<Vec<Snapshot>>>, id: u32, name: &'static str) {
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 0, 0, 0);
+        w.def_callsite(LocationId::from_raw(id), &Location::new(name, "", 0, ""));
+        let mut s = Snapshot::new();
+        s.blocks.push(WireBlock {
+            stream_id: 0,
+            bytes: w.finish(),
+            meta: BlockMeta::default(),
+        });
+        lock(queue).push(s);
+    }
+    #[test]
+    fn equal_length_definition_replacement_wakes_live_receiver_even_when_paused() {
+        for paused in [false, true] {
+            let queue = Arc::new(Mutex::new(Vec::new()));
+            let wake = LiveCapture::waker();
+            let live = LiveCapture::new(Box::new(Queue(queue.clone())), &wake).unwrap();
+            live.set_ignore_thread(Some(123));
+            definition(&queue, 3, "third");
+            live.flush();
+            live.set_paused(paused);
+            let (tx, rx) = std::sync::mpsc::channel();
+            live.set_on_change(Some(Arc::new(move || {
+                let _ = tx.send(());
+            })));
+            definition(&queue, 1, "first");
+            live.flush();
+            assert_eq!(live.read().locations().len(), 3);
+            assert_eq!(live.read().locations()[0].name, "first");
+            rx.recv_timeout(Duration::from_millis(100))
+                .expect("точная смена определений будит UI");
+        }
+    }
+}
+
+#[cfg(test)]
+mod thread_name_wake_tests {
+    use super::*;
+    use crate::{
+        WireBlock,
+        format::{BlockMeta, BlockWriter},
+    };
+    struct Queue(Arc<Mutex<Vec<Snapshot>>>);
+    impl LiveSource for Queue {
+        fn take(&mut self, into: &mut Snapshot, _: &mut CollectorStats) {
+            into.clear();
+            for s in lock(&self.0).drain(..) {
+                into.append_copy(&s);
+            }
+        }
+    }
+    fn push(queue: &Arc<Mutex<Vec<Snapshot>>>, mut build: impl FnMut(&mut BlockWriter)) {
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 0, 0, 0);
+        build(&mut w);
+        let mut s = Snapshot::new();
+        s.blocks.push(WireBlock {
+            stream_id: 0,
+            bytes: w.finish(),
+            meta: BlockMeta::default(),
+        });
+        lock(queue).push(s);
+    }
+    #[test]
+    fn actual_other_thread_name_change_wakes_but_duplicate_clock_and_ignored_name_stay_quiet() {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let wake = LiveCapture::waker();
+        let live = LiveCapture::new(Box::new(Queue(queue.clone())), &wake).unwrap();
+        live.set_ignore_thread(Some(123));
+        push(&queue, |w| {
+            w.def_thread(1, 1, "worker");
+            w.def_thread(123, 123, "ui");
+        });
+        live.flush();
+        let (tx, rx) = std::sync::mpsc::channel();
+        live.set_on_change(Some(Arc::new(move || {
+            let _ = tx.send(());
+        })));
+        push(&queue, |w| w.thread_rename(1, "renamed"));
+        live.flush();
+        rx.recv_timeout(Duration::from_millis(100))
+            .expect("имя worker будит UI");
+        assert_eq!(live.read().lane(1).unwrap().name(), "renamed");
+        push(&queue, |w| w.thread_rename(1, "renamed"));
+        live.flush();
+        assert!(rx.try_recv().is_err(), "duplicate тихий");
+        push(&queue, |w| w.clock_calib(1, 1));
+        live.flush();
+        assert!(rx.try_recv().is_err(), "clock тихий");
+        push(&queue, |w| w.thread_rename(123, "new ui"));
+        live.flush();
+        assert!(
+            rx.try_recv().is_err(),
+            "имя исключённого UI не запускает цикл"
+        );
+        assert_eq!(live.read().lane(123).unwrap().name(), "new ui");
+    }
+}
+
+#[cfg(test)]
+mod definition_attribution_tests {
+    use super::*;
+    use crate::{
+        Location, LocationId, WireBlock,
+        format::{BlockMeta, BlockWriter},
+    };
+    struct Queue(Arc<Mutex<Vec<Snapshot>>>);
+    impl LiveSource for Queue {
+        fn take(&mut self, into: &mut Snapshot, _: &mut CollectorStats) {
+            into.clear();
+            for s in lock(&self.0).drain(..) {
+                into.append_copy(&s);
+            }
+        }
+    }
+    fn definitions(ids: &[u32]) -> WireBlock {
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 0, 0, 0);
+        for &id in ids {
+            w.def_callsite(
+                LocationId::from_raw(id),
+                &Location::new("defined", "", 0, ""),
+            );
+        }
+        WireBlock {
+            stream_id: 0,
+            bytes: w.finish(),
+            meta: BlockMeta::default(),
+        }
+    }
+    #[test]
+    fn mixed_metadata_quiet_requires_every_new_definition_used_by_ignored_records() {
+        for (initial, defs, used, wake_expected) in [
+            (&[1][..], &[2][..], Some(1), true),
+            (&[1][..], &[2, 3][..], Some(2), true),
+            (&[1][..], &[2][..], Some(2), false),
+            (&[3][..], &[1][..], Some(1), true),
+            (&[1][..], &[2][..], None, true),
+        ] {
+            let queue = Arc::new(Mutex::new(Vec::new()));
+            let waker = LiveCapture::waker();
+            let live = LiveCapture::new(Box::new(Queue(queue.clone())), &waker).unwrap();
+            live.set_ignore_thread(Some(123));
+            let mut first = Snapshot::new();
+            first.blocks.push(definitions(initial));
+            lock(&queue).push(first);
+            live.flush();
+            let (tx, rx) = std::sync::mpsc::channel();
+            live.set_on_change(Some(Arc::new(move || {
+                let _ = tx.send(());
+            })));
+            let mut next = Snapshot::new();
+            next.blocks.push(definitions(defs));
+            if let Some(id) = used {
+                let mut w = BlockWriter::new();
+                w.begin(Vec::new(), 123, 0, 0);
+                w.zone_begin(1, LocationId::from_raw(id));
+                w.zone_end(2, false);
+                next.blocks.push(WireBlock {
+                    stream_id: 123,
+                    bytes: w.finish(),
+                    meta: BlockMeta::default(),
+                });
+            }
+            lock(&queue).push(next);
+            live.flush();
+            assert_eq!(
+                rx.try_recv().is_ok(),
+                wake_expected,
+                "initial={initial:?} defs={defs:?} used={used:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod local_provenance_tests {
+    use super::*;
+    use crate::{
+        Location, LocationId, WireBlock,
+        format::{BlockMeta, BlockWriter},
+    };
+    struct Queue(Arc<Mutex<Vec<Snapshot>>>);
+    impl LiveSource for Queue {
+        fn take(&mut self, into: &mut Snapshot, _: &mut CollectorStats) {
+            into.clear();
+            for s in lock(&self.0).drain(..) {
+                into.append_copy(&s);
+            }
+        }
+    }
+    #[test]
+    fn ignored_thread_changes_do_not_call_on_change() {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let wake = LiveCapture::waker();
+        let live = LiveCapture::new(Box::new(Queue(queue.clone())), &wake).unwrap();
+        live.set_ignore_thread(Some(123));
+        live.flush();
+        let calls = Arc::new(AtomicU64::new(0));
+        let out = calls.clone();
+        live.set_on_change(Some(Arc::new(move || {
+            out.fetch_add(1, Ordering::SeqCst);
+        })));
+        let mut s = Snapshot::new();
+        s.locations = Arc::from([Location::new("self", "", 0, "")]);
+        s.location_origins = Arc::from([123]);
+        s.location_origins_key = Some(Arc::downgrade(&s.locations));
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 0, 0, 0);
+        w.def_callsite(LocationId::from_raw(1), &s.locations[0]);
+        s.blocks.push(WireBlock {
+            stream_id: 0,
+            bytes: w.finish(),
+            meta: BlockMeta::default(),
+        });
+        lock(&queue).push(s.clone());
+        live.flush();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "отдельный локальный Def до зоны тихий"
+        );
+        s.clear();
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 123, 0, 0);
+        w.zone_begin(1, LocationId::from_raw(1));
+        w.zone_end(2, false);
+        s.blocks.push(WireBlock {
+            stream_id: 123,
+            bytes: w.finish(),
+            meta: BlockMeta::default(),
+        });
+        lock(&queue).push(s);
+        live.flush();
+        assert_eq!(live.read().zone_count(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "но события нет");
+        let mut s = Snapshot::new();
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 124, 0, 0);
+        w.zone_begin(3, LocationId::from_raw(1));
+        w.zone_end(4, false);
+        s.blocks.push(WireBlock {
+            stream_id: 124,
+            bytes: w.finish(),
+            meta: BlockMeta::default(),
+        });
+        lock(&queue).push(s);
+        live.flush();
+        assert!(calls.load(Ordering::SeqCst) > 0, "чужой поток — событие");
+    }
+    #[test]
+    fn provenance_cannot_follow_replaced_table_even_equal_length() {
+        let mut s = Snapshot::new();
+        s.locations = Arc::from([Location::new("self", "", 0, "")]);
+        s.location_origins = Arc::from([123]);
+        s.location_origins_key = Some(Arc::downgrade(&s.locations));
+        assert_eq!(s.location_origin(0), Some(123));
+        s.locations = Arc::from([Location::new("remote", "", 0, "")]);
+        assert_eq!(s.location_origin(0), None);
+        let mut dst = Snapshot::new();
+        dst.append_copy(&s);
+        assert_eq!(dst.location_origin(0), None);
+    }
+}
+
+#[cfg(test)]
+mod control_wake_tests {
+    use super::*;
+    use crate::{
+        LocationId, WireBlock,
+        control::{CallsiteState, ControlRecord, StateReason},
+        format::{BlockMeta, BlockWriter},
+    };
+    struct Queue(Arc<Mutex<Vec<Snapshot>>>);
+    impl LiveSource for Queue {
+        fn take(&mut self, into: &mut Snapshot, _: &mut CollectorStats) {
+            into.clear();
+            for s in lock(&self.0).drain(..) {
+                into.append_copy(&s);
+            }
+        }
+    }
+    fn push(queue: &Arc<Mutex<Vec<Snapshot>>>, record: ControlRecord) {
+        let (kind, payload) = record.encode();
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 0, 0, 0);
+        w.raw(kind, &payload);
+        let mut s = Snapshot::new();
+        s.blocks.push(WireBlock {
+            stream_id: 0,
+            bytes: w.finish(),
+            meta: BlockMeta::default(),
+        });
+        lock(queue).push(s);
+    }
+    #[test]
+    fn idle_control_actual_changes_wake_duplicates_stay_quiet_including_pause() {
+        for paused in [false, true] {
+            let queue = Arc::new(Mutex::new(Vec::new()));
+            let wake = LiveCapture::waker();
+            let live = LiveCapture::new(Box::new(Queue(queue.clone())), &wake).unwrap();
+            live.set_ignore_thread(Some(123));
+            live.set_paused(paused);
+            live.flush();
+            let calls = Arc::new(AtomicU64::new(0));
+            let out = calls.clone();
+            live.set_on_change(Some(Arc::new(move || {
+                out.fetch_add(1, Ordering::SeqCst);
+            })));
+            let state = ControlRecord::CallsiteState {
+                tick: 1,
+                callsite: LocationId::from_raw(1),
+                state: CallsiteState::Off,
+                reason: StateReason::Api,
+                rate: Some(f64::from_bits(0x7ff8000000000001)),
+                mean_ns: Some(f64::from_bits(0x7ff8000000000002)),
+            };
+            let settings = ControlRecord::RecordingConfig {
+                tick: 2,
+                min_zone_ns: 10,
+                on_demand: false,
+                auto_mute: None,
+            };
+            for record in [
+                state,
+                ControlRecord::FilteredZones {
+                    callsite: LocationId::from_raw(1),
+                    count: 1,
+                    total_ticks: 10,
+                    max_ticks: 10,
+                },
+                settings,
+            ] {
+                let old_calls = calls.load(Ordering::SeqCst);
+                let generation = live.read().generation();
+                let revision = live.read().control_revision();
+                push(&queue, record);
+                live.flush();
+                assert!(calls.load(Ordering::SeqCst) > old_calls);
+                assert!(live.read().generation() > generation);
+                assert_ne!(live.read().control_revision(), revision);
+            }
+            for record in [state, settings] {
+                let old_calls = calls.load(Ordering::SeqCst);
+                let revision = live.read().control_revision();
+                push(&queue, record);
+                live.flush();
+                assert_eq!(calls.load(Ordering::SeqCst), old_calls);
+                assert_eq!(live.read().control_revision(), revision);
+            }
+        }
     }
 }

@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+extern crate self as prof_core;
+
 pub mod analysis;
 mod atomics;
 pub mod callstack;
@@ -31,12 +33,13 @@ pub use callstack::{CallstackConfig, CallstackId};
 pub use capture::{
     Annotation, CallNode, CallTree, CallsiteControl, CallsiteMem, Capture, ChunkCursor, ChunkIter,
     ChunkSlice, DEFAULT_SETTLE_NS, FilteredZones, FrameSet, GapEvent, Histogram, Integrity, Lane,
-    LiveAlloc, LockHold, LockKey, LockTrack, LockWaitSpan, LodRun, MEM_EVENT_ZONES, MemBucket,
-    MemEvent, MemEventKind, MemIntegrity, MemSeries, MemTotals, MemTrack, MemoryUsage,
-    MessageEvent, Module, NO_NODE, OPEN, PoolTrack, RecordingSettings, Retention, SIZE_BUCKETS,
-    ScopeStats, Series, SeriesBucket, SeriesKind, SizeHistogram, StateChange, StatsOrder,
-    StatsQuery, StatsScratch, ThreadWait, ThreadWaits, TimeRange, TreeQuery, WaitRun, WaitRuns,
-    Zone, ZoneRef, Zones, envelope_bucket_ns, mem_flags,
+    LiveAlloc, LocationSnapshot, LockHold, LockKey, LockTrack, LockWaitSpan, LodRun,
+    MEM_EVENT_ZONES, MemBucket, MemEvent, MemEventKind, MemIntegrity, MemSeries, MemTotals,
+    MemTrack, MemoryUsage, MessageEvent, MessageLane, MessageRef, MessageSnapshot, Module, NO_NODE,
+    OPEN, PoolTrack, RecordingSettings, Retention, SIZE_BUCKETS, ScopeStats, Series, SeriesBucket,
+    SeriesKind, SizeHistogram, StateChange, StatsOrder, StatsQuery, StatsScratch, ThreadWait,
+    ThreadWaits, TimeRange, TreeQuery, WaitRun, WaitRuns, Zone, ZoneRef, Zones, envelope_bucket_ns,
+    mem_flags,
 };
 pub use clock::{CALIBRATION_WINDOW, ClockSource, clock_calibrated, invariant_tsc};
 pub use collector::{Collector, CollectorStats};
@@ -952,3 +955,6 @@ macro_rules! frame_mark {
         $crate::profile_frame!($($t)*)
     };
 }
+
+/// Доступность текста записи; пустой текст Available не означает потерю.
+pub use format::TextStatus;

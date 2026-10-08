@@ -85,8 +85,9 @@ pub struct RecordingSettings {
 }
 
 /// Состояние служебных записей в истории.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct ControlState {
+    revision: (u64, u64),
     states: FastMap<u32, CallsiteControl>,
     /// Журнал смен (под `Arc`: снимок его не копирует, запись — копией
     /// при записи; смены редки).
@@ -96,7 +97,54 @@ pub(super) struct ControlState {
     settings: Option<RecordingSettings>,
 }
 
+impl Default for ControlState {
+    fn default() -> Self {
+        Self {
+            revision: super::metadata::new_revision(),
+            states: FastMap::default(),
+            changes: Arc::default(),
+            filtered: FastMap::default(),
+            filtered_total: FilteredZones::default(),
+            settings: None,
+        }
+    }
+}
+
+// Побитное равенство не превращает повтор одного NaN payload в бесконечные wake.
+fn float_bits(value: Option<f64>) -> Option<u64> {
+    value.map(f64::to_bits)
+}
+fn settings_equal(a: RecordingSettings, b: RecordingSettings) -> bool {
+    let auto_equal = match (a.auto_mute, b.auto_mute) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.max_rate == b.max_rate
+                && float_bits(a.max_mean_ns) == float_bits(b.max_mean_ns)
+                && a.target_rate == b.target_rate
+                && a.off == b.off
+                && a.window == b.window
+        }
+        _ => false,
+    };
+    a.since_ns == b.since_ns
+        && a.min_zone_ns == b.min_zone_ns
+        && a.on_demand == b.on_demand
+        && auto_equal
+}
+
 impl ControlState {
+    /// Точная ревизия наблюдаемого состояния; clone сохраняет линию истории.
+    pub(super) fn revision(&self) -> (u64, u64) {
+        self.revision
+    }
+    fn touch(&mut self) {
+        self.revision = self
+            .revision
+            .1
+            .checked_add(1)
+            .map_or_else(super::metadata::new_revision, |n| (self.revision.0, n));
+    }
+
     /// Применить служебную запись.
     pub(super) fn apply(&mut self, record: ControlRecord, info: &StreamInfo) {
         match record {
@@ -116,8 +164,15 @@ impl ControlState {
                 // «с какого времени» не сдвигается.
                 if from == state {
                     if let Some(c) = self.states.get_mut(&key) {
-                        c.rate = rate.or(c.rate);
-                        c.mean_ns = mean_ns.or(c.mean_ns);
+                        let next_rate = rate.or(c.rate);
+                        let next_mean = mean_ns.or(c.mean_ns);
+                        let changed = float_bits(next_rate) != float_bits(c.rate)
+                            || float_bits(next_mean) != float_bits(c.mean_ns);
+                        c.rate = next_rate;
+                        c.mean_ns = next_mean;
+                        if changed {
+                            self.touch();
+                        }
                     }
                     return;
                 }
@@ -152,6 +207,7 @@ impl ControlState {
                         },
                     );
                 }
+                self.touch();
             }
             ControlRecord::FilteredZones {
                 callsite,
@@ -164,8 +220,15 @@ impl ControlState {
                     total_ns: info.span_to_ns(total_ticks),
                     max_ns: info.span_to_ns(max_ticks),
                 };
-                self.filtered.entry(callsite.raw()).or_default().add(f);
+                let previous = self.filtered.get(&callsite.raw()).copied();
+                let total = self.filtered_total;
+                let next = self.filtered.entry(callsite.raw()).or_default();
+                next.add(f);
+                let changed = previous != Some(*next);
                 self.filtered_total.add(f);
+                if changed || total != self.filtered_total {
+                    self.touch();
+                }
             }
             ControlRecord::RecordingConfig {
                 tick,
@@ -175,12 +238,16 @@ impl ControlState {
             } => {
                 let since_ns = info.ticks_to_ns(tick);
                 if self.settings.is_none_or(|s| s.since_ns <= since_ns) {
-                    self.settings = Some(RecordingSettings {
+                    let next = RecordingSettings {
                         since_ns,
                         min_zone_ns,
                         on_demand,
                         auto_mute,
-                    });
+                    };
+                    if self.settings.is_none_or(|old| !settings_equal(old, next)) {
+                        self.settings = Some(next);
+                        self.touch();
+                    }
                 }
             }
         }
@@ -230,14 +297,156 @@ impl ControlState {
         let k = self.changes.partition_point(|c| c.time_ns < cut_ns);
         if k > 0 {
             Arc::make_mut(&mut self.changes).drain(..k);
+            self.touch();
         }
     }
 
     /// Очистка истории: действующие состояния и настройки — факты о
     /// производителе, остаются; журнал и счётчики фильтра обнуляются.
     pub(super) fn clear_history(&mut self) {
+        let changed = !self.changes.is_empty()
+            || !self.filtered.is_empty()
+            || self.filtered_total != FilteredZones::default();
         self.changes = Arc::default();
         self.filtered.clear();
         self.filtered_total = FilteredZones::default();
+        if changed {
+            self.touch();
+        }
+    }
+}
+
+#[cfg(test)]
+mod presentation_revision_tests {
+    use super::*;
+    fn state(id: u32, state: CallsiteState, rate: Option<f64>, mean: Option<f64>) -> ControlRecord {
+        ControlRecord::CallsiteState {
+            tick: 10,
+            callsite: LocationId::from_raw(id),
+            state,
+            reason: StateReason::Snapshot,
+            rate,
+            mean_ns: mean,
+        }
+    }
+    fn filtered(id: u32, n: u64) -> ControlRecord {
+        ControlRecord::FilteredZones {
+            callsite: LocationId::from_raw(id),
+            count: n,
+            total_ticks: n,
+            max_ticks: n,
+        }
+    }
+    fn settings(tick: u64, min: u64, auto: Option<AutoMute>) -> ControlRecord {
+        ControlRecord::RecordingConfig {
+            tick,
+            min_zone_ns: min,
+            on_demand: false,
+            auto_mute: auto,
+        }
+    }
+    #[test]
+    fn same_state_actual_rate_changes_are_visible_but_duplicate_nan_and_none_are_quiet() {
+        let mut c = ControlState::default();
+        let info = StreamInfo::default();
+        let initial = c.revision();
+        c.apply(state(1, CallsiteState::On, None, None), &info);
+        assert_eq!(c.revision(), initial);
+        c.apply(state(1, CallsiteState::Off, Some(1.0), None), &info);
+        let off = c.revision();
+        assert_ne!(off, initial);
+        c.apply(state(1, CallsiteState::Off, None, None), &info);
+        assert_eq!(c.revision(), off);
+        let nan = f64::from_bits(0x7ff8_0000_0000_0123);
+        c.apply(state(1, CallsiteState::Off, Some(nan), Some(2.0)), &info);
+        let changed = c.revision();
+        assert_ne!(off, changed);
+        c.apply(state(1, CallsiteState::Off, Some(nan), Some(2.0)), &info);
+        assert_eq!(c.revision(), changed);
+        assert!(c.changes().is_empty());
+        c.apply(state(1, CallsiteState::On, None, None), &info);
+        assert_ne!(c.revision(), changed);
+    }
+    #[test]
+    fn per_callsite_filtered_changes_survive_saturated_total_and_noop_is_quiet() {
+        let mut c = ControlState::default();
+        let info = StreamInfo::default();
+        c.apply(filtered(1, u64::MAX), &info);
+        let saturated = c.revision();
+        c.apply(filtered(1, 1), &info);
+        assert_eq!(c.revision(), saturated);
+        c.apply(filtered(2, 1), &info);
+        assert_ne!(c.revision(), saturated);
+        assert_eq!(c.filtered_total().count, u64::MAX);
+        let new_entry = c.revision();
+        c.apply(filtered(2, 0), &info);
+        assert_eq!(c.revision(), new_entry);
+        c.apply(filtered(3, 0), &info);
+        assert_ne!(
+            c.revision(),
+            new_entry,
+            "новый публичный элемент тоже изменение"
+        );
+    }
+    #[test]
+    fn recording_exact_changes_duplicates_stale_and_nan_are_distinguished() {
+        let mut c = ControlState::default();
+        let info = StreamInfo::default();
+        let auto = AutoMute {
+            max_mean_ns: Some(f64::NAN),
+            ..AutoMute::default()
+        };
+        c.apply(settings(10, 100, Some(auto)), &info);
+        let key = c.revision();
+        c.apply(settings(10, 100, Some(auto)), &info);
+        c.apply(settings(9, 999, None), &info);
+        assert_eq!(c.revision(), key);
+        c.apply(settings(10, 200, Some(auto)), &info);
+        assert_ne!(c.revision(), key);
+        let key = c.revision();
+        c.apply(settings(11, 200, Some(auto)), &info);
+        assert_ne!(c.revision(), key, "since_ns публично наблюдаем");
+    }
+    #[test]
+    fn revision_wrap_renews_epoch_and_clone_preserves_key() {
+        let mut c = ControlState::default();
+        let initial = c.revision();
+        assert_ne!(ControlState::default().revision().0, initial.0);
+        assert_eq!(c.clone().revision(), initial);
+        c.revision.1 = u64::MAX;
+        c.touch();
+        assert_ne!(c.revision().0, initial.0);
+        assert_eq!(c.revision().1, 0);
+    }
+    #[test]
+    fn history_changes_touch_only_when_data_is_removed_and_settings_survive_clear() {
+        let mut c = ControlState::default();
+        let info = StreamInfo::default();
+        c.apply(settings(1, 5, None), &info);
+        let key = c.revision();
+        c.clear_history();
+        c.retain_since(100);
+        assert_eq!(c.revision(), key);
+        c.apply(filtered(1, 2), &info);
+        let key = c.revision();
+        c.clear_history();
+        assert_ne!(c.revision(), key);
+        assert_eq!(c.settings().unwrap().min_zone_ns, 5);
+        let key = c.revision();
+        c.apply(
+            ControlRecord::CallsiteState {
+                tick: 10,
+                callsite: LocationId::from_raw(1),
+                state: CallsiteState::Off,
+                reason: StateReason::Api,
+                rate: None,
+                mean_ns: None,
+            },
+            &info,
+        );
+        assert_ne!(c.revision(), key);
+        let key = c.revision();
+        c.retain_since(11);
+        assert_ne!(c.revision(), key);
     }
 }

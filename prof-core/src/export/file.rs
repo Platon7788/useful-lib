@@ -712,6 +712,23 @@ pub fn save_capture_with(
         }
         blocks.flush(&mut writer, &mut rec);
     }
+    // Абсолютные итоги только ПОСЛЕ всех переупакованных событий: max
+    // объединяет восстановленные dropped/orphan, не удваивая их. После
+    // загрузки новые живые потери прибавляются к уже объединённым итогам.
+    let integrity = capture.integrity();
+    if integrity != crate::capture::Integrity::default() {
+        sys.writer(&mut writer, &mut rec)
+            .capture_integrity(crate::format::SavedIntegrity {
+                dropped_events: integrity.dropped_events,
+                orphan_zones: integrity.orphan_zones,
+                unmatched_ends: integrity.unmatched_ends,
+                malformed_records: integrity.malformed_records,
+                lost_blocks: integrity.lost_blocks,
+                transport_dropped_blocks: integrity.transport_dropped_blocks,
+                text_storage_losses: integrity.text_storage_losses,
+            });
+        sys.flush(&mut writer, &mut rec);
+    }
     rec.close()?;
     if let Some(err) = rec.error.take() {
         return Err(err);
@@ -847,14 +864,18 @@ fn emit_event<W: Write>(
             if let Some(lane) = lane
                 && let Some(m) = lane.messages().get(i)
             {
-                blocks.writer(w, rec).message_stacked(
-                    tick,
-                    m.level,
-                    m.color,
-                    m.location,
-                    lane.message_text(m),
-                    m.callstack.raw(),
-                );
+                blocks
+                    .writer(w, rec)
+                    .message_stacked_status(
+                        tick,
+                        m.level,
+                        m.color,
+                        m.location,
+                        lane.message_text(m),
+                        m.callstack.raw(),
+                        lane.message_text_status(m),
+                    )
+                    .expect("статус сохранённого сообщения");
             }
         }
         Ev::Frame(loc, event) => {
@@ -1010,14 +1031,18 @@ fn encode_lane<W: Write>(
         if let Some(zone) = candidate {
             emit_until(zone.start_ns, w, rec, blocks);
             let tick = info.ns_to_ticks(zone.start_ns);
-            blocks.writer(w, rec).zone_begin_stacked(
-                tick,
-                zone.location,
-                lane.arg(zone),
-                lane.zone_value(zone),
-                lane.zone_color(zone),
-                lane.zone_callstack(zone).map_or(0, |s| s.raw()),
-            );
+            blocks
+                .writer(w, rec)
+                .zone_begin_stacked_status(
+                    tick,
+                    zone.location,
+                    lane.arg(zone),
+                    lane.zone_value(zone),
+                    lane.zone_color(zone),
+                    lane.zone_callstack(zone).map_or(0, |s| s.raw()),
+                    lane.arg_status(zone).unwrap_or_default(),
+                )
+                .expect("статус сохранённого аргумента");
             ptr[d] += 1;
             stack.push(*zone);
             continue;

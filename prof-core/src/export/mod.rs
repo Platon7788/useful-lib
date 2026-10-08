@@ -10,9 +10,14 @@
 //! * `write_chrome_trace` (фича `chrome`) — JSON Chrome Trace Event
 //!   (открывается в Perfetto и `chrome://tracing`).
 
+mod atomic;
 #[cfg(feature = "chrome")]
 mod chrome;
 mod file;
+mod load;
+
+pub use atomic::write_atomic;
+pub use load::{LoadError, LoadLimits, LoadProgress, load_capture_with};
 
 #[cfg(feature = "chrome")]
 pub use chrome::write_chrome_trace;

@@ -160,3 +160,23 @@ lossless under back-pressure. Memory over the transport (`tests/memory.rs`):
 drains spanning many `DATA` messages, frees on another thread right after
 the allocation, reused addresses — no unknown or missed frees, no false
 leaks. Crash detection is covered by xshm's own tests.
+
+## Malformed DATA
+
+A malformed length/payload tail preserves the valid prefix, increments
+session dropped block/byte counters and capture integrity, and cannot
+mark the flush complete. Loss-only snapshots still publish a UI change.
+Inbox capacity remains an independent transport policy, not an overall
+application memory limit.
+
+## Recording controls are persistent
+
+Remote `CONTROL` commands intentionally change the application's runtime
+recording policy. BYE, disconnect, reconnect and producer Drop do **not**
+undo them. Call-site state/stack are process-wide (all profilers share
+that table); enabled/min-zone settings address the selected profiler.
+Viewer receiving pause is independent and does not disable application
+instrumentation. The viewer owns only its own temporary recording guard.
+
+Session-scoped remote overrides are a future opt-in contract, not a
+current guarantee. See [lease design requirements](../prof-core/docs/SCOPED-CONTROL.md).

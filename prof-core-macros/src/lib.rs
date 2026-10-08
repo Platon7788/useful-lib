@@ -127,11 +127,25 @@ impl Parse for Args {
 pub fn profile(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(attr as Args);
     let mut func = parse_macro_input!(item as ItemFn);
-    let location = location(&args);
+    let core = match proc_macro_crate::crate_name("prof-core") {
+        Ok(proc_macro_crate::FoundCrate::Name(name)) => {
+            let ident = proc_macro2::Ident::new(&name, proc_macro2::Span::call_site());
+            quote!(::#ident)
+        }
+        // В integration-тестах package тот же, но crate другой;
+        // self-alias prof_core работает и внутри самой библиотеки.
+        Ok(proc_macro_crate::FoundCrate::Itself) => quote!(::prof_core),
+        Err(error) => {
+            return syn::Error::new(proc_macro2::Span::call_site(), error.to_string())
+                .to_compile_error()
+                .into();
+        }
+    };
+    let location = location(&args, &core);
     let block = &func.block;
     let stack = args.callstack.as_ref().map(|depth| match depth {
-        None => quote!(::prof_core::CallsiteStack::Default),
-        Some(d) => quote!(::prof_core::CallsiteStack::depth((#d) as u32)),
+        None => quote!(#core::CallsiteStack::Default),
+        Some(d) => quote!(#core::CallsiteStack::depth((#d) as u32)),
     });
     let body: TokenStream2 = if func.sig.asyncness.is_some() {
         if let Some(arg) = &args.arg {
@@ -142,10 +156,10 @@ pub fn profile(attr: TokenStream, item: TokenStream) -> TokenStream {
             .to_compile_error()
             .into();
         }
-        let stack = stack.unwrap_or_else(|| quote!(::prof_core::CallsiteStack::Off));
+        let stack = stack.unwrap_or_else(|| quote!(#core::CallsiteStack::Off));
         quote! {{
-            static __PROF_SLOT: ::prof_core::LocationSlot = ::prof_core::LocationSlot::new();
-            ::prof_core::__private::instrument_stack(
+            static __PROF_SLOT: #core::LocationSlot = #core::LocationSlot::new();
+            #core::__private::instrument_stack(
                 &__PROF_SLOT,
                 || #location,
                 #stack,
@@ -155,25 +169,25 @@ pub fn profile(attr: TokenStream, item: TokenStream) -> TokenStream {
     } else {
         let open = match (stack, &args.arg) {
             (Some(stack), None) => {
-                quote!(::prof_core::__private::scope_stack(&__PROF_SLOT, || #location, #stack))
+                quote!(#core::__private::scope_stack(&__PROF_SLOT, || #location, #stack))
             }
-            (None, None) => quote!(::prof_core::__private::scope(&__PROF_SLOT, || #location)),
-            (Some(stack), Some(arg)) => quote!(::prof_core::__private::scope_stack_arg(
+            (None, None) => quote!(#core::__private::scope(&__PROF_SLOT, || #location)),
+            (Some(stack), Some(arg)) => quote!(#core::__private::scope_stack_arg(
                 &__PROF_SLOT,
                 || #location,
                 #stack,
                 &#arg,
             )),
             (None, Some(arg)) => {
-                quote!(::prof_core::__private::scope_arg(&__PROF_SLOT, || #location, &#arg))
+                quote!(#core::__private::scope_arg(&__PROF_SLOT, || #location, &#arg))
             }
         };
         quote! {{
-            static __PROF_SLOT: ::prof_core::LocationSlot = ::prof_core::LocationSlot::new();
-            let _prof_zone = if ::prof_core::is_armed() {
+            static __PROF_SLOT: #core::LocationSlot = #core::LocationSlot::new();
+            let _prof_zone = if #core::is_armed() {
                 #open
             } else {
-                ::prof_core::Guard::disabled()
+                #core::Guard::disabled()
             };
             #block
         }}
@@ -188,17 +202,17 @@ pub fn profile(attr: TokenStream, item: TokenStream) -> TokenStream {
     quote!(#func).into()
 }
 
-fn location(args: &Args) -> TokenStream2 {
+fn location(args: &Args, core: &TokenStream2) -> TokenStream2 {
     let name = match &args.name {
         Some(name) => quote!(#name),
-        None => quote!(::prof_core::function_name!()),
+        None => quote!(#core::function_name!()),
     };
     let category = args.category.as_ref().map(|c| quote!(.with_category(#c)));
     let color = args.color.as_ref().map(|c| quote!(.with_color(#c)));
     quote! {{
-        let __prof_fn = ::prof_core::function_name!();
+        let __prof_fn = #core::function_name!();
         let __prof_name = #name;
-        ::prof_core::Location::new(__prof_name, ::core::file!(), ::core::line!(), __prof_fn)
+        #core::Location::new(__prof_name, ::core::file!(), ::core::line!(), __prof_fn)
             #category #color
     }}
 }

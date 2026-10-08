@@ -37,3 +37,9 @@ zone text; the function's parameters are in scope, evaluated only while
 recording; synchronous functions only). Keys go in any order, each at most
 once. With the `enabled` feature of `prof-core` off the generated code
 records nothing.
+
+## Renamed dependency
+
+Cargo aliases are supported: with `profiler = { package = "prof-core", ... }`,
+use `#[profiler::profile]`; generated code resolves that dependency name.
+The standalone regression consumer is `tests/renamed`.

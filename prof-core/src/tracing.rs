@@ -27,6 +27,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tracing_core::callsite::Identifier;
 use tracing_core::field::{Field, Visit};
@@ -42,26 +43,33 @@ use crate::profiler::{Profiler, ZoneToken};
 /// Слой `tracing_subscriber`, пишущий в [`Profiler`].
 #[derive(Debug)]
 pub struct ProfLayer {
+    id: u64,
     profiler: Profiler,
     callsites: Mutex<HashMap<Identifier, LocationId>>,
 }
 
 /// Данные спана в расширениях реестра.
+#[derive(Default)]
+struct SpanLayers(HashMap<u64, SpanData>);
+
 struct SpanData {
     location: LocationId,
-    fields: String,
+    fields: FieldValues,
 }
 
 thread_local! {
-    /// Открытые на этом потоке входы в спаны: `(id спана, токен зоны)`.
-    static ENTERED: RefCell<Vec<(u64, ZoneToken)>> = const { RefCell::new(Vec::new()) };
+    /// Открытые на этом потоке входы в спаны: `(id слоя, id спана, токен или sentinel)`.
+    static ENTERED: RefCell<Vec<(u64, u64, Option<ZoneToken>)>> = const { RefCell::new(Vec::new()) };
 }
+
+static NEXT_LAYER: AtomicU64 = AtomicU64::new(1);
 
 impl ProfLayer {
     /// Слой поверх `profiler`.
     #[must_use]
     pub fn new(profiler: Profiler) -> Self {
         Self {
+            id: NEXT_LAYER.fetch_add(1, Ordering::Relaxed),
             profiler,
             callsites: Mutex::new(HashMap::new()),
         }
@@ -85,34 +93,113 @@ impl ProfLayer {
     }
 }
 
-/// Поля в строку `name=value name2=value2`.
-struct Fields<'a>(&'a mut String);
+/// Актуальные значения, максимум 32 поля по 1984 байта. Обновление
+/// заменяет прежнее значение, в том числе пока запись выключена.
+#[derive(Default)]
+struct FieldValues(Vec<(usize, &'static str, String)>, bool);
 
-impl Visit for Fields<'_> {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.sep();
-        if field.name() == "message" {
-            self.0.push_str(value);
-        } else {
-            let _ = write!(self.0, "{}={value}", field.name());
+/// Ограниченный форматтер: даже Debug, игнорирующий Err, не раздувает String.
+struct BoundedText {
+    text: String,
+    limit: usize,
+    truncated: bool,
+}
+
+impl BoundedText {
+    fn new(limit: usize) -> Self {
+        Self {
+            text: String::new(),
+            limit,
+            truncated: false,
         }
     }
 
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.sep();
-        if field.name() == "message" {
-            let _ = write!(self.0, "{value:?}");
-        } else {
-            let _ = write!(self.0, "{}={value:?}", field.name());
+    fn finish(mut self) -> String {
+        if self.truncated && self.limit >= 3 {
+            let mut end = self.text.len().min(self.limit - 3);
+            while !self.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.text.truncate(end);
+            self.text.push('…');
         }
+        self.text
     }
 }
 
-impl Fields<'_> {
-    fn sep(&mut self) {
-        if !self.0.is_empty() {
-            self.0.push(' ');
+impl fmt::Write for BoundedText {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        let left = self.limit.saturating_sub(self.text.len());
+        let mut end = value.len().min(left);
+        while !value.is_char_boundary(end) {
+            end -= 1;
         }
+        self.text.push_str(&value[..end]);
+        if end < value.len() {
+            self.truncated = true;
+            return Err(fmt::Error);
+        }
+        Ok(())
+    }
+}
+
+impl FieldValues {
+    fn set(&mut self, field: &Field, value: String) {
+        if let Some(old) = self.0.iter_mut().find(|v| v.0 == field.index()) {
+            old.2 = value;
+        } else if self.0.len() < 32 {
+            self.0.push((field.index(), field.name(), value));
+            self.0.sort_unstable_by_key(|v| v.0);
+        } else {
+            self.1 = true;
+        }
+    }
+
+    fn update(&mut self, updates: Self) {
+        self.1 |= updates.1;
+        for value in updates.0 {
+            if let Some(old) = self.0.iter_mut().find(|v| v.0 == value.0) {
+                *old = value;
+            } else if self.0.len() < 32 {
+                self.0.push(value);
+            } else {
+                self.1 = true;
+            }
+        }
+        self.0.sort_unstable_by_key(|v| v.0);
+    }
+
+    fn render(&self, limit: usize) -> String {
+        let mut out = BoundedText::new(limit);
+        for (i, (_, name, value)) in self.0.iter().enumerate() {
+            if i > 0 && out.write_str(" ").is_err() {
+                break;
+            }
+            if *name != "message" && write!(out, "{name}=").is_err() {
+                break;
+            }
+            if out.write_str(value).is_err() {
+                break;
+            }
+        }
+        if self.1 {
+            let _ = out.write_str(" …[поля ограничены]");
+        }
+        out.finish()
+    }
+}
+
+impl Visit for FieldValues {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        let mut out = BoundedText::new(crate::format::MAX_MESSAGE_BYTES);
+        let _ = out.write_str(value);
+        self.set(field, out.finish());
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        let mut out = BoundedText::new(crate::format::MAX_MESSAGE_BYTES);
+        let _ = write!(out, "{value:?}");
+        self.set(field, out.finish());
     }
 }
 
@@ -132,38 +219,50 @@ where
 {
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let Some(span) = ctx.span(id) else { return };
-        let mut fields = String::new();
-        attrs.record(&mut Fields(&mut fields));
-        span.extensions_mut().insert(SpanData {
+        let mut fields = FieldValues::default();
+        attrs.record(&mut fields);
+        let data = SpanData {
             location: self.location(attrs.metadata()),
             fields,
-        });
+        };
+        let mut ext = span.extensions_mut();
+        if ext.get_mut::<SpanLayers>().is_none() {
+            ext.insert(SpanLayers::default());
+        }
+        if let Some(layers) = ext.get_mut::<SpanLayers>() {
+            layers.0.insert(self.id, data);
+        }
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
         let Some(span) = ctx.span(id) else { return };
-        if let Some(data) = span.extensions_mut().get_mut::<SpanData>() {
-            values.record(&mut Fields(&mut data.fields));
+        let mut updates = FieldValues::default();
+        // Пользовательский Debug выполняется без замка extensions.
+        values.record(&mut updates);
+        if let Some(data) = span
+            .extensions_mut()
+            .get_mut::<SpanLayers>()
+            .and_then(|layers| layers.0.get_mut(&self.id))
+        {
+            data.fields.update(updates);
         }
     }
 
     fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
-        if !self.profiler.is_enabled() {
-            return;
-        }
-        let Some(span) = ctx.span(id) else { return };
-        let ext = span.extensions();
-        let Some(data) = ext.get::<SpanData>() else {
-            return;
-        };
-        let arg: Option<&dyn fmt::Display> = if data.fields.is_empty() {
-            None
+        let token = if self.profiler.is_enabled() {
+            ctx.span(id).and_then(|span| {
+                let ext = span.extensions();
+                let data = ext.get::<SpanLayers>()?.0.get(&self.id)?;
+                let text = data.fields.render(crate::format::MAX_ARG_BYTES);
+                let arg = (!text.is_empty()).then_some(&text as &dyn fmt::Display);
+                self.profiler.begin_detached(data.location, arg)
+            })
         } else {
-            Some(&data.fields)
+            None
         };
-        if let Some(token) = self.profiler.begin_detached(data.location, arg) {
-            let _ = ENTERED.try_with(|e| e.borrow_mut().push((id.into_u64(), token)));
-        }
+        // Даже выключенный рекурсивный вход получает свой sentinel:
+        // его выход не должен закрыть активный внешний вход.
+        let _ = ENTERED.try_with(|e| e.borrow_mut().push((self.id, id.into_u64(), token)));
     }
 
     fn on_exit(&self, id: &Id, _ctx: Context<'_, S>) {
@@ -171,8 +270,10 @@ where
         let token = ENTERED
             .try_with(|e| {
                 let mut e = e.borrow_mut();
-                let pos = e.iter().rposition(|(sid, _)| *sid == raw)?;
-                Some(e.remove(pos).1)
+                let pos = e
+                    .iter()
+                    .rposition(|(layer, sid, _)| *layer == self.id && *sid == raw)?;
+                e.remove(pos).2
             })
             .ok()
             .flatten();
@@ -186,9 +287,26 @@ where
             return;
         }
         let meta = event.metadata();
-        let mut text = String::new();
-        event.record(&mut Fields(&mut text));
+        let mut fields = FieldValues::default();
+        event.record(&mut fields);
+        let text = fields.render(crate::format::MAX_MESSAGE_BYTES);
         let id = self.location(meta);
         self.profiler.message(id, level(meta.level()), text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_formatter_keeps_unicode_boundaries_even_if_writer_ignores_errors() {
+        let mut text = BoundedText::new(9);
+        for _ in 0..10_000 {
+            let _ = text.write_str("界");
+        }
+        let result = text.finish();
+        assert_eq!(result, "界界…");
+        assert!(result.len() <= 9);
     }
 }

@@ -913,6 +913,7 @@ mod tests {
                 tick: 101,
                 callsite: LocationId::from_raw(6),
                 text: Some("hi there"),
+                text_status: crate::format::TextStatus::Available,
                 value: None,
                 color: None,
                 callstack: 0,

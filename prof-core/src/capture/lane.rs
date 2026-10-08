@@ -9,9 +9,12 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_MESSAGE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 use crate::callstack::CallstackId;
-use crate::format::{Level, ZoneValue};
+use crate::format::{Level, TextStatus, ZoneValue};
 use crate::location::LocationId;
 
 use super::TimeRange;
@@ -153,6 +156,21 @@ pub(crate) struct TextSpan {
     pub off: u32,
     pub len: u32,
 }
+impl TextSpan {
+    pub(super) const MISSING: Self = Self {
+        off: u32::MAX,
+        len: 0,
+    };
+    pub(super) const fn is_missing(self) -> bool {
+        self.off == u32::MAX && self.len == 0
+    }
+}
+/// Отказ внутреннего хранения текста; исходная запись события сохраняется.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextStorageError {
+    Oversized,
+    AddressSpaceExhausted,
+}
 
 /// Байт на страницу арены текста (степень двойки): начало отрезка — в
 /// младших битах `TextSpan::off`, номер страницы — в старших.
@@ -166,7 +184,8 @@ const MAX_PAGES: usize = 1 << (32 - PAGE_BITS);
 /// страницы после снимка копирует только узлы пути, а не весь список),
 /// открытая — до 4 КиБ, её копирует клон. Отрезок не пересекает страницу;
 /// текст длиннее страницы получает свою. Страниц — не больше
-/// [`MAX_PAGES`] (адреса `u32`): дальше текст пропадает до уплотнения.
+/// [`MAX_PAGES`] (адреса `u32`): дальше try_push возвращает отказ.
+/// Это предел page-id, не RAM: длинная строка занимает одну страницу переменного размера.
 #[derive(Clone, Debug)]
 pub(crate) struct TextArena {
     pages: Spine<Arc<str>>,
@@ -203,35 +222,35 @@ impl TextArena {
         self.sealed + self.open.len()
     }
 
-    pub(crate) fn push(&mut self, text: &str) -> TextSpan {
-        const NONE: TextSpan = TextSpan { off: 0, len: 0 };
-        let Ok(len) = u32::try_from(text.len()) else {
-            // Больше 4 ГиБ — пусть лучше текст пропадёт, чем паника.
-            return NONE;
-        };
-        // Не помещается — или страница заполнена ровно до конца: начало
-        // `PAGE` не влезло бы в младшие биты `off` (указало бы на
-        // следующую страницу).
+    pub(crate) fn try_push(&mut self, text: &str) -> Result<TextSpan, TextStorageError> {
+        // Пустой текст канонический и не требует адреса страницы: не спутать с MISSING.
+        if text.is_empty() {
+            return Ok(TextSpan { off: 0, len: 0 });
+        }
+        let len = u32::try_from(text.len()).map_err(|_| TextStorageError::Oversized)?;
         if !self.open.is_empty() && (self.open.len() + text.len() > PAGE || self.open.len() >= PAGE)
         {
             self.seal();
         }
         let page = self.pages.len();
         if page >= self.max_pages {
-            // Адреса страниц кончились (4 ГиБ) — до уплотнения без текста.
-            return NONE;
+            return Err(TextStorageError::AddressSpaceExhausted);
         }
         let start = self.open.len();
-        let off = u32::try_from((page << PAGE_BITS) | start).unwrap_or(0);
+        let off = u32::try_from((page << PAGE_BITS) | start)
+            .map_err(|_| TextStorageError::AddressSpaceExhausted)?;
         if self.open.capacity() == 0 {
             self.open.reserve(PAGE.min(text.len().max(64)));
         }
         self.open.push_str(text);
         if text.len() > PAGE {
-            // Длинный текст — своя страница.
             self.seal();
         }
-        TextSpan { off, len }
+        Ok(TextSpan { off, len })
+    }
+    #[cfg(test)]
+    pub(crate) fn push(&mut self, text: &str) -> TextSpan {
+        self.try_push(text).unwrap_or(TextSpan::MISSING)
     }
 
     fn seal(&mut self) {
@@ -242,6 +261,12 @@ impl TextArena {
     }
 
     pub(crate) fn get(&self, span: TextSpan) -> Option<&str> {
+        if span.is_missing() {
+            return None;
+        }
+        if span.len == 0 {
+            return Some("");
+        }
         let page = (span.off >> PAGE_BITS) as usize;
         let start = span.off as usize & (PAGE - 1);
         let text = match self.pages.get(page) {
@@ -263,6 +288,7 @@ impl TextArena {
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub(crate) struct ZoneExtra {
     pub text: Option<TextSpan>,
+    pub text_status: TextStatus,
     pub value: Option<ZoneValue>,
     pub color: Option<u32>,
     /// Стек вызовов (`ZoneBeginEx` с флагом `callstack`; фаза 5b).
@@ -426,6 +452,11 @@ pub struct LodRun {
 /// (`O(глубины)`).
 #[derive(Clone, Debug, Default)]
 pub struct Lane {
+    pub(super) message_identity_epoch: u64,
+    pub(super) message_base: u64,
+    messages_epoch: u64,
+    messages_revision: u64,
+    pub(super) name_changes: u64,
     pub(crate) thread_id: u32,
     pub(crate) name: Arc<str>,
     pub(crate) depths: Vec<ChunkedVec<Zone>>,
@@ -440,6 +471,8 @@ pub struct Lane {
     pub(crate) messages: ChunkedVec<MessageEvent>,
     pub(crate) extras: ChunkedVec<ZoneExtra>,
     pub(crate) text: TextArena,
+    pub(crate) message_text: TextArena,
+    pub(crate) dead_message_text: usize,
     /// Байт текста, на которые никто не ссылается (после удаления).
     pub(crate) dead_text: usize,
     /// Записей `extras`, на которые никто не ссылается (зоны удалены).
@@ -460,10 +493,70 @@ pub struct Lane {
 impl Lane {
     pub(crate) fn new(thread_id: u32, name: Arc<str>) -> Self {
         Self {
+            message_identity_epoch: super::metadata::new_revision().0,
+            messages_epoch: NEXT_MESSAGE_EPOCH.fetch_add(1, Ordering::Relaxed),
+            name_changes: 1,
             thread_id,
             name,
             ..Self::default()
         }
+    }
+
+    /// Ключ содержимого сообщений внутри одной линии истории: эпоха дорожки и локальная
+    /// ревизия. Append и удаление меняют ревизию; snapshot сохраняет её.
+    /// Пересоздание после clear получает новую эпоху даже при том же id.
+    /// Независимые изменяемые ветви клона требуют отдельной идентичности
+    /// источника в кэше потребителя; одинаковая ревизия не сравнивает ветви.
+    #[must_use]
+    pub const fn messages_revision(&self) -> (u64, u64) {
+        (self.messages_epoch, self.messages_revision)
+    }
+
+    /// Стабильная ссылка в этой линии истории; источник клона задаётся потребителем.
+    #[must_use]
+    pub fn message_ref(&self, index: usize) -> Option<super::MessageRef> {
+        if index >= self.messages.len() {
+            return None;
+        }
+        Some(super::MessageRef {
+            thread_id: self.thread_id,
+            epoch: self.message_identity_epoch,
+            ordinal: self.message_base.checked_add(u64::try_from(index).ok()?)?,
+        })
+    }
+
+    pub(super) fn prepare_message_append(&mut self) {
+        if self
+            .message_base
+            .checked_add(self.messages.len() as u64)
+            .is_none()
+        {
+            self.message_identity_epoch = super::metadata::new_revision().0;
+            self.message_base = 0;
+        }
+    }
+
+    pub(super) fn advance_message_base(&mut self, removed: usize) {
+        if let Some(next) = self.message_base.checked_add(removed as u64) {
+            self.message_base = next;
+        } else {
+            self.message_identity_epoch = super::metadata::new_revision().0;
+            self.message_base = 0;
+        }
+    }
+
+    pub(crate) fn touch_messages(&mut self) {
+        if let Some(next) = self.messages_revision.checked_add(1) {
+            self.messages_revision = next;
+        } else {
+            self.messages_epoch = NEXT_MESSAGE_EPOCH.fetch_add(1, Ordering::Relaxed);
+            self.messages_revision = 0;
+        }
+    }
+
+    pub(super) fn touch_name(&mut self) {
+        self.name_changes = self.name_changes.wrapping_add(1);
+        self.touch_messages();
     }
 
     /// Id потока (`stream_id`).
@@ -691,7 +784,8 @@ impl Lane {
         self.extras.get(zone.extra_index()?)
     }
 
-    /// Текст зоны (аргумент макроса, `ZoneText`).
+    /// Текст зоны (аргумент макроса, `ZoneText`); zone должна происходить из этой дорожки.
+    /// Недоступность/неполноту отличают через arg_status.
     #[must_use]
     pub fn arg(&self, zone: &Zone) -> Option<&str> {
         self.span_text(self.extra(zone)?.text?)
@@ -720,8 +814,25 @@ impl Lane {
 
     /// Текст сообщения этой дорожки.
     #[must_use]
+    /// message должна происходить из этой дорожки/согласованного снимка: span не глобальный id.
     pub fn message_text(&self, message: &MessageEvent) -> &str {
-        self.span_text(message.text).unwrap_or("")
+        self.message_text.get(message.text).unwrap_or("")
+    }
+
+    /// Отсутствующий аргумент отдельно от пустого, потерянного и частичного текста.
+    #[must_use]
+    pub fn arg_status(&self, zone: &Zone) -> Option<TextStatus> {
+        let extra = self.extra(zone)?;
+        extra.text.map(|_| extra.text_status)
+    }
+    /// Недоступный текст отличается от корректного пустого сообщения.
+    #[must_use]
+    pub fn message_text_status(&self, message: &MessageEvent) -> TextStatus {
+        if message.text.is_missing() {
+            TextStatus::Unavailable
+        } else {
+            TextStatus::Available
+        }
     }
 
     fn span_text(&self, span: TextSpan) -> Option<&str> {
@@ -774,8 +885,11 @@ impl Lane {
         (t < zone.end_or(now_ns) || (zone.start_ns == t)).then_some((index, zone))
     }
 
-    pub(crate) fn push_text(&mut self, text: &str) -> TextSpan {
-        self.text.push(text)
+    pub(crate) fn push_text(&mut self, text: &str) -> Result<TextSpan, TextStorageError> {
+        self.text.try_push(text)
+    }
+    pub(crate) fn push_message_text(&mut self, text: &str) -> Result<TextSpan, TextStorageError> {
+        self.message_text.try_push(text)
     }
 
     /// Доп. данные зоны `depth` (последней на глубине), создаются по
@@ -800,72 +914,120 @@ impl Lane {
     }
 
     /// Дописать текст к зоне `depth` (через перевод строки).
-    pub(crate) fn append_text(&mut self, depth: usize, text: &str) {
+    pub(crate) fn append_text(&mut self, depth: usize, text: &str) -> Result<(), TextStorageError> {
         let old = self
             .depths
             .get(depth)
             .and_then(|v| v.last())
             .and_then(|z| self.extras.get(z.extra_index()?))
             .and_then(|e| e.text);
-        let span = match old.and_then(|s| self.span_text(s).map(|t| (s, t.to_owned()))) {
-            Some((old, prev)) => {
-                self.dead_text += old.len as usize;
-                let joined = format!("{prev}\n{text}");
-                self.push_text(&joined)
+        let previous = old.and_then(|span| self.span_text(span)).map(str::to_owned);
+        let joined = previous.as_ref().map(|p| format!("{p}\n{text}"));
+        let result = self.push_text(joined.as_deref().unwrap_or(text));
+        match result {
+            Ok(span) => {
+                if let Some(old) = old {
+                    self.dead_text += old.len as usize;
+                }
+                if let Some(extra) = self.extra_mut(depth) {
+                    extra.text = Some(span);
+                    if extra.text_status == TextStatus::Unavailable {
+                        extra.text_status = TextStatus::Incomplete;
+                    }
+                }
+                Ok(())
             }
-            None => self.push_text(text),
-        };
-        if let Some(extra) = self.extra_mut(depth) {
-            extra.text = Some(span);
+            Err(error) => {
+                if let Some(extra) = self.extra_mut(depth) {
+                    if previous.is_some() {
+                        extra.text_status = TextStatus::Incomplete;
+                    } else {
+                        extra.text = Some(TextSpan::MISSING);
+                        extra.text_status = TextStatus::Unavailable;
+                    }
+                }
+                Err(error)
+            }
         }
     }
 
-    /// Пересобрать приписки (`extras`) и арену текста, если мёртвых
-    /// больше живых: мёртвого текста (удалённые зоны и сообщения,
-    /// перезаписанный текст) или мёртвых записей `extras` (удалённые
-    /// зоны с текстом, числом или цветом).
-    ///
-    /// Зоны переписываются (новый индекс приписки) только в кусках, где
-    /// есть зоны с приписками: остальные куски остаются общими с
-    /// опубликованными снимками — без копии всей дорожки.
-    pub(crate) fn maybe_compact_text(&mut self) {
-        let text_waste = self.dead_text >= 4096 && self.dead_text * 2 >= self.text.len();
+    /// Уплотнение транзакционное: отказ сохраняет исходные spans/данные.
+    /// Зонная и message арены независимы; зона не переписывает message куски.
+    pub(crate) fn maybe_compact_text(&mut self) -> Result<(), TextStorageError> {
+        let zone_waste = self.dead_text >= 4096 && self.dead_text * 2 >= self.text.len();
         let extras_waste = self.dead_extras >= 1024 && self.dead_extras * 2 >= self.extras.len();
-        if !(text_waste || extras_waste) {
-            return;
+        let mut zone_replacement = None;
+        let mut message_replacement = None;
+        if zone_waste || extras_waste {
+            let mut text = TextArena {
+                max_pages: self.text.max_pages,
+                ..TextArena::default()
+            };
+            let mut extras = ChunkedVec::default();
+            let mut depths = self.depths.clone();
+            let mut error = None;
+            for zones in &mut depths {
+                zones.update_where(
+                    |z| z.extra_index().is_some(),
+                    |z| {
+                        if error.is_some() {
+                            return;
+                        }
+                        let mut extra = self
+                            .extras
+                            .get(z.extra_index().unwrap_or(usize::MAX))
+                            .copied()
+                            .unwrap_or_default();
+                        if let Some(span) = extra.text
+                            && !span.is_missing()
+                        {
+                            match text.try_push(self.text.get(span).unwrap_or("")) {
+                                Ok(new) => extra.text = Some(new),
+                                Err(e) => {
+                                    error = Some(e);
+                                    return;
+                                }
+                            }
+                        }
+                        extras.push(extra);
+                        z.set_extra_index(Some(extras.len() - 1));
+                    },
+                );
+            }
+            if let Some(error) = error {
+                return Err(error);
+            }
+            zone_replacement = Some((depths, extras, text));
         }
-        let mut text = TextArena::default();
-        let mut extras = ChunkedVec::default();
-        let old_text = &self.text;
-        let old_extras = &self.extras;
-        for zones in &mut self.depths {
-            zones.update_where(
-                |zone| zone.extra_index().is_some(),
-                |zone| {
-                    let index = zone.extra_index().unwrap_or(usize::MAX);
-                    let mut extra = old_extras.get(index).copied().unwrap_or_default();
-                    if let Some(span) = extra.text {
-                        extra.text = Some(text.push(old_text.get(span).unwrap_or("")));
-                    }
-                    extras.push(extra);
-                    zone.set_extra_index(Some(extras.len() - 1));
-                },
-            );
+        if self.dead_message_text >= 4096 && self.dead_message_text * 2 >= self.message_text.len() {
+            let mut text = TextArena {
+                max_pages: self.message_text.max_pages,
+                ..TextArena::default()
+            };
+            let mut messages = ChunkedVec::default();
+            for m in self.messages.view().iter() {
+                let span = if m.text.is_missing() {
+                    m.text
+                } else {
+                    text.try_push(self.message_text.get(m.text).unwrap_or(""))?
+                };
+                messages.push(MessageEvent { text: span, ..*m });
+            }
+            message_replacement = Some((messages, text));
         }
-        let messages = self
-            .messages
-            .view()
-            .iter()
-            .map(|m| MessageEvent {
-                text: text.push(old_text.get(m.text).unwrap_or("")),
-                ..*m
-            })
-            .collect();
-        self.messages = messages;
-        self.text = text;
-        self.extras = extras;
-        self.dead_text = 0;
-        self.dead_extras = 0;
+        if let Some((depths, extras, text)) = zone_replacement {
+            self.depths = depths;
+            self.extras = extras;
+            self.text = text;
+            self.dead_text = 0;
+            self.dead_extras = 0;
+        }
+        if let Some((messages, text)) = message_replacement {
+            self.messages = messages;
+            self.message_text = text;
+            self.dead_message_text = 0;
+        }
+        Ok(())
     }
 
     /// Счётчик активных вхождений колсайта (создаётся по требованию).
@@ -911,7 +1073,10 @@ impl Lane {
             index += sums;
             lod += pyramid;
         }
-        let text = self.text.heap_bytes() + self.extras.heap_bytes() + self.messages.heap_bytes();
+        let text = self.text.heap_bytes()
+            + self.message_text.heap_bytes()
+            + self.extras.heap_bytes()
+            + self.messages.heap_bytes();
         (zones, index, lod, text)
     }
 
@@ -993,7 +1158,7 @@ mod tests {
             z.end_ns = i * 10 + 5;
             lane.depths[0].push(z);
             if (3_000..3_010).contains(&i) {
-                let span = lane.push_text("приписка");
+                let span = lane.push_text("приписка").unwrap();
                 lane.extra_mut(0).unwrap().text = Some(span);
             }
         }
@@ -1001,7 +1166,7 @@ mod tests {
         lane.dead_extras = 5_000;
         lane.dead_text = 1 << 20;
         let snap = lane.clone();
-        lane.maybe_compact_text();
+        lane.maybe_compact_text().unwrap();
         assert_eq!(
             lane.depths[0].shared_chunks(&snap.depths[0]),
             lane.depths[0].full_chunks() - 1,
@@ -1113,7 +1278,7 @@ mod tests {
         // Пустой текст после полной страницы — не смещение за её конец.
         let e = a.push("");
         assert_eq!(a.get(e), Some(""), "пустой после полной страницы");
-        assert_eq!(e.off >> PAGE_BITS, 1, "новая страница");
+        assert_eq!(e.off, 0, "канонический пустой span");
         let z = a.push("z");
         assert_eq!(a.get(z), Some("z"));
         // Ровно страница в пустой открытой части, затем пустой и обычный.
@@ -1187,5 +1352,51 @@ mod tests {
         *lane.active_slot(id(8)).unwrap() += 1;
         assert_eq!(*lane.active_slot(id(7)).unwrap(), 3);
         assert_eq!(*lane.active_slot(id(8)).unwrap(), 1);
+    }
+}
+
+#[cfg(test)]
+mod status_storage_tests {
+    use super::*;
+    #[test]
+    fn second_compaction_failure_preserves_both_arenas_and_event_spans() {
+        let mut l = Lane::new(1, Arc::from("worker"));
+        l.ensure_depth(0);
+        l.depths[0].push(Zone::new(1, LocationId::from_raw(1)));
+        let zone_span = l.push_text("zone-prefix").unwrap();
+        l.extra_mut(0).unwrap().text = Some(zone_span);
+        let message_span = l.push_message_text("message-prefix").unwrap();
+        l.messages.push(MessageEvent {
+            time_ns: 2,
+            location: LocationId::NONE,
+            level: Level::Info,
+            color: None,
+            callstack: CallstackId::NONE,
+            text: message_span,
+        });
+        let snapshot = l.clone();
+        l.dead_extras = 5000;
+        l.dead_text = 5000;
+        l.dead_message_text = 5000;
+        l.message_text.max_pages = 0;
+        assert_eq!(
+            l.maybe_compact_text(),
+            Err(TextStorageError::AddressSpaceExhausted)
+        );
+        assert_eq!(l.extras.get(0).unwrap().text, Some(zone_span));
+        assert_eq!(l.messages.get(0).unwrap().text, message_span);
+        assert_eq!(l.arg(&l.zones(0)[0]), Some("zone-prefix"));
+        assert_eq!(l.message_text(&l.messages()[0]), "message-prefix");
+        assert_eq!(
+            (l.dead_extras, l.dead_text, l.dead_message_text),
+            (5000, 5000, 5000)
+        );
+        assert!(l.text.pages.same_root(&snapshot.text.pages));
+        assert!(l.message_text.pages.same_root(&snapshot.message_text.pages));
+        assert_eq!(snapshot.arg(&snapshot.zones(0)[0]), Some("zone-prefix"));
+        assert_eq!(
+            snapshot.message_text(&snapshot.messages()[0]),
+            "message-prefix"
+        );
     }
 }

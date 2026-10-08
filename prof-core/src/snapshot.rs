@@ -56,6 +56,9 @@ pub struct Snapshot {
     pub info: Arc<StreamInfo>,
     /// Вся глобальная таблица колсайтов на момент слива.
     pub locations: Arc<[Location]>,
+    /// Локальная provenance первой регистрации; unknown/transport — пусто.
+    pub(crate) location_origins: Arc<[u32]>,
+    pub(crate) location_origins_key: Option<std::sync::Weak<[Location]>>,
     /// Все оформления графиков на момент слива.
     pub plots: Arc<[(LocationId, PlotDef)]>,
     /// Живые потоки профайлера на момент слива.
@@ -74,6 +77,11 @@ pub struct Snapshot {
     /// отстающие потоки ([`crate::Capture::settle_ns`]). [`Snapshot::clear`]
     /// флаг не трогает.
     pub whole_flush: bool,
+    /// Повреждённых framed-блоков, замеченных транспортом до разбора
+    /// Capture. Учитываются даже при отсутствии целых wire-блоков.
+    pub malformed_blocks: u64,
+    /// Валидных блоков, отброшенных перегрузкой транспорта.
+    pub transport_dropped_blocks: u64,
     spare: Vec<Vec<u8>>,
 }
 
@@ -82,11 +90,15 @@ impl Default for Snapshot {
         Self {
             info: Arc::default(),
             locations: Arc::from([]),
+            location_origins: Arc::from([]),
+            location_origins_key: None,
             plots: Arc::from([]),
             threads: Arc::from([]),
             blocks: Vec::new(),
             dropped_events: 0,
             whole_flush: true,
+            malformed_blocks: 0,
+            transport_dropped_blocks: 0,
             spare: Vec::new(),
         }
     }
@@ -97,6 +109,22 @@ impl Snapshot {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Provenance действует только для неизменённой пары одной версии таблицы.
+    pub(crate) fn location_origin(&self, index: usize) -> Option<u32> {
+        if self.location_origins.len() != self.locations.len()
+            || !self
+                .location_origins_key
+                .as_ref()
+                .is_some_and(|key| std::ptr::eq(key.as_ptr(), Arc::as_ptr(&self.locations)))
+        {
+            return None;
+        }
+        self.location_origins
+            .get(index)
+            .copied()
+            .filter(|&id| id != 0)
     }
 
     /// Колсайт по id.
@@ -118,11 +146,11 @@ impl Snapshot {
         self.blocks.iter().map(|b| b.meta.records as usize).sum()
     }
 
-    /// Нет блоков.
+    /// Нет блоков и сообщений о повреждении транспорта.
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
+        self.blocks.is_empty() && self.malformed_blocks == 0 && self.transport_dropped_blocks == 0
     }
 
     /// Дописать блоки кадрами `BLOCK` (формат файла после заголовка, без
@@ -145,6 +173,8 @@ impl Snapshot {
             self.info = Arc::clone(info);
         }
         self.locations = locations;
+        self.location_origins = Arc::from([]);
+        self.location_origins_key = None;
         self.plots = plots;
         self.threads = threads;
         self.clear();
@@ -154,6 +184,8 @@ impl Snapshot {
     /// остаются).
     pub fn clear(&mut self) {
         self.dropped_events = 0;
+        self.malformed_blocks = 0;
+        self.transport_dropped_blocks = 0;
         for mut block in self.blocks.drain(..) {
             block.bytes.clear();
             self.spare.push(block.bytes);
@@ -175,15 +207,23 @@ impl Snapshot {
     pub fn append_copy(&mut self, other: &Self) {
         if !Arc::ptr_eq(&self.info, &other.info) {
             self.info = Arc::clone(&other.info);
+            self.location_origins = Arc::from([]);
+            self.location_origins_key = None;
         }
         if other.locations.len() >= self.locations.len() {
             self.locations = Arc::clone(&other.locations);
+            self.location_origins = Arc::clone(&other.location_origins);
+            self.location_origins_key = other.location_origins_key.clone();
         }
         if other.plots.len() >= self.plots.len() {
             self.plots = Arc::clone(&other.plots);
         }
         self.threads = Arc::clone(&other.threads);
         self.dropped_events += other.dropped_events;
+        self.malformed_blocks = self.malformed_blocks.saturating_add(other.malformed_blocks);
+        self.transport_dropped_blocks = self
+            .transport_dropped_blocks
+            .saturating_add(other.transport_dropped_blocks);
         for block in &other.blocks {
             let mut bytes = self.spare.pop().unwrap_or_default();
             bytes.clear();

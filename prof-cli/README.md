@@ -224,3 +224,11 @@ max_hold_us = 2000        # any hold longer than 2 ms (Error above)
 cargo test -p prof-cli                         # golden text outputs, exit codes, JSON, export, --symbols
 UPDATE_SNAPSHOTS=1 cargo test -p prof-cli      # regenerate tests/snapshots after an intended change
 ```
+
+## Output safety
+
+Chrome export uses same-directory atomic staging via
+`prof_core::export::write_atomic`; a failed export preserves an existing
+output. Successful concurrent exports use last-successful-rename-wins.
+CLI loading retains the unrestricted legacy decoder; applications
+requiring a load budget should use `load_capture_with`.

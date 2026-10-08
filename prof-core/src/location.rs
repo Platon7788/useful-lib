@@ -224,15 +224,24 @@ pub fn location_count() -> usize {
 /// иначе возвращается тот же `Arc` — без аллокации на каждый `sync`.
 #[must_use]
 pub fn locations() -> Arc<[Location]> {
+    locations_with_origins().0
+}
+
+/// Пара одной версии реестра; provenance только локальный, в wire не передаётся.
+pub(crate) fn locations_with_origins() -> (Arc<[Location]>, Arc<[u32]>) {
     let mut reg = registry();
-    if let Some(cached) = &reg.cached
-        && cached.len() == reg.list.len()
+    if reg
+        .cached
+        .as_ref()
+        .is_none_or(|v| v.len() != reg.list.len())
     {
-        return Arc::clone(cached);
+        reg.cached = Some(Arc::from(reg.list.as_slice()));
+        reg.cached_origins = Some(Arc::from(reg.origins.as_slice()));
     }
-    let fresh: Arc<[Location]> = Arc::from(reg.list.as_slice());
-    reg.cached = Some(Arc::clone(&fresh));
-    fresh
+    (
+        Arc::clone(reg.cached.as_ref().expect("cached locations")),
+        Arc::clone(reg.cached_origins.as_ref().expect("cached origins")),
+    )
 }
 
 /// Задать оформление графика колсайта `id` (`DefPlot`). Повторный вызов с
@@ -279,6 +288,8 @@ static PLOTS: Mutex<Plots> = Mutex::new(Plots {
 
 struct Registry {
     list: Vec<Location>,
+    origins: Vec<u32>,
+    cached_origins: Option<Arc<[u32]>>,
     cached: Option<Arc<[Location]>>,
 }
 
@@ -293,6 +304,7 @@ impl Registry {
         // колсайта видит его состояние. Порядок блокировок: реестр → правила.
         crate::control::on_intern(LocationId(raw), &location);
         self.list.push(location);
+        self.origins.push(crate::current_thread_id());
         REGISTRY_LEN.store(raw, Ordering::Release);
         LocationId(raw)
     }
@@ -300,6 +312,8 @@ impl Registry {
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     list: Vec::new(),
+    origins: Vec::new(),
+    cached_origins: None,
     cached: None,
 });
 static REGISTRY_LEN: AtomicU32 = AtomicU32::new(0);

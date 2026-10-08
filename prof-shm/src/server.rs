@@ -302,19 +302,50 @@ impl Session {
 /// блоки и их байты ([`push`]).
 fn receive_blocks(inbox: &mut Inbox, ty: u8, flags: u8, payload: &[u8]) -> (u64, u64) {
     let (mut dropped, mut dropped_bytes) = (0u64, 0u64);
-    let mut accept = |inbox: &mut Inbox, block: &[u8], always: bool| {
+    let accept = |inbox: &mut Inbox,
+                  block: &[u8],
+                  always: bool,
+                  dropped: &mut u64,
+                  dropped_bytes: &mut u64| {
         if !push(inbox, block, always) {
-            dropped += 1;
-            dropped_bytes += block.len() as u64;
+            *dropped += 1;
+            *dropped_bytes += block.len() as u64;
+            if BlockReader::new(block).is_ok() {
+                inbox.snapshot.transport_dropped_blocks += 1;
+            }
         }
     };
     if ty == proto::DEFS {
-        accept(inbox, payload, true);
-    } else {
-        for block in proto::blocks(payload) {
-            accept(inbox, block, false);
+        if BlockReader::new(payload).is_err() {
+            inbox.snapshot.malformed_blocks += 1;
         }
-        inbox.flush_end = flags & proto::FLAG_FLUSH_END != 0;
+        accept(inbox, payload, true, &mut dropped, &mut dropped_bytes);
+    } else {
+        let mut blocks = proto::checked_blocks(payload);
+        let mut valid = true;
+        for block in blocks.by_ref() {
+            match block {
+                Ok(block) => {
+                    // Неразборчивый wire-заголовок — повреждение, а
+                    // переполнение inbox — отдельно считаемая перегрузка.
+                    if BlockReader::new(block).is_err() {
+                        inbox.snapshot.malformed_blocks += 1;
+                        valid = false;
+                    }
+                    accept(inbox, block, false, &mut dropped, &mut dropped_bytes);
+                }
+                Err(bytes) => {
+                    dropped += 1;
+                    dropped_bytes += bytes as u64;
+                    inbox.snapshot.malformed_blocks += 1;
+                    valid = false;
+                }
+            }
+        }
+        inbox.flush_end = valid
+            && inbox.snapshot.malformed_blocks == 0
+            && inbox.snapshot.transport_dropped_blocks == 0
+            && flags & proto::FLAG_FLUSH_END != 0;
     }
     (dropped, dropped_bytes)
 }
@@ -628,6 +659,87 @@ impl Drop for ShmServer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn malformed_data_tail_is_not_a_whole_flush() {
+        for tail in [&[1u8][..], &[1, 2], &[1, 2, 3], &[9, 0, 0, 0, 1]] {
+            let mut inbox = super::Inbox::default();
+            let (lost, bytes) = super::receive_blocks(
+                &mut inbox,
+                super::proto::DATA,
+                super::proto::FLAG_FLUSH_END,
+                tail,
+            );
+            assert_eq!(lost, 1, "повреждённый хвост должен учитываться");
+            assert_eq!(bytes, tail.len() as u64);
+            assert!(!inbox.flush_end, "повреждённая партия не целая");
+        }
+    }
+
+    #[test]
+    fn invalid_zero_length_data_block_is_not_a_whole_flush() {
+        let mut inbox = super::Inbox::default();
+        let (lost, _) = super::receive_blocks(
+            &mut inbox,
+            super::proto::DATA,
+            super::proto::FLAG_FLUSH_END,
+            &[0; 4],
+        );
+        assert_eq!(lost, 1);
+        assert!(!inbox.flush_end);
+    }
+    #[test]
+    fn inbox_overflow_is_an_incomplete_loss_only_publication() {
+        let mut writer = prof_core::format::BlockWriter::new();
+        writer.begin(Vec::new(), 7, 0, 0);
+        let block = writer.finish();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&block);
+        let mut inbox = Inbox {
+            bytes: INBOX_LIMIT,
+            ..Inbox::default()
+        };
+        let (lost, _) = receive_blocks(&mut inbox, proto::DATA, proto::FLAG_FLUSH_END, &payload);
+        assert_eq!(lost, 1);
+        assert!(
+            !inbox.snapshot.is_empty(),
+            "loss-only приём обязан публиковаться"
+        );
+        assert!(!inbox.flush_end);
+        let mut capture = prof_core::Capture::new();
+        capture.ingest(&inbox.snapshot);
+        assert!(!capture.integrity().is_complete());
+    }
+
+    #[test]
+    fn valid_prefix_survives_and_loss_only_reaches_capture() {
+        use prof_core::format::BlockWriter;
+        let mut writer = BlockWriter::new();
+        writer.begin(Vec::new(), 7, 0, 0);
+        let block = writer.finish();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&block);
+        payload.extend_from_slice(&[1, 2]);
+        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        lock(&inbox).info = Some(Arc::new(StreamInfo::default()));
+        receive_blocks(
+            &mut lock(&inbox),
+            proto::DATA,
+            proto::FLAG_FLUSH_END,
+            &payload,
+        );
+        assert_eq!(lock(&inbox).snapshot.blocks.len(), 1);
+        let mut source = InboxSource(Arc::clone(&inbox));
+        let mut out = Snapshot::new();
+        source.take(&mut out, &mut CollectorStats::default());
+        assert_eq!(out.malformed_blocks, 1);
+        assert!(!out.whole_flush);
+        let mut capture = prof_core::Capture::new();
+        capture.ingest(&out);
+        assert_eq!(capture.integrity().malformed_records, 1);
+    }
+
     use super::*;
     use crate::producer::data_payloads;
 

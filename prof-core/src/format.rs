@@ -75,6 +75,10 @@ pub const FORMAT_MAJOR: u16 = 1;
 /// необязательный хвост `DefModule` после `path` ([`module_tag`],
 /// [`ModuleIdentity`]), читатель 1.2 без его поддержки пропускает его как
 /// лишние байты; модуль без идентичности пишется байт в байт как раньше.
+/// Итоги сохранённого префикса (`0x6A`) — добавочный нетаймированный вид:
+/// minor остаётся 2, старый читатель пропускает payload по длине. Он не
+/// умеет показать эти новые сохранённые итоги; предупреждение о полноте
+/// при перечитывании гарантируется только читателем с их поддержкой.
 pub const FORMAT_MINOR: u16 = 2;
 /// Потолок тела блока.
 pub const MAX_BLOCK_BYTES: usize = 60 * 1024;
@@ -192,6 +196,9 @@ pub mod kind {
     pub const HEARTBEAT: u8 = 0x65;
     /// Резерв.
     pub const END_OF_STREAM: u8 = 0x66;
+    /// Итоги целостности сохранённого префикса: шесть varint без `dt`.
+    /// Запись идёт после событий; старый читатель пропускает её по `len`.
+    pub const CAPTURE_INTEGRITY: u8 = 0x6A;
     /// `dt, ptr, size, align, pool, callstack, [weight], [space], [zone],
     /// [thread]` — выделение памяти (`prof-alloc`, [`crate::mem`]).
     /// `zone` / `thread` пишет только сохранение истории (живые до её
@@ -1775,6 +1782,73 @@ impl BlockWriter {
         self.emit(kind::ZONE_BEGIN_EX);
     }
 
+    /// Native-запись со статусом аргумента; валидируется до изменения тиков/буфера.
+    ///
+    /// # Errors
+    ///
+    /// Противоречивый статус и аргумент: запись и временная цепочка не изменяются.
+    #[allow(clippy::too_many_arguments)]
+    pub fn zone_begin_stacked_status(
+        &mut self,
+        tick: u64,
+        callsite: LocationId,
+        text: Option<&str>,
+        value: Option<ZoneValue>,
+        color: Option<u32>,
+        callstack: u32,
+        status: TextStatus,
+    ) -> Result<(), FormatError> {
+        status.validate(text, false)?;
+        if status == TextStatus::Available {
+            self.zone_begin_stacked(tick, callsite, text, value, color, callstack);
+            return Ok(());
+        }
+        if text.is_none()
+            && value.is_none()
+            && color.is_none()
+            && callstack == 0
+            && status == TextStatus::Available
+        {
+            self.zone_begin(tick, callsite);
+            return Ok(());
+        }
+        self.dt(tick);
+        put_varint(&mut self.scratch, u64::from(callsite.raw()));
+        let flags = if text.is_some() { zone_flags::TEXT } else { 0 }
+            | if value.is_some() {
+                zone_flags::VALUE
+            } else {
+                0
+            }
+            | if color.is_some() {
+                zone_flags::COLOR
+            } else {
+                0
+            }
+            | if callstack != 0 {
+                zone_flags::CALLSTACK
+            } else {
+                0
+            };
+        put_varint(&mut self.scratch, flags);
+        if let Some(text) = text {
+            put_str(&mut self.scratch, text);
+        }
+        if let Some(value) = value {
+            value.put(&mut self.scratch);
+        }
+        if color.is_some() {
+            self.scratch
+                .extend_from_slice(&wire_color(color).to_le_bytes());
+        }
+        if callstack != 0 {
+            put_varint(&mut self.scratch, u64::from(callstack));
+        }
+        put_varint(&mut self.scratch, status as u64);
+        self.emit(kind::ZONE_BEGIN_EX);
+        Ok(())
+    }
+
     /// `ZoneEnd`; `unterminated` — конец синтезирован (гард забыт).
     #[inline]
     pub fn zone_end(&mut self, tick: u64, unterminated: bool) {
@@ -1938,6 +2012,39 @@ impl BlockWriter {
         self.emit(kind::MESSAGE);
     }
 
+    /// Native-сообщение со статусом; старые optional stack/callsite всегда перед хвостом.
+    ///
+    /// # Errors
+    ///
+    /// Противоречивый статус и аргумент: запись и временная цепочка не изменяются.
+    #[allow(clippy::too_many_arguments)]
+    pub fn message_stacked_status(
+        &mut self,
+        tick: u64,
+        level: Level,
+        color: Option<u32>,
+        callsite: LocationId,
+        text: &str,
+        callstack: u32,
+        status: TextStatus,
+    ) -> Result<(), FormatError> {
+        status.validate(Some(text), true)?;
+        if status == TextStatus::Available {
+            self.message_stacked(tick, level, color, callsite, text, callstack);
+            return Ok(());
+        }
+        self.dt(tick);
+        self.scratch.push(level as u8);
+        self.scratch
+            .extend_from_slice(&wire_color(color).to_le_bytes());
+        put_str(&mut self.scratch, text);
+        put_varint(&mut self.scratch, u64::from(callstack));
+        put_varint(&mut self.scratch, u64::from(callsite.raw()));
+        put_varint(&mut self.scratch, status as u64);
+        self.emit(kind::MESSAGE);
+        Ok(())
+    }
+
     /// `Annotation`: интервал `[tick, end_tick]`, цвет, текст.
     pub fn annotation(&mut self, tick: u64, end_tick: u64, color: Option<u32>, text: &str) {
         self.dt(tick);
@@ -2027,6 +2134,23 @@ impl BlockWriter {
     pub fn app_info(&mut self, text: &str) {
         put_str(&mut self.scratch, text);
         self.emit(kind::APP_INFO);
+    }
+
+    /// `CaptureIntegrity`: абсолютные итоги уже записанного префикса.
+    /// Не двигает цепочку времени. Писатель файла ставит запись после событий.
+    pub fn capture_integrity(&mut self, totals: SavedIntegrity) {
+        for value in [
+            totals.dropped_events,
+            totals.orphan_zones,
+            totals.unmatched_ends,
+            totals.malformed_records,
+            totals.lost_blocks,
+            totals.transport_dropped_blocks,
+            totals.text_storage_losses,
+        ] {
+            put_varint(&mut self.scratch, value);
+        }
+        self.emit(kind::CAPTURE_INTEGRITY);
     }
 
     /// `ClockCalib`: пара «тик часов — монотонное время ОС, нс от эпохи
@@ -2236,6 +2360,37 @@ pub struct BlockHeader {
     pub dropped_before: u64,
 }
 
+/// Доступность текста события; пустая строка Available — известный пустой текст.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TextStatus {
+    /// Текст полностью доступен (у зоны None отдельно означает отсутствие аргумента).
+    #[default]
+    Available = 0,
+    /// Непустой текст не удалось сохранить; событие и стек остаются.
+    Unavailable = 1,
+    /// Сохранился прежний аргумент зоны, дописывание отказано.
+    Incomplete = 2,
+}
+impl TextStatus {
+    fn read(c: &mut Cursor<'_>) -> Result<Self, FormatError> {
+        match c.opt_varint()?.unwrap_or(0) {
+            0 => Ok(Self::Available),
+            1 => Ok(Self::Unavailable),
+            2 => Ok(Self::Incomplete),
+            _ => Err(FormatError::Malformed("статус текста")),
+        }
+    }
+    fn validate(self, text: Option<&str>, message: bool) -> Result<(), FormatError> {
+        if (self == Self::Unavailable && text.is_some_and(|t| !t.is_empty()))
+            || (self == Self::Incomplete && (message || text.is_none()))
+        {
+            return Err(FormatError::Malformed("статус противоречит тексту"));
+        }
+        Ok(())
+    }
+}
+
 /// Разобранная запись.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Record<'a> {
@@ -2247,6 +2402,8 @@ pub enum Record<'a> {
         callsite: LocationId,
         /// Текст.
         text: Option<&'a str>,
+        /// Статус аргумента из необязательного native-хвоста.
+        text_status: TextStatus,
         /// Число.
         value: Option<ZoneValue>,
         /// Цвет `0xRRGGBB`.
@@ -2363,6 +2520,8 @@ pub enum Record<'a> {
         color: Option<u32>,
         /// Текст.
         text: &'a str,
+        /// Статус текста; Incomplete для сообщения недопустим.
+        text_status: TextStatus,
         /// Id стека вызовов (0 — нет; `DefCallstack`, Фаза 5).
         callstack: u64,
         /// Колсайт.
@@ -2419,6 +2578,11 @@ pub enum Record<'a> {
     AppInfo {
         /// Текст.
         text: &'a str,
+    },
+    /// Итоги целостности сохранённого префикса (без времени).
+    CaptureIntegrity {
+        /// Абсолютные значения; повторное применение не удваивает их.
+        totals: SavedIntegrity,
     },
     /// Калибровочная пара часов.
     ClockCalib {
@@ -2543,6 +2707,26 @@ impl Record<'_> {
     }
 }
 
+/// Абсолютные итоги целостности сохранённого префикса, не дельты.
+/// Порядок полей в payload закреплён SPEC; будущий хвост пропускается.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SavedIntegrity {
+    /// Потери событий производителя.
+    pub dropped_events: u64,
+    /// Зоны без собственного конца.
+    pub orphan_zones: u64,
+    /// Концы без начала.
+    pub unmatched_ends: u64,
+    /// Повреждённые записи/блоки/сегменты.
+    pub malformed_records: u64,
+    /// Разрывы номеров блоков.
+    pub lost_blocks: u64,
+    /// Явные отказы транспорта из-за перегрузки (не суммируются с seq-разрывами).
+    pub transport_dropped_blocks: u64,
+    /// Отказы хранения текста (не повреждение wire и не потеря producer-события).
+    pub text_storage_losses: u64,
+}
+
 /// Читатель блока.
 #[derive(Clone, Debug)]
 pub struct BlockReader<'a> {
@@ -2636,6 +2820,7 @@ impl<'a> BlockReader<'a> {
                 tick: self.time(&mut c)?,
                 callsite: id(c.varint()?),
                 text: None,
+                text_status: TextStatus::Available,
                 value: None,
                 color: None,
                 callstack: 0,
@@ -2662,15 +2847,31 @@ impl<'a> BlockReader<'a> {
                 // Стек — последним полем: испорченный (нет байтов,
                 // оборванный varint, больше u32) id — зона без стека, а не
                 // потеря записи (PROTOCOL §3.6 п. 3).
-                let callstack = if flags & zone_flags::CALLSTACK != 0 {
-                    tail_callstack(&mut c)
+                let (callstack, stack_tail_valid) = if flags & zone_flags::CALLSTACK != 0 {
+                    match c.opt_varint() {
+                        Ok(None) => (0, true),
+                        Ok(Some(id)) => match u32::try_from(id) {
+                            Ok(id) => (id, true),
+                            Err(_) => (0, false),
+                        },
+                        Err(_) => (0, false),
+                    }
                 } else {
-                    0
+                    (0, true)
                 };
+                // Legacy-контракт: испорченный stack tail не теряет зону;
+                // неоднозначный остаток тогда не интерпретируется как новый статус.
+                let text_status = if stack_tail_valid {
+                    TextStatus::read(&mut c)?
+                } else {
+                    TextStatus::Available
+                };
+                text_status.validate(text, false)?;
                 Record::ZoneBegin {
                     tick,
                     callsite,
                     text,
+                    text_status,
                     value,
                     color,
                     callstack,
@@ -2746,11 +2947,14 @@ impl<'a> BlockReader<'a> {
                 let text = c.str()?;
                 let callstack = c.opt_varint()?.unwrap_or(0);
                 let callsite = id(c.opt_varint()?.unwrap_or(0));
+                let text_status = TextStatus::read(&mut c)?;
+                text_status.validate(Some(text), true)?;
                 Record::Message {
                     tick,
                     level,
                     color,
                     text,
+                    text_status,
                     callstack,
                     callsite,
                 }
@@ -2830,6 +3034,17 @@ impl<'a> BlockReader<'a> {
                 }
             }
             kind::APP_INFO => Record::AppInfo { text: c.str()? },
+            kind::CAPTURE_INTEGRITY => Record::CaptureIntegrity {
+                totals: SavedIntegrity {
+                    dropped_events: c.varint()?,
+                    orphan_zones: c.varint()?,
+                    unmatched_ends: c.varint()?,
+                    malformed_records: c.varint()?,
+                    lost_blocks: c.varint()?,
+                    transport_dropped_blocks: c.varint()?,
+                    text_storage_losses: c.opt_varint()?.unwrap_or(0),
+                },
+            },
             kind::CLOCK_CALIB => Record::ClockCalib {
                 tick: c.u64_le()?,
                 os_ns: c.u64_le()?,
@@ -3198,45 +3413,81 @@ pub fn scan_stream(
     scratch: &mut Vec<u8>,
     mut f: impl FnMut(StreamItem<'_>),
 ) -> Result<(), FormatError> {
+    scan_stream_while(body, scratch, |item| {
+        f(item);
+        true
+    })
+    .map(|_| ())
+}
+
+/// Пройти кадры, пока потребитель возвращает true. `Ok(false)` —
+/// кооперативная остановка между целыми блоками, `Ok(true)` — конец.
+///
+/// # Errors
+///
+/// Оборванный или повреждённый внешний кадр.
+pub fn scan_stream_while(
+    body: &[u8],
+    scratch: &mut Vec<u8>,
+    mut f: impl FnMut(StreamItem<'_>) -> bool,
+) -> Result<bool, FormatError> {
     for frame in Frames::new(body) {
         let (at, frame) = frame?;
         match frame {
-            Frame::Block(bytes) => f(StreamItem::Block {
-                frame_offset: at,
-                bytes,
-            }),
-            Frame::Index(bytes) => f(StreamItem::Index {
-                frame_offset: at,
-                bytes,
-            }),
+            Frame::Block(bytes) => {
+                if !f(StreamItem::Block {
+                    frame_offset: at,
+                    bytes,
+                }) {
+                    return Ok(false);
+                }
+            }
+            Frame::Index(bytes) => {
+                if !f(StreamItem::Index {
+                    frame_offset: at,
+                    bytes,
+                }) {
+                    return Ok(false);
+                }
+            }
             Frame::Unknown { .. } => {}
             Frame::Lz4 { raw_len, data } => {
                 if let Err(error) = decompress_segment(raw_len, data, scratch) {
-                    f(StreamItem::Corrupt {
+                    if !f(StreamItem::Corrupt {
                         frame_offset: at,
                         error,
-                    });
+                    }) {
+                        return Ok(false);
+                    }
                     continue;
                 }
                 for inner in Frames::new(scratch) {
                     match inner {
-                        Ok((_, Frame::Block(bytes))) => f(StreamItem::Block {
-                            frame_offset: at,
-                            bytes,
-                        }),
+                        Ok((_, Frame::Block(bytes))) => {
+                            if !f(StreamItem::Block {
+                                frame_offset: at,
+                                bytes,
+                            }) {
+                                return Ok(false);
+                            }
+                        }
                         Ok((_, Frame::Unknown { .. })) => {}
                         Ok(_) => {
-                            f(StreamItem::Corrupt {
+                            if !f(StreamItem::Corrupt {
                                 frame_offset: at,
                                 error: FormatError::Malformed("вложенный сегмент"),
-                            });
+                            }) {
+                                return Ok(false);
+                            }
                             break;
                         }
                         Err(error) => {
-                            f(StreamItem::Corrupt {
+                            if !f(StreamItem::Corrupt {
                                 frame_offset: at,
                                 error,
-                            });
+                            }) {
+                                return Ok(false);
+                            }
                             break;
                         }
                     }
@@ -3244,7 +3495,7 @@ pub fn scan_stream(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 // ── Файл: индекс и футер (SPEC §3.5) ────────────────────────────────────
@@ -3637,6 +3888,7 @@ fn dump_record(out: &mut String, r: &Record<'_>) {
             value,
             color,
             callstack,
+            ..
         } => {
             let _ = write!(
                 out,
@@ -3669,6 +3921,7 @@ fn dump_record(out: &mut String, r: &Record<'_>) {
             lock,
             instance,
             callstack,
+            ..
         } => {
             let _ = write!(out, "{tick} lock_wait lock={} #{instance}", lock.raw());
             if *callstack != 0 {
@@ -3729,6 +3982,7 @@ fn dump_record(out: &mut String, r: &Record<'_>) {
             text,
             callstack,
             callsite,
+            ..
         } => write!(
             out,
             "{tick} message {} color={} cs={} callstack={callstack} {text:?}",
@@ -3783,6 +4037,7 @@ fn dump_record(out: &mut String, r: &Record<'_>) {
             def.integer
         ),
         Record::AppInfo { text } => write!(out, "app_info {text:?}"),
+        Record::CaptureIntegrity { totals } => write!(out, "capture_integrity {totals:?}"),
         Record::ClockCalib { tick, os_ns } => write!(out, "clock_calib tick={tick} os_ns={os_ns}"),
         Record::Gap {
             stream_id,
@@ -4020,6 +4275,7 @@ mod tests {
                 tick: 1003,
                 callsite: LocationId::from_raw(6),
                 text: Some("row 4"),
+                text_status: TextStatus::Available,
                 value: Some(ZoneValue::I64(-7)),
                 color: Some(0x123456),
                 callstack: 0,
@@ -4345,6 +4601,7 @@ mod tests {
                 tick: 0,
                 callsite: LocationId::from_raw(4),
                 text: None,
+                text_status: TextStatus::Available,
                 value: None,
                 color: None,
                 callstack: 0,
@@ -4612,5 +4869,128 @@ mod tail_callstack_tests {
         assert_eq!(read(&[0x85]), (0, 0), "оборванный varint");
         assert_eq!(read(&[0x80, 0x80, 0x80, 0x80, 0x10]), (0, 0), "больше u32");
         assert_eq!(read(&[0xFF; 11]), (0, 0), "varint длиннее u64");
+    }
+}
+
+#[cfg(test)]
+mod text_status_regressions {
+    use super::*;
+    #[test]
+    fn unknown_message_status_tail_is_rejected_before_event_mutation() {
+        let mut payload = vec![Level::Info as u8];
+        payload.extend_from_slice(&wire_color(None).to_le_bytes());
+        put_str(&mut payload, "");
+        put_varint(&mut payload, 0);
+        put_varint(&mut payload, 1);
+        put_varint(&mut payload, 99);
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 1, 0, 0);
+        w.raw_timed(kind::MESSAGE, 10, &payload);
+        let bytes = w.finish();
+        let mut reader = BlockReader::new(&bytes).unwrap();
+        assert!(
+            reader.next().unwrap().is_err(),
+            "unknown status is not silently treated as available"
+        );
+    }
+}
+
+#[cfg(test)]
+mod text_tail_compatibility_tests {
+    use super::*;
+    fn payload(status: u64, text: &str) -> Vec<u8> {
+        let mut p = vec![Level::Info as u8];
+        p.extend_from_slice(&wire_color(None).to_le_bytes());
+        put_str(&mut p, text);
+        put_varint(&mut p, 0);
+        put_varint(&mut p, 1);
+        put_varint(&mut p, status);
+        p
+    }
+    #[test]
+    fn invalid_status_rejects_event_but_keeps_temporal_chain_for_next_record() {
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 1, 0, 0);
+        w.raw_timed(kind::MESSAGE, 100, &payload(99, ""));
+        w.zone_end(200, false);
+        let bytes = w.finish();
+        let mut r = BlockReader::new(&bytes).unwrap();
+        assert!(r.next().unwrap().is_err());
+        assert!(matches!(
+            r.next().unwrap().unwrap(),
+            Record::ZoneEnd { tick: 200, .. }
+        ));
+    }
+    #[test]
+    fn contradictory_or_message_partial_status_is_malformed() {
+        for (status, text) in [(1, "nonempty"), (2, ""), (3, ""), (u64::MAX, "")] {
+            let mut w = BlockWriter::new();
+            w.begin(Vec::new(), 1, 0, 0);
+            w.raw_timed(kind::MESSAGE, 1, &payload(status, text));
+            let b = w.finish();
+            assert!(BlockReader::new(&b).unwrap().next().unwrap().is_err());
+        }
+    }
+    #[test]
+    fn legacy_six_field_integrity_defaults_seventh_and_max_is_preserved() {
+        let mut p = Vec::new();
+        for value in [1, 2, 3, 4, 5, 6] {
+            put_varint(&mut p, value);
+        }
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 1, 0, 0);
+        w.raw(kind::CAPTURE_INTEGRITY, &p);
+        w.zone_begin(100, LocationId::from_raw(1));
+        w.capture_integrity(SavedIntegrity {
+            text_storage_losses: u64::MAX,
+            ..Default::default()
+        });
+        w.zone_end(200, false);
+        let b = w.finish();
+        let records: Vec<_> = BlockReader::new(&b).unwrap().map(Result::unwrap).collect();
+        assert!(
+            matches!(records[0],Record::CaptureIntegrity {totals} if totals.text_storage_losses==0)
+        );
+        assert!(
+            matches!(records[2],Record::CaptureIntegrity {totals} if totals.text_storage_losses==u64::MAX)
+        );
+        assert!(matches!(records[3], Record::ZoneEnd { tick: 200, .. }));
+    }
+    #[test]
+    fn legacy_payload_reader_ignores_status_tail_without_losing_event_fields() {
+        let p = payload(1, "");
+        let mut c = Cursor::new(&p);
+        assert_eq!(Level::from_u8(c.u8().unwrap()), Level::Info);
+        assert_eq!(color_of(c.u32_le().unwrap()), None);
+        assert_eq!(c.str().unwrap(), "");
+        assert_eq!(c.opt_varint().unwrap(), Some(0));
+        assert_eq!(c.opt_varint().unwrap(), Some(1));
+        // Прежний MESSAGE decoder возвращался здесь: остаток framed payload игнорировался.
+        assert!(c.has_more());
+        assert_eq!(c.varint().unwrap(), 1);
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 1, 0, 0);
+        w.zone_begin_stacked_status(
+            10,
+            LocationId::from_raw(1),
+            Some(""),
+            None,
+            None,
+            0,
+            TextStatus::Incomplete,
+        )
+        .unwrap();
+        w.zone_end(20, false);
+        let b = w.finish();
+        let records: Vec<_> = BlockReader::new(&b).unwrap().map(Result::unwrap).collect();
+        assert!(matches!(
+            records[0],
+            Record::ZoneBegin {
+                text: Some(""),
+                text_status: TextStatus::Incomplete,
+                ..
+            }
+        ));
+        assert!(matches!(records[1], Record::ZoneEnd { tick: 20, .. }));
     }
 }

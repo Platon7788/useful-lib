@@ -1,0 +1,10 @@
+[package]
+name = "prof-renamed-macro-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+capture_core = { package = "prof-core", path = "../../../prof-core", features = ["callstack"] }

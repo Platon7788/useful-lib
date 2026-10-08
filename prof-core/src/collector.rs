@@ -228,6 +228,8 @@ impl Sink for BacklogSink {
                 let mut tables = Snapshot::new();
                 tables.info = Arc::clone(&snapshot.info);
                 tables.locations = Arc::clone(&snapshot.locations);
+                tables.location_origins = Arc::clone(&snapshot.location_origins);
+                tables.location_origins_key = snapshot.location_origins_key.clone();
                 tables.plots = Arc::clone(&snapshot.plots);
                 tables.threads = Arc::clone(&snapshot.threads);
                 tables.dropped_events = snapshot.dropped_events;

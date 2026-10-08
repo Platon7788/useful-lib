@@ -51,3 +51,10 @@
 - Прочитать `SPEC.md` §12–§14 и этот файл; проверки: в useful-lib — `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features`; в egui-custom-mods — `bash scripts/check.sh`.
 - Правила egui-custom-mods — `AGENTS.md` (тесты через `egui-test-rig`, `sanitize`, темы через мосты theme-kit, README + CHANGELOG в каждом крейте).
 - Известные долги — SPEC §14 («Фаза 1 — итог», «Фаза 1b — итог», «Фаза 2 — итог»).
+
+
+## Аудит 2026-10-08: опциональный scoped remote control
+
+- [ ] Реализовывать только отдельным согласованным opt-in контрактом:
+  [SCOPED-CONTROL.md](SCOPED-CONTROL.md). Текущий legacy CONTROL постоянен;
+  документация уточнена, семантика runtime не менялась.

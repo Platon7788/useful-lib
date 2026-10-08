@@ -1232,9 +1232,9 @@ impl Profiler {
         self.begin_arg(id, &arg)
     }
 
-    /// Открыть зону без гарда — для адаптеров (`tracing`). Закрыть **на
-    /// том же потоке** через [`Profiler::end_detached`].
-    #[must_use = "без токена зона не закроется"]
+    /// Открыть линейный токен зоны для адаптеров (`tracing`). Токен
+    /// закрывается на том же потоке при drop или [`ZoneToken::finish`].
+    #[must_use = "сохраните токен до конца зоны"]
     pub fn begin_detached(&self, id: LocationId, arg: Option<&dyn Display>) -> Option<ZoneToken> {
         if !self.is_enabled() {
             return None;
@@ -1248,9 +1248,11 @@ impl Profiler {
         token
     }
 
-    /// Закрыть зону, открытую [`Profiler::begin_detached`].
+    /// Закрыть зону, открытую [`Profiler::begin_detached`]. Всегда закрывает
+    /// владельца токена, даже если метод вызван через другой профайлер.
+    /// Новым адаптерам удобнее [`ZoneToken::finish`].
     pub fn end_detached(&self, token: ZoneToken) {
-        self.end(token.depth);
+        token.finish();
     }
 
     /// Пишет ли этот профайлер быстрым путём (установлен, фича `fast`).
@@ -3503,7 +3505,7 @@ impl Shared {
         // Авто-приглушение по переписи прошлых сливов: изменения попадут
         // в этот же слив через журнал.
         self.evaluate_mute(c);
-        let locations = location::locations();
+        let (locations, origins) = location::locations_with_origins();
         let plots = location::plot_defs();
         out.reset_tables(
             &header,
@@ -3511,6 +3513,8 @@ impl Shared {
             Arc::clone(&plots),
             Arc::clone(&c.threads),
         );
+        out.location_origins = origins;
+        out.location_origins_key = Some(Arc::downgrade(&out.locations));
 
         // Системный блок: новые определения, настройки записи, состояния
         // колсайтов (калибровка часов — после колец).
@@ -3678,7 +3682,7 @@ impl Shared {
     /// системными блоками, настройки записи и текущие состояния
     /// колсайтов.
     fn prelude(&self, c: &Consumer) -> Snapshot {
-        let locations = location::locations();
+        let (locations, origins) = location::locations_with_origins();
         let plots = location::plot_defs();
         let mut out = Snapshot::new();
         out.reset_tables(
@@ -3687,6 +3691,8 @@ impl Shared {
             Arc::clone(&plots),
             Arc::clone(&c.threads),
         );
+        out.location_origins = origins;
+        out.location_origins_key = Some(Arc::downgrade(&out.locations));
         let mut w = BlockWriter::new();
         let mut seq = 0u64;
         let mut open = false;
@@ -4048,18 +4054,38 @@ impl SysBlock {
     }
 }
 
-/// Токен зоны без гарда ([`Profiler::begin_detached`]).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// Линейный токен зоны ([`Profiler::begin_detached`]): владеет профайлером,
+/// не переносится между потоками и закрывает свою зону при drop.
+///
+/// ```compile_fail
+/// use prof_core::ZoneToken;
+/// fn require_send<T: Send>() {}
+/// require_send::<ZoneToken>();
+/// ```
+#[derive(Debug)]
 pub struct ZoneToken {
+    profiler: Profiler,
     depth: u16,
+    _unsend: PhantomData<*const ()>,
 }
 
 impl ZoneToken {
     /// Глубина зоны.
     #[inline]
     #[must_use]
-    pub const fn depth(self) -> u16 {
+    pub const fn depth(&self) -> u16 {
         self.depth
+    }
+
+    /// Закрыть зону собственного профайлера. Токен потребляется ровно раз.
+    pub fn finish(self) {
+        drop(self);
+    }
+}
+
+impl Drop for ZoneToken {
+    fn drop(&mut self) {
+        self.profiler.end(self.depth);
     }
 }
 
@@ -4167,7 +4193,11 @@ impl<'a> Guard<'a> {
     }
 
     fn token(&self) -> Option<ZoneToken> {
-        self.is_active().then_some(ZoneToken { depth: self.depth })
+        self.owner().map(|profiler| ZoneToken {
+            profiler: profiler.clone(),
+            depth: self.depth,
+            _unsend: PhantomData,
+        })
     }
 }
 

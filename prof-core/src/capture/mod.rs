@@ -15,9 +15,13 @@ mod liveset;
 mod locks;
 mod lod;
 mod memory;
+mod messages;
+mod metadata;
 mod minmax;
 mod series;
 mod stats;
+#[cfg(test)]
+mod text_tests;
 mod tree;
 
 use std::collections::HashMap;
@@ -29,7 +33,7 @@ use crate::callstack::CallstackId;
 use crate::control::CallsiteState;
 use crate::format::{
     BlockReader, FileIndex, FormatError, FrameEvent, PlotDef, Record, STREAM_MAGIC, StreamInfo,
-    StreamItem, ZoneValue, read_footer, scan_stream,
+    StreamItem, TextStatus, ZoneValue, read_footer, scan_stream_while,
 };
 use crate::location::{Location, LocationId};
 use crate::snapshot::Snapshot;
@@ -44,6 +48,8 @@ pub use memory::{
     CallsiteMem, LiveAlloc, MemBucket, MemEvent, MemEventKind, MemIntegrity, MemSeries, MemTotals,
     MemTrack, Module, PoolTrack, SIZE_BUCKETS, SizeHistogram, mem_flags,
 };
+pub use messages::{MessageLane, MessageSnapshot};
+pub use metadata::LocationSnapshot;
 pub use series::{FrameSet, Series, SeriesBucket, SeriesKind, envelope_bucket_ns};
 pub use stats::{Histogram, ScopeStats, StatsOrder, StatsScratch};
 
@@ -54,6 +60,23 @@ use cow::CowCell;
 use tree::HistoryTree;
 
 type FastMap<K, V> = HashMap<K, V, FixedState>;
+
+/// Стабильное сообщение внутри одной линии истории. Timestamp не является id.
+/// Clear/пересоздание дорожки и переполнение ordinal инвалидируют старые ссылки.
+/// Независимые изменяемые ветви клона требуют отдельной идентичности источника.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MessageRef {
+    thread_id: u32,
+    epoch: u64,
+    ordinal: u64,
+}
+impl MessageRef {
+    /// Дорожка исходного сообщения.
+    #[must_use]
+    pub const fn thread_id(self) -> u32 {
+        self.thread_id
+    }
+}
 
 /// Предел индекса колсайта в плотных таблицах анализа (защита от мусорных
 /// id в потоке: таблицы не раздуваются до гигабайт).
@@ -199,13 +222,34 @@ pub struct Integrity {
     pub malformed_records: u64,
     /// Блоков, потерянных транспортом или бэклогом (разрывы `seq`).
     pub lost_blocks: u64,
+    /// Валидные блоки, явно отброшенные перегрузкой транспорта. Позднейший
+    /// seq-разрыв может описывать те же блоки: счётчики нельзя суммировать.
+    pub transport_dropped_blocks: u64,
+    /// Отказы хранения текста; события/стеки сохранены, текст помечен явно.
+    pub text_storage_losses: u64,
 }
 
 impl Integrity {
+    fn merge_saved(&mut self, totals: crate::format::SavedIntegrity) {
+        self.text_storage_losses = self.text_storage_losses.max(totals.text_storage_losses);
+        self.dropped_events = self.dropped_events.max(totals.dropped_events);
+        self.orphan_zones = self.orphan_zones.max(totals.orphan_zones);
+        self.unmatched_ends = self.unmatched_ends.max(totals.unmatched_ends);
+        self.malformed_records = self.malformed_records.max(totals.malformed_records);
+        self.lost_blocks = self.lost_blocks.max(totals.lost_blocks);
+        self.transport_dropped_blocks = self
+            .transport_dropped_blocks
+            .max(totals.transport_dropped_blocks);
+    }
+
     /// Данные полные: ни потерь, ни порчи.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
-        self.dropped_events == 0 && self.malformed_records == 0 && self.lost_blocks == 0
+        self.text_storage_losses == 0
+            && self.dropped_events == 0
+            && self.malformed_records == 0
+            && self.lost_blocks == 0
+            && self.transport_dropped_blocks == 0
     }
 }
 
@@ -285,24 +329,33 @@ pub struct Annotation {
 ///
 /// # Снимки
 ///
-/// Клон дешёв и не копирует историю: зоны, узлы, суммы, пирамида,
-/// сообщения, точки рядов, отметки кадров, удержания и ожидания
-/// блокировок лежат в кусочных хранилищах с общими `Arc`-кусками
-/// (очередь кусков — персистентная, клон хранилища — `O(1)` при любой
-/// длине), дерево вызовов истории — тоже, а дорожки, ряды, наборы кадров,
-/// экземпляры блокировок, накопители колсайтов и мелкие списки — сами под
-/// `Arc`. [`Capture::snapshot`] (публикация [`crate::LiveCapture`]) сверх
-/// того делает общими дорожки, ряды, наборы кадров и накопители без копии:
-/// следующий снимок не копирует части, в которые с прошлого ничего не
-/// пришло, а у остальных первое изменение копирует только открытые части
-/// хранилищ (≤ 64 элементов) — одна проверка на публикацию, а не на
-/// событие. Цена — `O(дорожки × глубины + ряды + экземпляры + колсайты)`
-/// указателей и небольших хвостов, без `O(n)`.
+/// Закрытые куски событий разделяют `Arc`: клон не копирует их содержимое.
+/// Однако после прямого приёма/загрузки дорожки и накопители колсайтов могут
+/// оставаться своими (`CowCell::Own`). Обычный `clone` тогда копирует их
+/// открытые части, списки глубин и каждый накопитель с гистограммой; исходная
+/// история при этом не становится общей. Повторный клон повторяет эту работу.
+/// Поэтому большое число глубин или колсайтов может делать `clone` дорогим,
+/// даже если все зоны уже закрыты.
+///
+/// [`Capture::snapshot`] сначала переводит дорожки, накопители, ряды,
+/// наборы кадров и учёт памяти в общие части без копии их содержимого.
+/// Публикация [`crate::LiveCapture`] выполняет это в потоке приёма.
+/// Последующие клоны неизменного опубликованного снимка копируют указатели,
+/// карты и мелкие хвосты; это всё ещё `O(дорожки + колсайты + прочие списки)`,
+/// а не постоянная цена. Первое изменение общей части делает её своей,
+/// копируя данные только пока прежний снимок жив.
+///
+/// Для тяжёлой неизменной истории вызовите `snapshot()` перед передачей
+/// в UI/фоновые задачи, на выбранном владельцем потоке. Сам по себе
+/// `Arc::new(capture)` не переводит внутренние свои части в общие.
 #[derive(Clone, Debug)]
 pub struct Capture {
     info: Option<Arc<StreamInfo>>,
     has_time: bool,
     locations: Arc<Vec<Location>>,
+    locations_revision: (u64, u64),
+    last_location_replacement: u64,
+    thread_names_revision: (u64, u64),
     lanes: Vec<CowCell<Lane>>,
     lane_of: FastMap<u32, usize>,
     frames: Vec<FrameSet>,
@@ -366,6 +419,9 @@ impl Capture {
             info: None,
             has_time: false,
             locations: Arc::default(),
+            locations_revision: metadata::new_revision(),
+            last_location_replacement: 0,
+            thread_names_revision: metadata::new_revision(),
             lanes: Vec::new(),
             lane_of: FastMap::default(),
             frames: Vec::new(),
@@ -560,6 +616,12 @@ impl Capture {
     #[must_use]
     pub fn integrity(&self) -> Integrity {
         self.integrity
+    }
+
+    /// Повреждение внешнего контейнера, не доходившее до wire-декодера.
+    pub(crate) fn note_malformed_block(&mut self) {
+        self.integrity.malformed_records = self.integrity.malformed_records.saturating_add(1);
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Потери событий (записи `Gap`) по времени возобновления.
@@ -798,6 +860,14 @@ impl Capture {
         let end = blocks.end.min(snapshot.blocks.len());
         let start = blocks.start.min(end);
         if start == 0 {
+            self.integrity.transport_dropped_blocks = self
+                .integrity
+                .transport_dropped_blocks
+                .saturating_add(snapshot.transport_dropped_blocks);
+            self.integrity.malformed_records = self
+                .integrity
+                .malformed_records
+                .saturating_add(snapshot.malformed_blocks);
             self.locks.begin_batch(self.end_ns);
             self.ingest_tables(snapshot);
         }
@@ -826,9 +896,21 @@ impl Capture {
     /// выброшены); `seq` дорожки продолжается — пауза не считается
     /// потерей блоков. `true` — история изменилась.
     pub fn ingest_paused(&mut self, snapshot: &Snapshot) -> bool {
-        let known = (self.locations.len(), self.plot_defs.len());
+        let known = (self.locations_revision, self.plot_defs.len());
+        let names_before = self.thread_names_revision;
+        let control_before = self.control.revision();
         self.ingest_tables(snapshot);
-        let mut changed = known != (self.locations.len(), self.plot_defs.len());
+        let mut changed = known != (self.locations_revision, self.plot_defs.len())
+            || snapshot.malformed_blocks > 0
+            || snapshot.transport_dropped_blocks > 0;
+        self.integrity.transport_dropped_blocks = self
+            .integrity
+            .transport_dropped_blocks
+            .saturating_add(snapshot.transport_dropped_blocks);
+        self.integrity.malformed_records = self
+            .integrity
+            .malformed_records
+            .saturating_add(snapshot.malformed_blocks);
         for block in &snapshot.blocks {
             changed |= if block.stream_id == 0 {
                 self.ingest_definitions(&block.bytes)
@@ -837,6 +919,8 @@ impl Capture {
             };
         }
         self.ingest_thread_names(snapshot);
+        changed |=
+            self.thread_names_revision != names_before || self.control.revision() != control_before;
         if changed {
             self.generation += 1;
         }
@@ -847,14 +931,15 @@ impl Capture {
     /// растянули бы замершую историю). `true` — что-то принято.
     fn ingest_definitions(&mut self, block: &[u8]) -> bool {
         let Ok(reader) = self.block_reader(block) else {
-            self.integrity.malformed_records += 1;
+            self.integrity.malformed_records = self.integrity.malformed_records.saturating_add(1);
             return false;
         };
         let info = self.info.as_deref().cloned().unwrap_or_default();
         let mut changed = false;
         for record in reader {
             let Ok(record) = record else {
-                self.integrity.malformed_records += 1;
+                self.integrity.malformed_records =
+                    self.integrity.malformed_records.saturating_add(1);
                 break;
             };
             match record {
@@ -863,6 +948,7 @@ impl Capture {
                 | Record::ThreadRename { .. }
                 | Record::DefPlot { .. }
                 | Record::AppInfo { .. }
+                | Record::CaptureIntegrity { .. }
                 | Record::ClockCalib { .. }
                 | Record::DefModule { .. }
                 | Record::DefCallstack { .. } => {
@@ -957,6 +1043,7 @@ impl Capture {
         let known = self.locations.len();
         if snapshot.locations.len() > known {
             Arc::make_mut(&mut self.locations).extend_from_slice(&snapshot.locations[known..]);
+            self.touch_locations(false);
         }
         for (id, def) in snapshot.plots.iter() {
             self.plot_defs.insert(id.raw(), *def);
@@ -978,6 +1065,8 @@ impl Capture {
                 l.os_tid = t.os_tid;
                 if rename {
                     l.name = Arc::clone(&t.name);
+                    l.touch_name();
+                    self.touch_thread_names();
                 }
             }
         }
@@ -994,6 +1083,21 @@ impl Capture {
     /// Ошибка формата заголовка или обрыв кадра. Всё, что разобрано до
     /// неё, уже принято.
     pub fn ingest_stream(&mut self, bytes: &[u8]) -> Result<(), FormatError> {
+        self.ingest_stream_while(bytes, |_| true).map(|_| ())
+    }
+
+    /// Принимать файл, пока callback после каждого блока возвращает true.
+    /// Bulk-учёт всегда завершается, даже при остановке или битом хвосте.
+    /// `false` — остановка потребителем; частичная модель остаётся в self.
+    ///
+    /// # Errors
+    ///
+    /// Ошибка заголовка или внешнего кадра; принятый префикс сохраняется.
+    pub fn ingest_stream_while(
+        &mut self,
+        bytes: &[u8],
+        mut keep_going: impl FnMut(&Self) -> bool,
+    ) -> Result<bool, FormatError> {
         let mut base = 0;
         if bytes.starts_with(&STREAM_MAGIC) {
             let (info, used) = StreamInfo::decode(bytes)?;
@@ -1012,15 +1116,24 @@ impl Capture {
         // Память — одной партией на весь файл: после сортировки порядок
         // окончателен.
         self.mem.set_bulk(true);
-        let result = scan_stream(&bytes[base..end], &mut scratch, |item| match item {
-            StreamItem::Block { bytes, .. } => self.ingest_block_inner(bytes),
-            StreamItem::Index { .. } => {}
-            StreamItem::Corrupt { .. } => self.integrity.malformed_records += 1,
+        let result = scan_stream_while(&bytes[base..end], &mut scratch, |item| match item {
+            StreamItem::Block { bytes, .. } => {
+                self.ingest_block_inner(bytes);
+                keep_going(self)
+            }
+            StreamItem::Index { .. } => true,
+            StreamItem::Corrupt { .. } => {
+                self.integrity.malformed_records =
+                    self.integrity.malformed_records.saturating_add(1);
+                keep_going(self)
+            }
         });
         self.locks.end_bulk();
         self.flush_mem(true);
         self.mem.set_bulk(false);
-        if let Some(f) = footer {
+        if !matches!(result, Ok(false))
+            && let Some(f) = footer
+        {
             let at = f.index_offset + crate::format::FRAME_HEADER_BYTES;
             if let Some(index) = bytes
                 .get(at..at + f.index_len)
@@ -1163,7 +1276,7 @@ impl Capture {
 
     fn ingest_block_inner(&mut self, block: &[u8]) {
         let Ok(reader) = self.block_reader(block) else {
-            self.integrity.malformed_records += 1;
+            self.integrity.malformed_records = self.integrity.malformed_records.saturating_add(1);
             return;
         };
         let header = reader.header();
@@ -1179,7 +1292,10 @@ impl Capture {
             if let Some(expected) = skipped.or(l.next_seq)
                 && header.seq > expected
             {
-                self.integrity.lost_blocks += header.seq - expected;
+                self.integrity.lost_blocks = self
+                    .integrity
+                    .lost_blocks
+                    .saturating_add(header.seq - expected);
                 let t = l.last_ns;
                 self.close_from(lane, 0, t);
                 self.locks.on_loss(header.stream_id, t);
@@ -1209,7 +1325,8 @@ impl Capture {
             let record = match record {
                 Ok(record) => record,
                 Err(_) => {
-                    self.integrity.malformed_records += 1;
+                    self.integrity.malformed_records =
+                        self.integrity.malformed_records.saturating_add(1);
                     break;
                 }
             };
@@ -1224,12 +1341,22 @@ impl Capture {
                         tick,
                         callsite,
                         text: None,
+                        text_status: TextStatus::Available,
                         value: None,
                         color: None,
                         callstack: 0,
                     } => {
                         let t = self.stamp(lane, info.ticks_to_ns(tick));
-                        self.begin(lane, t, callsite, None, None, None, CallstackId::NONE);
+                        self.begin(
+                            lane,
+                            t,
+                            callsite,
+                            None,
+                            None,
+                            None,
+                            CallstackId::NONE,
+                            TextStatus::Available,
+                        );
                         continue;
                     }
                     Record::ZoneEnd { tick, unterminated } if self.lanes[lane].open > 0 => {
@@ -1267,6 +1394,7 @@ impl Capture {
                 tick,
                 callsite,
                 text,
+                text_status,
                 value,
                 color,
                 callstack,
@@ -1274,14 +1402,15 @@ impl Capture {
                 if let Some(lane) = lane {
                     let t = self.stamp(lane, info.ticks_to_ns(tick));
                     let stack = CallstackId(callstack);
-                    self.begin(lane, t, callsite, text, value, color, stack);
+                    self.begin(lane, t, callsite, text, value, color, stack, text_status);
                 }
             }
             Record::ZoneEnd { tick, unterminated } => {
                 if let Some(lane) = lane {
                     let t = self.stamp(lane, info.ticks_to_ns(tick));
                     if self.lanes[lane].open == 0 {
-                        self.integrity.unmatched_ends += 1;
+                        self.integrity.unmatched_ends =
+                            self.integrity.unmatched_ends.saturating_add(1);
                     } else {
                         self.close_top(lane, t, unterminated);
                     }
@@ -1290,8 +1419,10 @@ impl Capture {
             Record::ZoneText { text } => {
                 if let Some(lane) = lane
                     && let Some(depth) = self.lanes[lane].open.checked_sub(1)
+                    && self.lane_mut(lane).append_text(depth, text).is_err()
                 {
-                    self.lane_mut(lane).append_text(depth, text);
+                    self.integrity.text_storage_losses =
+                        self.integrity.text_storage_losses.saturating_add(1);
                 }
             }
             Record::ZoneValue { value } => {
@@ -1347,13 +1478,28 @@ impl Capture {
                 level,
                 color,
                 text,
+                text_status,
                 callsite,
                 callstack,
             } => {
                 if let Some(lane) = lane {
                     let t = self.stamp(lane, info.ticks_to_ns(tick));
                     let l = self.lanes[lane].get_mut();
-                    let span = l.push_text(text);
+                    let span = if text_status == TextStatus::Unavailable {
+                        self.integrity.text_storage_losses =
+                            self.integrity.text_storage_losses.saturating_add(1);
+                        lane::TextSpan::MISSING
+                    } else {
+                        match l.push_message_text(text) {
+                            Ok(span) => span,
+                            Err(_) => {
+                                self.integrity.text_storage_losses =
+                                    self.integrity.text_storage_losses.saturating_add(1);
+                                lane::TextSpan::MISSING
+                            }
+                        }
+                    };
+                    l.prepare_message_append();
                     l.messages.push(MessageEvent {
                         time_ns: t,
                         location: callsite,
@@ -1363,6 +1509,7 @@ impl Capture {
                         callstack: CallstackId(u32::try_from(callstack).unwrap_or(0)),
                         text: span,
                     });
+                    l.touch_messages();
                 }
             }
             Record::Annotation {
@@ -1390,14 +1537,17 @@ impl Capture {
                     // числа уже известных колсайтов.
                     if index >= MAX_CALLSITE_INDEX || index >= self.locations.len() + CALLSITE_SLACK
                     {
-                        self.integrity.malformed_records += 1;
+                        self.integrity.malformed_records =
+                            self.integrity.malformed_records.saturating_add(1);
                         return;
                     }
                     let locations = Arc::make_mut(&mut self.locations);
                     locations.resize(index + 1, Location::new("?", "", 0, ""));
                     locations[index] = location;
-                } else if self.locations[index].name == "?" {
+                    self.touch_locations(false);
+                } else if self.locations[index].name == "?" && self.locations[index] != location {
                     Arc::make_mut(&mut self.locations)[index] = location;
+                    self.touch_locations(true);
                 }
             }
             Record::DefThread {
@@ -1414,18 +1564,24 @@ impl Capture {
                     l.os_tid = os_tid;
                     if rename {
                         l.name = Arc::from(name);
+                        l.touch_name();
+                        self.touch_thread_names();
                     }
                 }
             }
             Record::ThreadRename { stream_id, name } => {
                 let lane = self.lane_index(stream_id, name);
                 if !name.is_empty() && self.lanes[lane].name.as_ref() != name {
-                    self.lane_mut(lane).name = Arc::from(name);
+                    let l = self.lane_mut(lane);
+                    l.name = Arc::from(name);
+                    l.touch_name();
+                    self.touch_thread_names();
                 }
             }
             Record::DefPlot { id, def } => {
                 self.plot_defs.insert(id.raw(), def);
             }
+            Record::CaptureIntegrity { totals } => self.integrity.merge_saved(totals),
             Record::AppInfo { text } => {
                 if !self.app_info.iter().any(|t| t == text) {
                     Arc::make_mut(&mut self.app_info).push(text.to_owned());
@@ -1589,6 +1745,30 @@ impl Capture {
         }
     }
 
+    /// Точный ключ применённого CONTROL-состояния и доступных настроек записи.
+    /// Дубликаты по wire bits не меняют ключ; независимые ветви требуют source id.
+    #[must_use]
+    pub fn control_revision(&self) -> (u64, u64) {
+        self.control.revision()
+    }
+
+    /// Ключ имён потоков, кроме игнорируемого UI-потока; O(1), без обхода дорожек.
+    /// Вычитание modulo сохраняет quiet при изменении только исключённого имени.
+    pub(crate) fn thread_names_revision_except(&self, ignore: u32) -> (u64, u64) {
+        let ignored = self.lane(ignore).map_or(0, |l| l.name_changes);
+        (
+            self.thread_names_revision.0,
+            self.thread_names_revision.1.wrapping_sub(ignored),
+        )
+    }
+    fn touch_thread_names(&mut self) {
+        if let Some(next) = self.thread_names_revision.1.checked_add(1) {
+            self.thread_names_revision.1 = next;
+        } else {
+            self.thread_names_revision = metadata::new_revision();
+        }
+    }
+
     fn lane_index(&mut self, thread_id: u32, name: &str) -> usize {
         if let Some(&index) = self.lane_of.get(&thread_id) {
             return index;
@@ -1599,6 +1779,7 @@ impl Capture {
             Arc::from(name)
         };
         self.lanes.push(CowCell::Own(Lane::new(thread_id, name)));
+        self.touch_thread_names();
         let index = self.lanes.len() - 1;
         self.lane_of.insert(thread_id, index);
         self.lane_born.insert(thread_id, self.end_ns);
@@ -1665,6 +1846,7 @@ impl Capture {
         value: Option<ZoneValue>,
         color: Option<u32>,
         callstack: CallstackId,
+        text_status: TextStatus,
     ) {
         let l = self.lanes[lane].get_mut();
         let depth = l.open;
@@ -1683,10 +1865,35 @@ impl Capture {
         let node = self.tree.child(parent, location, depth);
         l.depths[depth].push(zone);
         l.nodes[depth].push(node);
-        if text.is_some() || value.is_some() || color.is_some() || callstack != CallstackId::NONE {
-            let span = text.map(|t| l.push_text(t));
+        if text.is_some()
+            || value.is_some()
+            || color.is_some()
+            || callstack != CallstackId::NONE
+            || text_status != TextStatus::Available
+        {
+            let mut stored_status = text_status;
+            let span = if text_status == TextStatus::Unavailable {
+                self.integrity.text_storage_losses =
+                    self.integrity.text_storage_losses.saturating_add(1);
+                Some(lane::TextSpan::MISSING)
+            } else {
+                if text_status == TextStatus::Incomplete {
+                    self.integrity.text_storage_losses =
+                        self.integrity.text_storage_losses.saturating_add(1);
+                }
+                text.map(|t| match l.push_text(t) {
+                    Ok(span) => span,
+                    Err(_) => {
+                        self.integrity.text_storage_losses =
+                            self.integrity.text_storage_losses.saturating_add(1);
+                        stored_status = TextStatus::Unavailable;
+                        lane::TextSpan::MISSING
+                    }
+                })
+            };
             if let Some(extra) = l.extra_mut(depth) {
                 extra.text = span;
+                extra.text_status = stored_status;
                 extra.value = value;
                 extra.color = color;
                 extra.callstack = callstack;
@@ -1726,7 +1933,7 @@ impl Capture {
         zone.end_ns = t.max(zone.start_ns);
         if orphan {
             zone.mark_orphan();
-            self.integrity.orphan_zones += 1;
+            self.integrity.orphan_zones = self.integrity.orphan_zones.saturating_add(1);
         }
         let zone = *zone;
         let duration = zone.end_ns - zone.start_ns;
@@ -1851,16 +2058,19 @@ impl Capture {
             let messages = lane.messages.view();
             let k = messages.partition_point(|m| m.time_ns < cut_ns);
             if k > 0 {
-                lane.dead_text += messages
+                lane.dead_message_text += messages
                     .slice(0..k)
                     .iter()
                     .map(|m| m.text.len as usize)
                     .sum::<usize>();
                 lane.messages.drain_front(k);
+                lane.advance_message_base(k);
+                lane.touch_messages();
             }
             lane.zone_count -= removed_lane;
             removed_total += removed_lane;
-            lane.maybe_compact_text();
+            // При отказе уплотнения исходные данные сохраняются; это не потеря текста.
+            let _ = lane.maybe_compact_text();
         }
         self.zone_count -= removed_total;
         // Завершившиеся и опустевшие потоки больше не показываем.
@@ -2049,6 +2259,8 @@ impl Capture {
     pub fn clear(&mut self) {
         let info = self.info.take();
         let locations = std::mem::take(&mut self.locations);
+        let locations_revision = self.locations_revision;
+        let last_location_replacement = self.last_location_replacement;
         let plot_defs = std::mem::take(&mut self.plot_defs);
         let app_info = std::mem::take(&mut self.app_info);
         let mut control = std::mem::take(&mut self.control);
@@ -2063,6 +2275,8 @@ impl Capture {
         self.control = control;
         self.info = info;
         self.locations = locations;
+        self.locations_revision = locations_revision;
+        self.last_location_replacement = last_location_replacement;
         self.plot_defs = plot_defs;
         self.app_info = app_info;
         self.generation = generation + 1;

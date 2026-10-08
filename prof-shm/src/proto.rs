@@ -137,6 +137,31 @@ pub fn blocks(mut payload: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
+/// Проверяемый разбор DATA: целые префиксные блоки сохраняются; битый
+/// хвост выдаётся один раз как Err с числом оставшихся байт.
+pub fn checked_blocks(mut payload: &[u8]) -> impl Iterator<Item = Result<&[u8], usize>> {
+    std::iter::from_fn(move || {
+        if payload.is_empty() {
+            return None;
+        }
+        let remaining = payload.len();
+        let parsed = payload.split_at_checked(4).and_then(|(head, rest)| {
+            let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            rest.split_at_checked(len)
+        });
+        match parsed {
+            Some((block, rest)) => {
+                payload = rest;
+                Some(Ok(block))
+            }
+            None => {
+                payload = &[];
+                Some(Err(remaining))
+            }
+        }
+    })
+}
+
 /// Причина [`BYE`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ByeReason {
