@@ -254,6 +254,65 @@ the allocator-frame skip cannot succeed in the bench (the process global
 allocator is `System`, not the wrapper): it is retried a few times, then
 stacks keep the hook frames; the capture cost is the same.
 
+## End-to-end cost with a live history
+
+The figures above are **the hook only** — what the allocating thread pays
+(25–35 ns per recorded pair, 115–140 ns more with a 12-frame stack). They
+are not the cost of keeping a live history. Every event is also
+transcoded by the collector (≈ 10–15 ns, a different thread, up to
+80–95 M events/s per ring) and then *ingested* by the thread that owns the
+history (`LiveCollector`, thread `prof-ingest`): matching a free to its
+allocation in the live set, the address index, the series of the pools,
+the per-zone totals, the event store (≈ 116 bytes of history per event).
+That is the dominant cost and it grows with the live set.
+
+Measured (release, i7-11700, `prof-core/tests/mem_ingest_perf.rs`, 4
+producer threads, 7.8 M events with zones, ≈ 200 000 live blocks with
+random lifetimes and address reuse, 512 call-stack ids; the machine was
+shared, so the best of 9–15 runs is quoted):
+
+| Stage | Cost per event | Throughput |
+|---|---|---|
+| hook (`alloc_recorded`, no stack / depth 12) | ≈ 15–18 / 115–140 ns | the allocating thread |
+| collector transcode | ≈ 10–15 ns | other threads |
+| **ingest into the live history** (`CollectorStats::ingest_ns`) | **≈ 410–430 ns** (median 430–480) | **≈ 2.1–2.4 M events/s on one core** |
+
+On the real VectRE workload (every allocation, 16-frame stacks, hundreds
+of thousands of live blocks, millions of distinct stacks) ingest was
+≈ 2 µs per event: a program that allocates faster than ≈ 0.5–2 million
+blocks per second cannot be ingested live with *every* allocation
+recorded. The first stall shows up as `CollectorStats::backlog_thinned_events`
+(memory records are thinned to keep the zones, see `prof-core` SPEC §4.3),
+then `backlog_dropped_blocks`, and in the panel as the "history gap" /
+"recording incomplete" warnings. Options, in order of effect:
+
+* **byte sampling** (`Config::sample_bytes`, e.g. 64 KiB): only a fraction of
+  the events recorded; live bytes agree with the exact accounting (77.2 vs
+  75.3 MiB in the VectRE run) at about +16 % pool CPU instead of +500 %;
+* a shorter stack depth (`callstack_depth`) — fewer distinct stacks;
+* write to a file (`Profiler::record_to_file`) instead of keeping a live
+  history: the sink only compresses (443 MB of lz4 for 28.7 M allocations,
+  no losses), the ingest cost is paid when the file is loaded;
+* the cap on memory events kept in the history (`Capture::set_mem_max_events`,
+  default 6 000 000) bounds RAM (≈ 116 bytes per event) but not the CPU of
+  ingesting them.
+
+## Stack table size
+
+The process stack table (`prof-stack`) holds 262 144 stacks by default and
+its arena of addresses grows in 8 MiB segments up to 2^26 addresses
+(512 MiB). Stacks that do not fit are recorded without a stack and
+counted in `AllocStats::stacks_dropped`; the egui-prof memory view shows a
+warning when it is non-zero. To change the limits, before the first
+allocation with stacks (start of `main`):
+
+```rust
+prof_alloc::configure_stacks(prof_alloc::StackTableConfig {
+    max_stacks: 1 << 20,        // at most 2^20 (the wire limit)
+    max_frames: 1 << 27,        // addresses, grown on demand
+}).expect("before the first stack");
+```
+
 ## Example
 
 ```text

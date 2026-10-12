@@ -60,12 +60,18 @@ use crate::atomics::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::sys;
 use crate::zeroed::Zeroed;
 
-/// Слотов ключей (степень двойки): не больше половины заполняется.
-const SLOTS: usize = 1 << 18;
-/// Стеков не больше (id — `1..=MAX_STACKS`).
-pub const MAX_STACKS: u32 = (SLOTS / 2) as u32;
-/// Адресов в арене не больше (16 МиБ).
-const ARENA_FRAMES: usize = 1 << 21;
+/// Предел числа стеков таблицы (id — `1..=MAX_STACKS`): проводной предел
+/// `DefCallstack` (PROTOCOL §3.5, `prof_core::mem::MAX_CALLSTACK_ID`).
+pub const MAX_STACKS: u32 = 1 << 20;
+/// Стеков по умолчанию ([`StackTableConfig::max_stacks`]).
+pub const DEFAULT_MAX_STACKS: u32 = 1 << 18;
+/// Адресов в арене по умолчанию ([`StackTableConfig::max_frames`]):
+/// 512 МиБ — предел роста; страницы появляются по мере заполнения.
+pub const DEFAULT_MAX_FRAMES: u64 = 1 << 26;
+/// Предел `max_frames` (массив кусков — по 8 Б на 1 Mi адресов).
+const MAX_FRAMES_LIMIT: u64 = 1 << 32;
+/// Адресов в куске арены (степень двойки, 8 МиБ): арена растёт кусками.
+const SEGMENT_FRAMES: usize = 1 << 20;
 /// Кадров в одном стеке не больше (запись id хранит длину в 8 битах).
 pub const MAX_STACK_FRAMES: usize = 255;
 /// Запись id: стек не поместился (арена полна) — пропускается.
@@ -85,7 +91,7 @@ pub struct StackTable {
     /// По id: поколение загрузчика при заведении (пишется до публикации
     /// записи, читается после неё).
     gens: Zeroed<AtomicU64>,
-    frames: Zeroed<AtomicU64>,
+    frames: Arena,
     next_id: AtomicU32,
     next_frame: AtomicU64,
     /// Id или арена кончились: новые стеки не заводятся, слоты не
@@ -140,6 +146,153 @@ fn hash(frames: &[u64]) -> u64 {
     (h ^ (h >> 32)) | 1
 }
 
+/// Арена адресов: растёт кусками по [`SEGMENT_FRAMES`] (меньше — у
+/// малых тестовых таблиц), каждый выделяется обнулённым у ОС при первом
+/// обращении. Читатели и писатели уже выделенных кусков не ждут никого
+/// (`OnceLock::get` — загрузка `Acquire`); выделение куска — раз на 8 МиБ
+/// адресов (≈ 100 тыс. стеков), конкурент того же куска ждёт его
+/// выделения (микросекунды). Стек целиком лежит в одном куске.
+struct Arena {
+    segments: Box<[Segment]>,
+    /// log2 длины куска.
+    shift: u32,
+    capacity: u64,
+    /// Выделенных кусков (для `stats()` без прохода по массиву).
+    allocated: AtomicU64,
+}
+
+/// Кусок арены. Под loom — выделенный сразу (модель не знает `OnceLock`).
+#[cfg(not(loom))]
+type Segment = OnceLock<Zeroed<AtomicU64>>;
+#[cfg(loom)]
+type Segment = Zeroed<AtomicU64>;
+
+impl Arena {
+    /// Арена на `frames` адресов.
+    fn new(frames: usize) -> Self {
+        let seg_len = frames.next_power_of_two().clamp(1, SEGMENT_FRAMES);
+        let count = frames.div_ceil(seg_len).max(1);
+        Self {
+            #[cfg(not(loom))]
+            segments: (0..count).map(|_| OnceLock::new()).collect(),
+            #[cfg(loom)]
+            segments: (0..count).map(|_| atomics64(seg_len)).collect(),
+            shift: seg_len.trailing_zeros(),
+            capacity: frames as u64,
+            allocated: AtomicU64::new(0),
+        }
+    }
+
+    const fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    /// Длина куска.
+    const fn seg_len(&self) -> u64 {
+        1 << self.shift
+    }
+
+    /// Лежат ли адреса `off..off + n` в одном куске.
+    const fn fits(&self, off: u64, n: u64) -> bool {
+        (off & (self.seg_len() - 1)) + n <= self.seg_len()
+    }
+
+    /// Выделить кусок с адресами `off..` (`fits`), если его ещё нет.
+    fn ensure(&self, off: u64) {
+        #[cfg(not(loom))]
+        if let Some(seg) = self.segments.get((off >> self.shift) as usize) {
+            let len = usize::try_from(self.seg_len()).unwrap_or(usize::MAX);
+            seg.get_or_init(|| {
+                self.allocated.fetch_add(1, Ordering::Relaxed);
+                atomics64(len)
+            });
+        }
+        #[cfg(loom)]
+        let _ = off;
+    }
+
+    /// Кусков выделено.
+    #[cfg(not(loom))]
+    fn allocated(&self) -> usize {
+        usize::try_from(self.allocated.load(Ordering::Relaxed)).unwrap_or(usize::MAX)
+    }
+
+    #[cfg(loom)]
+    fn allocated(&self) -> usize {
+        self.segments.len()
+    }
+
+    fn cell(&self, off: u64) -> Option<&AtomicU64> {
+        let seg = self.segments.get((off >> self.shift) as usize)?;
+        #[cfg(not(loom))]
+        let seg = seg.get()?;
+        seg.get((off & (self.seg_len() - 1)) as usize)
+    }
+
+    /// Записать адрес (после `ensure` для его куска).
+    fn store(&self, off: u64, v: u64) {
+        if let Some(c) = self.cell(off) {
+            c.store(v, Ordering::Relaxed);
+        }
+    }
+
+    /// Прочитать адрес (кусок выделен записью — запись опубликована
+    /// `Release`, читатель видит её по `Acquire`).
+    fn load(&self, off: u64) -> u64 {
+        self.cell(off).map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+}
+
+/// Размеры таблицы стеков процесса ([`configure`]).
+///
+/// Таблица резервирует память у ОС обнулённой: страницы появляются по
+/// мере заполнения, поэтому большой предел стоит адресного пространства,
+/// а не оперативной памяти.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StackTableConfig {
+    /// Не больше стеков (1 ..= [`MAX_STACKS`]): таблица ключей —
+    /// `2 × max_stacks` слотов, ≈ 40 байт на стек вперёд.
+    pub max_stacks: u32,
+    /// Не больше адресов в арене (предел роста): арена выделяется кусками
+    /// по 1 Mi адресов (8 МиБ) по мере заполнения, по 8 байт на адрес.
+    pub max_frames: u64,
+}
+
+impl StackTableConfig {
+    /// Размеры по умолчанию: [`DEFAULT_MAX_STACKS`] стеков и
+    /// [`DEFAULT_MAX_FRAMES`] адресов.
+    pub const DEFAULT: Self = Self {
+        max_stacks: DEFAULT_MAX_STACKS,
+        max_frames: DEFAULT_MAX_FRAMES,
+    };
+
+    /// Приведённые к допустимым значения.
+    fn clamped(self) -> Self {
+        Self {
+            max_stacks: self.max_stacks.clamp(1, MAX_STACKS),
+            max_frames: self.max_frames.clamp(1, MAX_FRAMES_LIMIT),
+        }
+    }
+}
+
+impl Default for StackTableConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Таблица уже заведена: размеры менять поздно ([`configure`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AlreadyCreated;
+
+impl std::fmt::Display for AlreadyCreated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("таблица стеков процесса уже заведена")
+    }
+}
+
+impl std::error::Error for AlreadyCreated {}
+
 impl StackTable {
     /// Пустая таблица на `slots` ключей (степень двойки), `stacks`
     /// стеков и `frames` адресов.
@@ -150,7 +303,7 @@ impl StackTable {
             ids: atomics32(slots),
             entries: atomics64(stacks + 1),
             gens: atomics64(stacks + 1),
-            frames: atomics64(frames),
+            frames: Arena::new(frames),
             next_id: AtomicU32::new(0),
             next_frame: AtomicU64::new(0),
             full: AtomicBool::new(false),
@@ -159,10 +312,25 @@ impl StackTable {
         }
     }
 
+    /// Таблица заданных размеров.
+    pub(crate) fn with_config(config: StackTableConfig) -> Self {
+        let config = config.clamped();
+        let slots = (config.max_stacks as usize * 2).next_power_of_two();
+        Self::new(
+            slots,
+            config.max_stacks as usize,
+            usize::try_from(config.max_frames).unwrap_or(usize::MAX),
+        )
+    }
+
     /// Id стека `frames` (завести, если нового). 0 — без стека (пусто,
     /// длиннее [`MAX_STACK_FRAMES`], таблица полна, стек публикуется другим
-    /// потоком прямо сейчас). Без выделений и блокировок — годится для
-    /// хука `GlobalAlloc`; `O(1)` в среднем и после переполнения таблицы.
+    /// потоком прямо сейчас). Найти заведённый стек — без выделений и
+    /// блокировок; завести новый — тоже, кроме первого стека в новом куске
+    /// арены (раз на 8 МиБ адресов): тот выделяет кусок у `System`
+    /// (не у аллокатора программы — для хука `GlobalAlloc` безопасно), и
+    /// поток, которому нужен тот же кусок, ждёт конца выделения
+    /// (`OnceLock`). `O(1)` в среднем и после переполнения таблицы.
     #[inline]
     #[must_use]
     pub fn intern(&self, frames: &[u64]) -> u32 {
@@ -221,8 +389,7 @@ impl StackTable {
             return 0;
         };
         let n = frames.len() as u64;
-        let off = self.next_frame.fetch_add(n, Ordering::Relaxed);
-        if off + n > self.frames.len() as u64 {
+        let Some(off) = self.reserve(n) else {
             // Арена полна (счётчик без отката — места больше не будет):
             // запись помечена пропущенной — читатель журнала не встанет на
             // ней; новые стеки слотов не захватывают.
@@ -231,9 +398,12 @@ impl StackTable {
             self.ids[slot].store(FULL, Ordering::Release);
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return 0;
-        }
+        };
+        // Кусок арены с этим местом — выделить, если ещё нет (раз на
+        // кусок; остальное — без выделений и ожиданий).
+        self.frames.ensure(off);
         for (k, &f) in frames.iter().enumerate() {
-            self.frames[off as usize + k].store(f, Ordering::Relaxed);
+            self.frames.store(off + k as u64, f);
         }
         // Поколение загрузчика — модули адресов на момент захвата (до
         // публикации записи: журнал читает его после `Acquire` записи).
@@ -251,6 +421,21 @@ impl StackTable {
         id
     }
 
+    /// Место под `n` адресов в арене: стек целиком лежит в одном куске
+    /// (запись, пересекающая границу, бросается — остаток куска тратится,
+    /// не больше 255 адресов). `None` — арена кончилась.
+    fn reserve(&self, n: u64) -> Option<u64> {
+        loop {
+            let off = self.next_frame.fetch_add(n, Ordering::Relaxed);
+            if off.saturating_add(n) > self.frames.capacity() {
+                return None;
+            }
+            if self.frames.fits(off, n) {
+                return Some(off);
+            }
+        }
+    }
+
     /// Совпадают ли адреса опубликованного стека `id` с `frames`.
     fn same(&self, id: u32, frames: &[u64]) -> bool {
         let Some(e) = self.entry(id) else {
@@ -261,7 +446,7 @@ impl StackTable {
             && frames
                 .iter()
                 .enumerate()
-                .all(|(k, &f)| self.frames[(off as usize) + k].load(Ordering::Relaxed) == f)
+                .all(|(k, &f)| self.frames.load(off + k as u64) == f)
     }
 
     /// Запись id: `None` — не опубликована или пропущена.
@@ -289,7 +474,7 @@ impl StackTable {
             return false;
         };
         let (off, n) = (e >> 8, e & 0xFF);
-        out.extend((0..n).map(|k| self.frames[(off + k) as usize].load(Ordering::Relaxed)));
+        out.extend((0..n).map(|k| self.frames.load(off + k)));
         true
     }
 
@@ -312,7 +497,26 @@ impl StackTable {
     pub fn frames_used(&self) -> u64 {
         self.next_frame
             .load(Ordering::Relaxed)
-            .min(self.frames.len() as u64)
+            .min(self.frames.capacity())
+    }
+
+    /// Предел числа стеков таблицы.
+    #[must_use]
+    pub fn max_stacks(&self) -> u32 {
+        u32::try_from(self.entries.len() - 1).unwrap_or(u32::MAX)
+    }
+
+    /// Предел адресов арены.
+    #[must_use]
+    pub fn max_frames(&self) -> u64 {
+        self.frames.capacity()
+    }
+
+    /// Кусков арены, под которые память уже выделена (арена растёт по
+    /// мере заполнения, [`StackTableConfig::max_frames`]).
+    #[must_use]
+    pub fn arena_segments(&self) -> usize {
+        self.frames.allocated()
     }
 
     /// Стеков не записано (таблица или арена полна).
@@ -390,14 +594,70 @@ impl StackTable {
 
 static TABLE: OnceLock<StackTable> = OnceLock::new();
 
-/// Таблица стеков процесса; первый вызов заводит её (≈ 21 МиБ
-/// виртуальной памяти у ОС, мимо аллокатора программы: ключи, id, записи,
-/// поколения и арена адресов — обнулёнными, физические страницы
-/// появляются по мере роста, заведение не пишет в них). Первый вызов
-/// выделяет память (`System`) — звать вне хука аллокатора; в учёт памяти
-/// программы таблица не попадает.
+/// Размеры до заведения таблицы: `Frozen` — таблица читает их сейчас или
+/// уже заведена.
+enum Sizes {
+    Open(StackTableConfig),
+    Frozen,
+}
+
+static SIZES: Mutex<Sizes> = Mutex::new(Sizes::Open(StackTableConfig::DEFAULT));
+
+/// Задать размеры таблицы стеков процесса — **до** первого [`table`]
+/// (приложение: в начале `main`, до включения стеков в `prof-alloc` /
+/// `prof-core`). Можно звать несколько раз — действует последний вызов.
+/// Значения приводятся к допустимым (`max_stacks` ≤ [`MAX_STACKS`]).
+/// Возвращает действующие размеры.
+///
+/// # Errors
+///
+/// Таблица уже заведена — размеры не меняются ([`AlreadyCreated`]).
+pub fn configure(config: StackTableConfig) -> Result<StackTableConfig, AlreadyCreated> {
+    let config = config.clamped();
+    let mut sizes = SIZES.lock().unwrap_or_else(PoisonError::into_inner);
+    match &mut *sizes {
+        Sizes::Open(current) => {
+            *current = config;
+            Ok(config)
+        }
+        Sizes::Frozen => Err(AlreadyCreated),
+    }
+}
+
+/// Размеры, с которыми заведена таблица (или будет заведена).
+#[must_use]
+pub fn config() -> StackTableConfig {
+    match TABLE.get() {
+        Some(t) => StackTableConfig {
+            max_stacks: t.max_stacks(),
+            max_frames: t.max_frames(),
+        },
+        None => match &*SIZES.lock().unwrap_or_else(PoisonError::into_inner) {
+            Sizes::Open(c) => *c,
+            Sizes::Frozen => StackTableConfig::DEFAULT,
+        },
+    }
+}
+
+/// Таблица стеков процесса; первый вызов заводит её с размерами
+/// [`configure`] (по умолчанию ≈ 10 МиБ адресного пространства у ОС под
+/// ключи, id и записи; арена адресов растёт кусками по 8 МиБ до
+/// [`StackTableConfig::max_frames`]; мимо аллокатора программы,
+/// обнулённой: физические страницы появляются по мере роста, заведение не
+/// пишет в них). Первый вызов выделяет память (`System`) — звать вне хука
+/// аллокатора; в учёт памяти программы таблица не попадает. Рост арены —
+/// выделение куска у `System` внутри `intern` (раз на 8 МиБ адресов).
 pub fn table() -> &'static StackTable {
-    TABLE.get_or_init(|| StackTable::new(SLOTS, MAX_STACKS as usize, ARENA_FRAMES))
+    TABLE.get_or_init(|| {
+        let config = {
+            let mut sizes = SIZES.lock().unwrap_or_else(PoisonError::into_inner);
+            match std::mem::replace(&mut *sizes, Sizes::Frozen) {
+                Sizes::Open(c) => c,
+                Sizes::Frozen => StackTableConfig::DEFAULT,
+            }
+        };
+        StackTable::with_config(config)
+    })
 }
 
 /// Таблица, если уже заведена ([`table`]). Без выделений.
@@ -673,7 +933,7 @@ mod tests {
     /// Переполнение (id кончились): новые стеки не захватывают слоты —
     /// проба кончается на первом пустом, `intern` остаётся `O(1)`.
     /// Раньше каждый новый стек после переполнения захватывал слот: через
-    /// `SLOTS` попыток таблица забита, и каждый `intern` проходил её всю.
+    /// число слотов попыток таблица забита, и каждый `intern` проходил её всю.
     #[test]
     fn overflowed_table_does_not_fill_its_slots() {
         let t = StackTable::new(1024, 16, 1 << 16);
@@ -707,13 +967,14 @@ mod tests {
     /// забитой таблице).
     #[test]
     fn overflowed_full_size_table_interns_in_constant_time() {
-        let t = StackTable::new(SLOTS, MAX_STACKS as usize, ARENA_FRAMES);
-        for k in 0..u64::from(MAX_STACKS) {
+        let t = StackTable::with_config(StackTableConfig::DEFAULT);
+        let slots = t.keys.len() as u64;
+        for k in 0..u64::from(DEFAULT_MAX_STACKS) {
             assert_ne!(t.intern(&[k + 1, 3]), 0);
         }
         let mut worst = 0;
         let started = Instant::now();
-        let n = 2 * SLOTS as u64;
+        let n = 2 * slots;
         for k in 0..n {
             let (id, probes) = t.intern_probed(&[k + (1 << 40), 5]);
             assert_eq!(id, 0);
@@ -725,6 +986,94 @@ mod tests {
         // вся таблица (2^18).
         assert!(worst < 1024, "самая длинная проба: {worst}");
         eprintln!("intern после переполнения: {per:?}, проба ≤ {worst}");
+    }
+
+    /// Стек из `depth` адресов, различимый по `k`.
+    fn stack_of(k: u64, depth: u64) -> Vec<u64> {
+        (0..depth).map(|i| (k << 16) | (i + 1)).collect()
+    }
+
+    /// Арена растёт кусками: за прежний предел (2^21 адресов) и дальше, без
+    /// потерь; каждый стек читается целиком, в том числе лежащие у границ
+    /// кусков (стек не рвётся между кусками).
+    #[test]
+    fn arena_grows_past_the_old_limit_without_tearing_stacks() {
+        let frames = 5 * SEGMENT_FRAMES;
+        let t = StackTable::new(1 << 16, 1 << 15, frames);
+        assert_eq!(t.arena_segments(), 0, "память — по мере роста");
+        let mut ids = Vec::new();
+        let mut k = 0u64;
+        // 2^21 + запас адресов стеками по 200..255 адресов.
+        while t.frames_used() < (1 << 21) + (1 << 19) {
+            let depth = 200 + k % 56;
+            let id = t.intern(&stack_of(k, depth));
+            assert_ne!(id, 0, "стек {k}");
+            ids.push((id, k, depth));
+            k += 1;
+        }
+        assert_eq!(t.dropped(), 0);
+        assert!(!t.is_full());
+        assert!(t.arena_segments() >= 3, "{}", t.arena_segments());
+        let mut buf = Vec::new();
+        for &(id, k, depth) in &ids {
+            assert!(t.read(id, &mut buf));
+            assert_eq!(buf, stack_of(k, depth), "стек {k} цел");
+            assert_eq!(t.intern(&stack_of(k, depth)), id, "повтор — тот же id");
+        }
+    }
+
+    /// Предел арены ([`StackTableConfig::max_frames`]) держится: за ним
+    /// стеки без id, счёт `dropped`, журнал не встаёт.
+    #[test]
+    fn configured_arena_limit_is_enforced() {
+        let t = StackTable::with_config(StackTableConfig {
+            max_stacks: 1 << 12,
+            max_frames: 1 << 12,
+        });
+        let mut ok = 0;
+        for k in 0..100u64 {
+            if t.intern(&stack_of(k, 100)) != 0 {
+                ok += 1;
+            }
+        }
+        assert!((1..=41).contains(&ok), "поместилось {ok}");
+        assert!(t.is_full());
+        assert!(t.dropped() > 0);
+        assert!(t.frames_used() <= t.max_frames());
+        let mut seen = 0;
+        t.scan(0, |_| false, |_, _, _| seen += 1);
+        assert_eq!(seen, ok, "журнал отдаёт заведённые");
+    }
+
+    /// Рост арены при гонке потоков: каждый стек читается целиком тем id,
+    /// что вернул `intern`.
+    #[test]
+    fn concurrent_growth_keeps_every_stack_whole() {
+        use std::sync::Arc;
+        let t = Arc::new(StackTable::new(1 << 17, 1 << 16, 4 * SEGMENT_FRAMES));
+        let workers: Vec<_> = (0..8u64)
+            .map(|w| {
+                let t = Arc::clone(&t);
+                std::thread::spawn(move || {
+                    (0..1500u64)
+                        .map(|i| {
+                            let k = w * 10_000 + i;
+                            (t.intern(&stack_of(k, 255)), k)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut buf = Vec::new();
+        for w in workers {
+            for (id, k) in w.join().unwrap() {
+                assert_ne!(id, 0, "стек {k}");
+                assert!(t.read(id, &mut buf));
+                assert_eq!(buf, stack_of(k, 255));
+            }
+        }
+        assert!(t.frames_used() > 2 * SEGMENT_FRAMES as u64);
+        assert_eq!(t.dropped(), 0);
     }
 
     #[test]

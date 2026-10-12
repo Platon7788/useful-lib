@@ -15,6 +15,7 @@ pub use prof_core::mem::{
     CallstackId as StackId, Pool, PoolId, PoolScope, Quiet, is_recording, quiet, set_enabled,
 };
 pub use prof_core::pool;
+pub use prof_stack::{AlreadyCreated, StackTableConfig};
 
 /// Настройки [`ProfAlloc`] (`const` — для `static` глобального
 /// аллокатора).
@@ -105,7 +106,7 @@ impl<A> ProfAlloc<A> {
     }
 
     /// Задать глубину стека (0 — выключить стеки; предел 62). Первое
-    /// включение заводит таблицу стеков (≈ 20 МиБ виртуальной памяти,
+    /// включение заводит таблицу стеков (≈ 10 МиБ виртуальной памяти, арена адресов растёт кусками,
     /// страницы — по мере заполнения) и калибрует пропуск кадров при
     /// следующем записанном выделении.
     pub fn set_callstack_depth(&self, depth: u32) {
@@ -356,8 +357,13 @@ pub struct AllocStats {
     pub stacks: u32,
     /// Адресов в арене стеков.
     pub stack_frames: u64,
-    /// Стеков не записано (таблица или арена полна).
+    /// Стеков не записано (таблица или арена полна): такие выделения
+    /// записаны без стека. Предел — [`configure_stacks`].
     pub stacks_dropped: u64,
+    /// Предел числа стеков таблицы (0 — таблица не заведена).
+    pub max_stacks: u32,
+    /// Предел адресов арены стеков (0 — таблица не заведена).
+    pub max_stack_frames: u64,
     /// Калибровка: кадров аллокатора, пропускаемых в стеке (`None` — не
     /// калибровано).
     pub calibration_skip: Option<u32>,
@@ -373,6 +379,20 @@ pub struct AllocStats {
     pub module_changes: u64,
 }
 
+/// Задать размеры таблицы стеков процесса — **до** первого включения
+/// стеков (начало `main`, до `set_enabled(true)` / первого выделения при
+/// `callstack_depth > 0`). По умолчанию — [`StackTableConfig::DEFAULT`]
+/// (262 144 стека, арена адресов растёт кусками по 8 МиБ до 512 МиБ);
+/// память выделяется по мере заполнения. Тот же вызов, что
+/// [`prof_stack::configure`].
+///
+/// # Errors
+///
+/// Таблица уже заведена — размеры не меняются.
+pub fn configure_stacks(config: StackTableConfig) -> Result<StackTableConfig, AlreadyCreated> {
+    prof_stack::configure(config)
+}
+
 /// Счётчики `prof-alloc`.
 #[must_use]
 pub fn stats() -> AllocStats {
@@ -381,6 +401,8 @@ pub fn stats() -> AllocStats {
         stacks: s.stacks,
         stack_frames: s.frames,
         stacks_dropped: s.dropped,
+        max_stacks: s.max_stacks,
+        max_stack_frames: s.max_frames,
         calibration_skip: stacks::calibrated(),
         sample_table_full: mem::stats().sample_table_full,
         internal_table_full: mem::stats().internal_table_full,

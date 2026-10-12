@@ -23,6 +23,7 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::capture::{Capture, Retention};
+use crate::format::{BlockMeta, has_memory_records, strip_memory_records};
 use crate::gate::Sleep;
 use crate::profiler::{DataHook, Profiler};
 use crate::ring::Budget;
@@ -40,8 +41,15 @@ pub struct CollectorStats {
     pub discarded_bytes: u64,
     /// Потеряно событий производителями (кольца были полны).
     pub dropped_events: u64,
-    /// Блоков выброшено из переполненного бэклога (UI не успевал).
+    /// Блоков выброшено из переполненного бэклога (UI не успевал) — вместе
+    /// с зонами этих блоков: история видит разрыв (`Integrity::lost_blocks`).
+    /// Бэклог сначала прореживает память ([`CollectorStats::backlog_thinned_events`])
+    /// и блоки выбрасывает, только когда этого не хватило.
     pub backlog_dropped_blocks: u64,
+    /// Записей учёта памяти, убранных из блоков переполненного бэклога
+    /// (зоны и прочее в этих блоках сохранены; убранное видно в истории
+    /// как потеря: `Integrity::dropped_events`, «запись памяти неполная»).
+    pub backlog_thinned_events: u64,
     /// Опубликовано снимков ([`crate::LiveCapture`]).
     pub publishes: u64,
     /// Цена последнего снимка (клон истории), нс.
@@ -59,6 +67,7 @@ impl CollectorStats {
         self.discarded_bytes += other.discarded_bytes;
         self.dropped_events += other.dropped_events;
         self.backlog_dropped_blocks += other.backlog_dropped_blocks;
+        self.backlog_thinned_events += other.backlog_thinned_events;
         self.publishes += other.publishes;
         self.ingest_ns += other.ingest_ns;
         if other.last_publish_ns != 0 {
@@ -73,6 +82,11 @@ pub(crate) struct Backlog {
     pending: Snapshot,
     reserved: usize,
     dropped_blocks: u64,
+    /// Записей памяти, убранных прореживанием.
+    thinned_events: u64,
+    /// Первые столько блоков `pending` уже без записей памяти (повторный
+    /// просмотр при следующем переполнении не нужен).
+    thinned_prefix: usize,
     /// Обработчик «есть новые данные» ([`Collector::set_on_data`]).
     on_data: Option<DataHook>,
     /// Потребитель забрал всё (`update`) и ждёт события: следующий
@@ -94,6 +108,36 @@ impl std::fmt::Debug for Backlog {
 }
 
 impl Backlog {
+    /// Забыть накопленное (бюджет возвращает вызывающий).
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.thinned_prefix = 0;
+    }
+
+    /// Убрать записи памяти из накопленных блоков потоков: зоны остаются.
+    /// Освободившиеся байты возвращаются бюджету.
+    fn thin_pending(&mut self, budget: &Budget) {
+        let mut scratch = Vec::new();
+        for block in &mut self.pending.blocks[self.thinned_prefix..] {
+            if block.stream_id == 0 {
+                continue;
+            }
+            if let Some(n) = strip_memory_records(&block.bytes, &mut scratch) {
+                // Новый блок — свой буфер по его размеру; прежний большой
+                // буфер освобождается (бюджет считает байты блоков, а не
+                // ёмкость чужих буферов).
+                let thin = std::mem::take(&mut scratch);
+                let freed = block.bytes.len().saturating_sub(thin.len());
+                block.meta = BlockMeta::scan(&thin);
+                block.bytes = thin;
+                budget.release(freed);
+                self.reserved = self.reserved.saturating_sub(freed);
+                self.thinned_events += n;
+            }
+        }
+        self.thinned_prefix = self.pending.blocks.len();
+    }
+
     /// Слив пришёл в бэклог: если потребитель ждёт события и слив значим —
     /// снять ожидание и вернуть обработчик (звать вне блокировки).
     fn fire(&mut self, snapshot: &Snapshot) -> Option<DataHook> {
@@ -189,7 +233,9 @@ pub(crate) fn take_backlog(
         b.pending.clear();
         profiler.budget().release(b.reserved);
         b.reserved = 0;
+        b.thinned_prefix = 0;
         stats.backlog_dropped_blocks += std::mem::take(&mut b.dropped_blocks);
+        stats.backlog_thinned_events += std::mem::take(&mut b.thinned_events);
         // Всё забрано: следующий значимый слив — событие.
         b.armed = true;
     }
@@ -204,7 +250,7 @@ pub(crate) fn detach_backlog(profiler: &Profiler, sink: SinkId, backlog: &Mutex<
     let mut b = lock(backlog);
     profiler.budget().release(b.reserved);
     b.reserved = 0;
-    b.pending.clear();
+    b.clear_pending();
 }
 
 impl Sink for BacklogSink {
@@ -216,45 +262,84 @@ impl Sink for BacklogSink {
         }
         let bytes = snapshot.byte_len();
         let mut b = lock(&self.backlog);
-        if !self.budget.try_reserve(bytes) {
-            // Drop-oldest: выбрасываем накопленное, свежее важнее.
-            self.budget.release(b.reserved);
-            b.reserved = 0;
-            b.dropped_blocks += b.pending.blocks.len() as u64;
-            b.pending.clear();
-            if !self.budget.try_reserve(bytes) {
-                b.dropped_blocks += snapshot.blocks.len() as u64;
-                // Таблицы определений нужны и без блоков.
-                let mut tables = Snapshot::new();
-                tables.info = Arc::clone(&snapshot.info);
-                tables.locations = Arc::clone(&snapshot.locations);
-                tables.location_origins = Arc::clone(&snapshot.location_origins);
-                tables.location_origins_key = snapshot.location_origins_key.clone();
-                tables.plots = Arc::clone(&snapshot.plots);
-                tables.threads = Arc::clone(&snapshot.threads);
-                tables.dropped_events = snapshot.dropped_events;
-                b.pending.append_copy(&tables);
-                let hook = b.fire(snapshot);
-                drop(b);
-                // Потери — тоже событие: приём должен их увидеть.
-                if let Some(wake) = &self.wake {
-                    wake.notify();
-                }
-                if let Some(hook) = hook {
-                    hook();
-                }
-                return;
-            }
+        if self.budget.try_reserve(bytes) {
+            b.reserved += bytes;
+            b.pending.append_copy(snapshot);
+        } else {
+            self.overflow(&mut b, snapshot, bytes);
         }
-        b.reserved += bytes;
-        b.pending.append_copy(snapshot);
         let hook = b.fire(snapshot);
         drop(b);
+        // Потери — тоже событие: приём должен их увидеть.
         if let Some(wake) = &self.wake {
             wake.notify();
         }
         if let Some(hook) = hook {
             hook();
+        }
+    }
+}
+
+impl BacklogSink {
+    /// Слив `snapshot` (`bytes` байт) не помещается в бюджет (UI не
+    /// успевает). Политика (SPEC §4.3): записи памяти на порядки объёмнее
+    /// зон, поэтому сперва прореживаем их — убираем из накопленного, затем
+    /// из нового слива; блоки с зонами выбрасываем (drop-oldest, свежее
+    /// важнее), только если и так не помещается.
+    fn overflow(&self, b: &mut Backlog, snapshot: &Snapshot, bytes: usize) {
+        b.thin_pending(&self.budget);
+        if self.budget.try_reserve(bytes) {
+            b.reserved += bytes;
+            b.pending.append_copy(snapshot);
+            return;
+        }
+        // Копия без памяти — только если в сливе есть что убирать.
+        let thin = snapshot
+            .blocks
+            .iter()
+            .any(|blk| blk.stream_id != 0 && has_memory_records(&blk.bytes))
+            .then(|| {
+                let mut thin = Snapshot::new();
+                let removed = thin.append_copy_thin(snapshot);
+                (thin, removed)
+            })
+            .filter(|(_, removed)| *removed > 0);
+        if let Some((thin, removed)) = &thin {
+            let thin_bytes = thin.byte_len();
+            if self.budget.try_reserve(thin_bytes) {
+                b.thinned_events += removed;
+                b.reserved += thin_bytes;
+                b.pending.append_copy(thin);
+                return;
+            }
+        }
+        // Зоны тоже не помещаются: выбрасываем накопленное (его
+        // прореженные события в `dropped_blocks` уже учтены блоками).
+        self.budget.release(b.reserved);
+        b.reserved = 0;
+        b.dropped_blocks += b.pending.blocks.len() as u64;
+        b.clear_pending();
+        if self.budget.try_reserve(bytes) {
+            b.reserved += bytes;
+            b.pending.append_copy(snapshot);
+        } else if let Some((thin, removed)) = thin
+            && self.budget.try_reserve(thin.byte_len())
+        {
+            b.thinned_events += removed;
+            b.reserved += thin.byte_len();
+            b.pending.append_copy(&thin);
+        } else {
+            b.dropped_blocks += snapshot.blocks.len() as u64;
+            // Таблицы определений нужны и без блоков.
+            let mut tables = Snapshot::new();
+            tables.info = Arc::clone(&snapshot.info);
+            tables.locations = Arc::clone(&snapshot.locations);
+            tables.location_origins = Arc::clone(&snapshot.location_origins);
+            tables.location_origins_key = snapshot.location_origins_key.clone();
+            tables.plots = Arc::clone(&snapshot.plots);
+            tables.threads = Arc::clone(&snapshot.threads);
+            tables.dropped_events = snapshot.dropped_events;
+            b.pending.append_copy(&tables);
         }
     }
 }
@@ -479,4 +564,74 @@ impl Drop for Collector {
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::{AllocRecord, BlockWriter};
+    use crate::location::LocationId;
+    use crate::snapshot::WireBlock;
+
+    /// Блок потока: много записей памяти и несколько зон.
+    fn heavy_block(seq: u64) -> WireBlock {
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), 1, seq, 0);
+        for k in 0..2_000u64 {
+            let p = AllocRecord {
+                ptr: 0x1000 + k * 64,
+                size: 16,
+                align: 8,
+                weight: 16,
+                ..AllocRecord::default()
+            };
+            w.mem_alloc(100 + k, &p);
+            w.mem_free(100 + k, 0x1000 + k * 64, 0, 0);
+        }
+        for z in 0..5u64 {
+            w.zone_begin(5_000 + z * 10, LocationId::from_raw(1));
+            w.zone_end(5_005 + z * 10, false);
+        }
+        let meta = w.meta().clone();
+        WireBlock {
+            stream_id: 1,
+            bytes: w.finish(),
+            meta,
+        }
+    }
+
+    /// Прореживание возвращает бюджету ровно разницу размеров и не держит
+    /// большой буфер прежнего блока: бюджет по-прежнему ограничивает память.
+    #[test]
+    fn thin_pending_releases_the_freed_bytes_and_buffers() {
+        let budget = Budget::new(1 << 20);
+        let mut b = Backlog::default();
+        for seq in 0..3 {
+            let blk = heavy_block(seq);
+            assert!(budget.try_reserve(blk.bytes.len()));
+            b.reserved += blk.bytes.len();
+            b.pending.blocks.push(blk);
+        }
+        let before = b.reserved;
+        assert_eq!(budget.used(), before);
+        b.thin_pending(&budget);
+        let after: usize = b.pending.blocks.iter().map(|x| x.bytes.len()).sum();
+        assert!(after < before / 10, "{after} из {before}");
+        assert_eq!(b.reserved, after);
+        assert_eq!(budget.used(), after, "бюджет вернул разницу");
+        assert_eq!(b.thinned_events, 3 * 4_000);
+        for blk in &b.pending.blocks {
+            assert!(
+                blk.bytes.capacity() <= blk.bytes.len() + 64,
+                "буфер {} при длине {}",
+                blk.bytes.capacity(),
+                blk.bytes.len()
+            );
+            assert_eq!(blk.meta.records, BlockMeta::scan(&blk.bytes).records);
+        }
+        // Повтор — ничего не меняет (блоки уже без памяти).
+        b.thin_pending(&budget);
+        assert_eq!(budget.used(), after);
+        assert_eq!(b.thinned_events, 3 * 4_000);
+    }
 }

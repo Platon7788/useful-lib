@@ -32,14 +32,14 @@ pub mod tracing;
 pub use callstack::{CallstackConfig, CallstackId};
 pub use capture::{
     Annotation, CallNode, CallTree, CallsiteControl, CallsiteMem, Capture, ChunkCursor, ChunkIter,
-    ChunkSlice, DEFAULT_SETTLE_NS, FilteredZones, FrameSet, GapEvent, Histogram, Integrity, Lane,
-    LiveAlloc, LocationSnapshot, LockHold, LockKey, LockTrack, LockWaitSpan, LodRun,
-    MEM_EVENT_ZONES, MemBucket, MemEvent, MemEventKind, MemIntegrity, MemSeries, MemTotals,
-    MemTrack, MemoryUsage, MessageEvent, MessageLane, MessageRef, MessageSnapshot, Module, NO_NODE,
-    OPEN, PoolTrack, RecordingSettings, Retention, SIZE_BUCKETS, ScopeStats, Series, SeriesBucket,
-    SeriesKind, SizeHistogram, StateChange, StatsOrder, StatsQuery, StatsScratch, ThreadWait,
-    ThreadWaits, TimeRange, TreeQuery, WaitRun, WaitRuns, Zone, ZoneRef, Zones, envelope_bucket_ns,
-    mem_flags,
+    ChunkSlice, DEFAULT_MEM_MAX_EVENTS, DEFAULT_SETTLE_NS, FilteredZones, FrameSet, GapEvent,
+    Histogram, Integrity, Lane, LiveAlloc, LocationSnapshot, LockHold, LockKey, LockTrack,
+    LockWaitSpan, LodRun, MEM_EVENT_ZONES, MemBucket, MemEvent, MemEventKind, MemIntegrity,
+    MemSeries, MemTotals, MemTrack, MemoryUsage, MessageEvent, MessageLane, MessageRef,
+    MessageSnapshot, Module, NO_NODE, OPEN, PoolTrack, RecordingSettings, Retention, SIZE_BUCKETS,
+    ScopeStats, Series, SeriesBucket, SeriesKind, SizeHistogram, StateChange, StatsOrder,
+    StatsQuery, StatsScratch, ThreadWait, ThreadWaits, TimeRange, TreeQuery, WaitRun, WaitRuns,
+    Zone, ZoneRef, Zones, envelope_bucket_ns, mem_flags,
 };
 pub use clock::{CALIBRATION_WINDOW, ClockSource, clock_calibrated, invariant_tsc};
 pub use collector::{Collector, CollectorStats};

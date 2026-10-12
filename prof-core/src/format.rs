@@ -215,6 +215,13 @@ pub mod kind {
     /// `sample_bytes` — средний шаг семплинга по байтам (0 — каждое
     /// выделение).
     pub const MEM_SAMPLE_MARK: u8 = 0x83;
+    /// `dt, events` — приём не успевал: из блока убраны `events` записей
+    /// учёта памяти (`MemAlloc`/`MemFree`/`MemRealloc`), остальное цело.
+    /// Время — конец убранного (последняя запись блока). Касается только
+    /// учёта памяти: блокировок и зон не трогает. Пишет прореживание
+    /// бэклога ([`super::strip_memory_records`]), не производитель;
+    /// читатель, не знающий вида, пропускает запись по `len`.
+    pub const MEM_LOSS: u8 = 0x84;
 
     /// Вид ядра со временем: `0x01–0x3F`, кроме приписок к открытой зоне
     /// (`ZoneText`, `ZoneValue`, `ZoneColor`). Правило SPEC §3.1 (minor 1):
@@ -235,11 +242,11 @@ pub mod kind {
         matches!(kind, 0x80..=0xFE)
     }
 
-    /// Известный этой версии вид учёта памяти (`0x80–0x83`): со временем,
+    /// Известный этой версии вид учёта памяти (`0x80–0x84`): со временем,
     /// цепочку не двигает ([`is_extension`]).
     #[must_use]
     pub const fn is_memory(kind: u8) -> bool {
-        matches!(kind, MEM_ALLOC..=MEM_SAMPLE_MARK)
+        matches!(kind, MEM_ALLOC..=MEM_LOSS)
     }
 }
 
@@ -2289,6 +2296,14 @@ impl BlockWriter {
         self.emit(kind::MEM_SAMPLE_MARK);
     }
 
+    /// `MemLoss`: из блока убраны `events` записей учёта памяти; `tick` —
+    /// конец убранного.
+    pub fn mem_loss(&mut self, tick: u64, events: u64) {
+        self.ext_dt(tick, true);
+        put_varint(&mut self.scratch, events);
+        self.emit(kind::MEM_LOSS);
+    }
+
     /// `DefModule`: модуль `id` образа процесса `[base, base + size)`,
     /// идентичность сборки не известна (без хвоста — байт в байт как до
     /// поля идентичности).
@@ -2651,6 +2666,14 @@ pub enum Record<'a> {
         /// Средний шаг семплинга, байт (0 — каждое выделение).
         sample_bytes: u64,
     },
+    /// Из блока убраны записи учёта памяти (`MemLoss`, прореживание
+    /// бэклога): касается только памяти.
+    MemLoss {
+        /// Тики: конец убранного.
+        tick: u64,
+        /// Убрано записей.
+        events: u64,
+    },
     /// Модуль образа процесса (`DefModule`).
     DefModule {
         /// Id модуля.
@@ -2701,7 +2724,8 @@ impl Record<'_> {
             | Self::MemAlloc { tick, .. }
             | Self::MemFree { tick, .. }
             | Self::MemRealloc { tick, .. }
-            | Self::MemSampleMark { tick, .. } => Some(tick),
+            | Self::MemSampleMark { tick, .. }
+            | Self::MemLoss { tick, .. } => Some(tick),
             _ => None,
         }
     }
@@ -2783,6 +2807,12 @@ impl<'a> BlockReader<'a> {
     #[must_use]
     pub const fn header(&self) -> BlockHeader {
         self.header
+    }
+
+    /// Текущий тик цепочки времени (после прочитанных записей ядра).
+    #[inline]
+    pub(crate) const fn chain_tick(&self) -> u64 {
+        self.tick
     }
 
     #[inline]
@@ -3137,6 +3167,10 @@ impl<'a> BlockReader<'a> {
                 tick: self.ext_time(&mut c)?,
                 sample_bytes: c.varint()?,
             },
+            kind::MEM_LOSS => Record::MemLoss {
+                tick: self.ext_time(&mut c)?,
+                events: c.varint()?,
+            },
             kind::DEF_MODULE => Record::DefModule {
                 id: c.varint_u32()?,
                 base: c.u64_le()?,
@@ -3197,6 +3231,121 @@ impl<'a> Iterator for BlockReader<'a> {
             }
         }
     }
+}
+
+/// В блоке есть записи учёта памяти (`MemAlloc`/`MemFree`/`MemRealloc`).
+#[must_use]
+pub fn has_memory_records(block: &[u8]) -> bool {
+    let mut cur = Cursor::new(block);
+    if cur.varint().is_err()
+        || cur.varint().is_err()
+        || cur.u64_le().is_err()
+        || cur.varint().is_err()
+    {
+        return false;
+    }
+    while cur.has_more() {
+        let (Ok(kind), Ok(len)) = (cur.u8(), cur.read_len()) else {
+            return false;
+        };
+        if cur.bytes(len).is_err() {
+            return false;
+        }
+        if matches!(kind, kind::MEM_ALLOC..=kind::MEM_REALLOC) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Убрать из блока потока записи учёта памяти (`MemAlloc`, `MemFree`,
+/// `MemRealloc`): зоны, кадры, блокировки, графики и сообщения остаются
+/// байт в байт. Записи расширений не двигают цепочку `dt` (SPEC §3.1),
+/// поэтому остаток читается так же, как исходный блок. Потеря помечается
+/// записью [`kind::MEM_LOSS`] в конце блока (`events` — сколько убрано, время
+/// — последняя запись блока): читатель относит её **только к учёту
+/// памяти** (`MemIntegrity::thinned_events`), а не к блокировкам и не к
+/// целостности зон. Так бэклог переполненного коллектора прореживает
+/// память, а не выбрасывает блоки с зонами (SPEC §4.3).
+///
+/// `out` очищается и получает новый блок (ёмкость — по его длине).
+/// Возвращает число убранных записей; `None` — убирать нечего или блок
+/// испорчен — тогда `out` не определён, блок оставляют как есть.
+#[must_use]
+pub fn strip_memory_records(block: &[u8], out: &mut Vec<u8>) -> Option<u64> {
+    let mut reader = BlockReader::new(block).ok()?;
+    let mut cur = Cursor::new(block);
+    let stream_id = cur.varint().ok()?;
+    let seq = cur.varint().ok()?;
+    let base_tick = cur.u64_le().ok()?;
+    let dropped_before = cur.varint().ok()?;
+    let body = cur.pos();
+    // Первый проход: есть ли что убирать, последний тик блока (блок без
+    // памяти не копируем). Читатель и рамки идут по записям синхронно.
+    let mut removed = 0u64;
+    let mut last = base_tick;
+    while cur.has_more() {
+        let kind = cur.u8().ok()?;
+        let len = cur.read_len().ok()?;
+        cur.bytes(len).ok()?;
+        let record = reader.next()?.ok()?;
+        if let Some(t) = record.tick() {
+            last = last.max(t);
+        }
+        if matches!(kind, kind::MEM_ALLOC..=kind::MEM_REALLOC) {
+            removed += 1;
+        }
+    }
+    if removed == 0 {
+        return None;
+    }
+    let chain = reader.chain_tick();
+    out.clear();
+    // Новый блок — по его размеру: большой буфер исходного блока не
+    // остаётся у вызывающего.
+    let mut kept = 0usize;
+    {
+        let mut cur = Cursor::new(&block[body..]);
+        while cur.has_more() {
+            let start = cur.pos();
+            let kind = cur.u8().ok()?;
+            let len = cur.read_len().ok()?;
+            cur.bytes(len).ok()?;
+            if !matches!(kind, kind::MEM_ALLOC..=kind::MEM_REALLOC) {
+                kept += cur.pos() - start;
+            }
+        }
+    }
+    out.reserve_exact(body + kept + 24);
+    put_varint(out, stream_id);
+    put_varint(out, seq);
+    out.extend_from_slice(&base_tick.to_le_bytes());
+    put_varint(out, dropped_before);
+    let mut cur = Cursor::new(&block[body..]);
+    let mut run = 0usize;
+    // Сплошные участки без записей памяти копируются целиком.
+    while cur.has_more() {
+        let start = cur.pos();
+        let kind = cur.u8().ok()?;
+        let len = cur.read_len().ok()?;
+        cur.bytes(len).ok()?;
+        if matches!(kind, kind::MEM_ALLOC..=kind::MEM_REALLOC) {
+            out.extend_from_slice(&block[body + start - run..body + start]);
+            run = 0;
+        } else {
+            run += cur.pos() - start;
+        }
+    }
+    let end = cur.pos();
+    out.extend_from_slice(&block[body + end - run..body + end]);
+    // Запись потери: `dt` от цепочки ядра, как у любого расширения.
+    let mut payload = Vec::with_capacity(12);
+    put_varint(&mut payload, zigzag(last.wrapping_sub(chain) as i64));
+    put_varint(&mut payload, removed);
+    out.push(kind::MEM_LOSS);
+    put_varint(out, payload.len() as u64);
+    out.extend_from_slice(&payload);
+    Some(removed)
 }
 
 // ── Кадрирование потока ─────────────────────────────────────────────────
@@ -4098,6 +4247,7 @@ fn dump_record(out: &mut String, r: &Record<'_>) {
         Record::MemSampleMark { tick, sample_bytes } => {
             write!(out, "{tick} mem_sample_mark sample_bytes={sample_bytes}")
         }
+        Record::MemLoss { tick, events } => write!(out, "{tick} mem_loss events={events}"),
         Record::DefModule {
             id,
             base,
@@ -4440,6 +4590,92 @@ mod tests {
         let (old, _) = r.finish_with_meta();
         assert_eq!(new, old);
         assert_eq!(BlockReader::new(&new).unwrap().count(), 33);
+    }
+
+    /// Прореживание памяти: записи `MemAlloc`/`MemFree`/`MemRealloc` убраны,
+    /// остальное — байт в байт (те же тики, цепочка `dt` цела), потеря
+    /// записана в `dropped_before`; блок без памяти не копируется.
+    #[test]
+    fn strip_memory_records_keeps_the_rest_of_the_block() {
+        let alloc = |ptr: u64| AllocRecord {
+            ptr,
+            size: 32,
+            align: 8,
+            pool: 0,
+            callstack: 0,
+            weight: 32,
+            space: 0,
+            zone: 0,
+            thread: 0,
+        };
+        let build = |with_memory: bool| {
+            let mut w = BlockWriter::new();
+            w.begin(Vec::new(), 4, 9, 3);
+            if with_memory {
+                w.mem_alloc(100, &alloc(0x10));
+            }
+            w.zone_begin(110, LocationId::from_raw(1));
+            if with_memory {
+                w.mem_alloc(115, &alloc(0x20));
+                w.mem_free(116, 0x10, 0, 0);
+            }
+            w.raw_timed(0xE7, 117, &[1]); // чужое расширение: остаётся
+            w.zone_begin(120, LocationId::from_raw(2));
+            if with_memory {
+                w.mem_free(125, 0x20, 0, 0);
+            }
+            w.zone_end(130, false);
+            w.zone_end(140, false);
+            w.finish()
+        };
+        let full = build(true);
+        let clean = build(false);
+        let mut out = Vec::new();
+        let removed = strip_memory_records(&full, &mut out).expect("есть что убирать");
+        assert_eq!(removed, 4);
+        let kinds = |b: &[u8]| -> Vec<(Option<u64>, bool)> {
+            BlockReader::new(b)
+                .unwrap()
+                .map(|r| {
+                    let r = r.unwrap();
+                    (r.tick(), matches!(r, Record::ZoneBegin { .. }))
+                })
+                .filter(|(t, _)| t.is_some())
+                .collect()
+        };
+        let mut thinned = kinds(&out);
+        // Последняя запись — потеря памяти в конце блока (тик 140).
+        let loss = BlockReader::new(&out).unwrap().last().unwrap().unwrap();
+        assert_eq!(
+            loss,
+            Record::MemLoss {
+                tick: 140,
+                events: 4
+            }
+        );
+        thinned.pop();
+        assert_eq!(
+            thinned,
+            kinds(&clean),
+            "остались записи без памяти, с теми же тиками"
+        );
+        let (h_out, h_full) = (
+            BlockReader::new(&out).unwrap().header(),
+            BlockReader::new(&full).unwrap().header(),
+        );
+        // Опорный тик не меняется (его задала убранная запись памяти).
+        assert_eq!(
+            (h_out.stream_id, h_out.seq, h_out.base_tick),
+            (h_full.stream_id, h_full.seq, h_full.base_tick)
+        );
+        assert_eq!(h_out.dropped_before, 3, "потери колец не тронуты");
+        // Блок без записей памяти — убирать нечего.
+        assert_eq!(strip_memory_records(&clean, &mut out), None);
+        // Испорченный блок — как есть.
+        assert_eq!(
+            strip_memory_records(&full[..full.len() - 1], &mut out),
+            None
+        );
     }
 
     #[test]

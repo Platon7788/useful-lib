@@ -424,6 +424,12 @@ pub struct MemIntegrity {
     /// начала учёта памяти — их события неизвестны, как и у
     /// `dropped_events`.
     pub lost_blocks: u64,
+    /// Записей учёта памяти, убранных прореживанием переполненного бэклога
+    /// приёма (`strip_memory_records`) с начала учёта: приём не успевал за
+    /// записью. Как у потерь — утечки и живая память неточны (блоки потока
+    /// в окне — «судьба неизвестна»), но кольца тут ни при чём: помогает
+    /// быстрее приём или семплинг, а не размер кольца.
+    pub thinned_events: u64,
 }
 
 impl MemIntegrity {
@@ -432,7 +438,7 @@ impl MemIntegrity {
     /// неполная: утечки неточны».
     #[must_use]
     pub const fn is_complete(&self) -> bool {
-        self.dropped_events == 0 && self.lost_blocks == 0
+        self.dropped_events == 0 && self.lost_blocks == 0 && self.thinned_events == 0
     }
 }
 
@@ -1269,7 +1275,7 @@ pub struct MemTrack {
     /// Потери до первого события памяти: `(конец, нс; событий; блоков)` —
     /// засчитываются, если кончились не раньше начала учёта (событие
     /// памяти могло прийти позже потери, ведь оно было после неё).
-    early_losses: std::collections::VecDeque<(u64, u64, u64)>,
+    early_losses: std::collections::VecDeque<(u64, u64, u64, u64)>,
 }
 
 impl MemTrack {
@@ -1614,24 +1620,42 @@ impl MemTrack {
     /// с начала учёта памяти они идут в [`MemIntegrity::dropped_events`] и
     /// [`MemIntegrity::lost_blocks`].
     pub(super) fn push_loss(&mut self, thread: u32, lo: u64, hi: u64, events: u64, blocks: u64) {
+        self.push_loss_kind(thread, lo, hi, (events, blocks, 0));
+    }
+
+    /// Из блоков потока `thread` убраны `events` записей памяти (бэклог
+    /// приёма): окно `(lo, hi]` — как у потери, счёт — в
+    /// [`MemIntegrity::thinned_events`].
+    pub(super) fn push_thinned(&mut self, thread: u32, lo: u64, hi: u64, events: u64) {
+        self.push_loss_kind(thread, lo, hi, (0, 0, events));
+    }
+
+    fn push_loss_kind(
+        &mut self,
+        thread: u32,
+        lo: u64,
+        hi: u64,
+        (events, blocks, thinned): (u64, u64, u64),
+    ) {
         let t = hi.max(lo);
         match self.started {
-            Some(start) if t >= start => self.count_loss(events, blocks),
+            Some(start) if t >= start => self.count_loss(events, blocks, thinned),
             Some(_) => {}
             None => {
                 if self.early_losses.len() == EARLY_LOSSES {
                     self.early_losses.pop_front();
                 }
-                self.early_losses.push_back((t, events, blocks));
+                self.early_losses.push_back((t, events, blocks, thinned));
             }
         }
         self.push(t, thread, LocationId::NONE, Op::Loss { lo });
     }
 
-    fn count_loss(&mut self, events: u64, blocks: u64) {
+    fn count_loss(&mut self, events: u64, blocks: u64, thinned: u64) {
         let i = &mut self.integrity;
         i.dropped_events = i.dropped_events.saturating_add(events);
         i.lost_blocks = i.lost_blocks.saturating_add(blocks);
+        i.thinned_events = i.thinned_events.saturating_add(thinned);
     }
 
     /// Первое событие памяти истории в `time_ns`: потери, кончившиеся не
@@ -1641,9 +1665,9 @@ impl MemTrack {
             return;
         }
         self.started = Some(time_ns);
-        for (t, events, blocks) in std::mem::take(&mut self.early_losses) {
+        for (t, events, blocks, thinned) in std::mem::take(&mut self.early_losses) {
             if t >= time_ns {
-                self.count_loss(events, blocks);
+                self.count_loss(events, blocks, thinned);
             }
         }
     }
@@ -2251,6 +2275,11 @@ impl MemTrack {
     /// Событий в истории (для предела удержания).
     pub(super) fn len(&self) -> usize {
         self.events.len()
+    }
+
+    /// Время события с номером `index` в истории (`None` — такого нет).
+    pub(super) fn time_of_event(&self, index: usize) -> Option<u64> {
+        self.events.view().get(index).map(|e| e.time_ns)
     }
 
     /// Событий раньше `t`.

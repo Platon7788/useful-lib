@@ -192,9 +192,10 @@ pub struct Retention {
     /// Хранить не дольше, нс от последнего события. `None` — без предела.
     pub max_age_ns: Option<u64>,
     /// Хранить не больше зон (удержания и ожидания блокировок
-    /// `prof_core::sync` считаются сюда же, по одной на запись; событие
-    /// памяти — по весу [`MEM_EVENT_ZONES`] зон: с точками рядов оно
-    /// занимает втрое больше зоны). `None` — без предела.
+    /// `prof_core::sync` считаются сюда же, по одной на запись). События
+    /// памяти сюда **не входят**: у них свой предел
+    /// ([`Capture::mem_max_events`]), срез по нему зон не трогает.
+    /// `None` — без предела.
     pub max_zones: Option<usize>,
 }
 
@@ -389,6 +390,8 @@ pub struct Capture {
     /// Окно «потоки пишут» водяного знака и страховка рубежа памяти, нс
     /// ([`Capture::settle_ns`]).
     settle_ns: u64,
+    /// Предел событий памяти в истории ([`Capture::mem_max_events`]).
+    mem_max_events: Option<usize>,
     /// Конец истории при появлении дорожки (`DefThread` раньше её
     /// блоков): дорожка без событий держит водяной знак памяти, пока не
     /// старше окна [`Capture::settle_ns`].
@@ -399,8 +402,16 @@ pub struct Capture {
 /// ([`Capture::settle_ns`]): 2 с.
 pub const DEFAULT_SETTLE_NS: u64 = 2_000_000_000;
 
-/// Вес события памяти в пределе удержания [`Retention::max_zones`], зон:
-/// событие (64 Б) с точками рядов пула и общего (по 16 Б) против зоны.
+/// Предел событий памяти в истории по умолчанию
+/// ([`Capture::mem_max_events`]): ≈ 6,7 млн — столько их умещалось в
+/// прежнем пределе зон по умолчанию (20 млн при весе
+/// [`MEM_EVENT_ZONES`]), без зон.
+pub const DEFAULT_MEM_MAX_EVENTS: usize = 6_000_000;
+
+/// Вес события памяти относительно зоны, зон: событие (64 Б) с точками
+/// рядов пула и общего (по 16 Б) против зоны. Только оценка размера: в
+/// предел [`Retention::max_zones`] события памяти **не входят** (их предел
+/// — [`Capture::mem_max_events`]).
 pub const MEM_EVENT_ZONES: usize = (std::mem::size_of::<MemEvent>()
     + 2 * std::mem::size_of::<(u64, u64)>())
 .div_ceil(std::mem::size_of::<Zone>());
@@ -447,6 +458,7 @@ impl Capture {
             skipped_seq: FastMap::default(),
             mem_batches: [0; 3],
             settle_ns: DEFAULT_SETTLE_NS,
+            mem_max_events: Some(DEFAULT_MEM_MAX_EVENTS),
             lane_born: FastMap::default(),
         }
     }
@@ -1216,6 +1228,24 @@ impl Capture {
         self.settle_ns = ns;
     }
 
+    /// Предел числа событий памяти в истории (по умолчанию
+    /// [`DEFAULT_MEM_MAX_EVENTS`]; `None` — без предела). Отдельный от
+    /// [`Retention::max_zones`]: при превышении [`Capture::enforce`]
+    /// срезает **только** память (события и точки рядов раньше среза;
+    /// живое множество остаётся), зоны, кадры и сообщения не страдают —
+    /// событий памяти на порядки больше, чем зон (VectRE RV-F4: вес
+    /// событий памяти в общем пределе уносил из истории зоны). Срез
+    /// гистерезисный (до 95 %); `Some(0)` — не хранить событий памяти. Настройка переживает [`Capture::clear`].
+    #[must_use]
+    pub const fn mem_max_events(&self) -> Option<usize> {
+        self.mem_max_events
+    }
+
+    /// Задать [`Capture::mem_max_events`].
+    pub fn set_mem_max_events(&mut self, max: Option<usize>) {
+        self.mem_max_events = max;
+    }
+
     /// Применить отложенные события памяти до водяного знака (`whole` —
     /// все: граница целых сливов, файл). Рубеж — конец истории два целых
     /// слива назад, не ниже «конец − `settle_ns`» (см.
@@ -1722,6 +1752,13 @@ impl Capture {
             Record::MemSampleMark { tick, sample_bytes } => {
                 self.mem.push_epoch(info.ticks_to_ns(tick), sample_bytes);
             }
+            Record::MemLoss { tick, events } => {
+                // Прореживание бэклога: только учёт памяти (блокировки и
+                // зоны потока целы), окно потери — до конца убранного.
+                let lo = lane.map_or(0, |l| self.lanes[l].last_ns);
+                let t = self.stamp_opt(lane, info.ticks_to_ns(tick));
+                self.mem.push_thinned(thread, lo.min(t), t, events);
+            }
             Record::DefModule {
                 id,
                 base,
@@ -2116,18 +2153,51 @@ impl Capture {
         self.generation += 1;
     }
 
-    /// Применить политику удержания. Возвращает срез, если что-то удалено.
+    /// Применить политику удержания. Возвращает срез, если что-то удалено
+    /// (при срезе одной только памяти — его время).
     ///
     /// Предел по числу зон находит срез двоичным поиском по времени:
-    /// `O(потоки × глубины × log² n)`, без прохода по истории.
+    /// `O(потоки × глубины × log² n)`, без прохода по истории. Предел
+    /// событий памяти ([`Capture::mem_max_events`]) срезает только память.
     pub fn enforce(&mut self, retention: &Retention) -> Option<u64> {
-        let cut = self.retention_cut(retention)?;
-        self.retain_since(cut);
-        Some(cut)
+        let cut = self.retention_cut(retention);
+        if let Some(cut) = cut {
+            self.retain_since(cut);
+        }
+        // После общего среза: память считается по оставшимся событиям.
+        let mem_cut = self.mem_retention_cut();
+        if let Some(mem_cut) = mem_cut {
+            self.mem.retain_since(mem_cut);
+            self.generation += 1;
+        }
+        cut.max(mem_cut)
+    }
+
+    /// Срез только памяти, которого требует [`Capture::mem_max_events`]
+    /// (ничего не удаляет). `None` — предел не превышен или не задан, или
+    /// срез ничего бы не убрал (много событий в один и тот же момент:
+    /// срез удаляет события строго раньше него). `Some(0)` — «не хранить
+    /// событий памяти»: срез сразу за последним событием. `O(log n)`.
+    #[must_use]
+    pub fn mem_retention_cut(&self) -> Option<u64> {
+        let max = self.mem_max_events?;
+        let len = self.mem.len();
+        if len <= max {
+            return None;
+        }
+        let cut = if max == 0 {
+            self.mem.time_of_event(len - 1)?.saturating_add(1)
+        } else {
+            // Гистерезис, как у зон: срез до 95 % предела.
+            let target = max - max / RETENTION_HEADROOM as usize;
+            self.mem.time_of_event(len - target)?
+        };
+        (self.mem.ending_before(cut) > 0).then_some(cut)
     }
 
     /// Срез, которого требует политика удержания (ничего не удаляет).
-    /// `None` — удалять нечего. `O(потоки × глубины × log² n)`.
+    /// `None` — удалять нечего. `O(потоки × глубины × log² n)`. Событий
+    /// памяти не касается — для них [`Capture::mem_retention_cut`].
     #[must_use]
     pub fn retention_cut(&self, retention: &Retention) -> Option<u64> {
         let mut cut = self.start_ns;
@@ -2140,10 +2210,9 @@ impl Capture {
             let keep = age - age / RETENTION_HEADROOM;
             cut = cut.max(self.end_ns.saturating_sub(keep));
         }
-        // Удержания и ожидания блокировок, события памяти — в том же
-        // пределе, что и зоны (событие памяти — по весу в зонах,
-        // `MEM_EVENT_ZONES`).
-        let held = self.zone_count + self.locks.len() + self.mem.len() * MEM_EVENT_ZONES;
+        // Удержания и ожидания блокировок — в том же пределе, что и зоны.
+        // События памяти — нет (свой предел): иначе они вытесняли зоны.
+        let held = self.zone_count + self.locks.len();
         if let Some(max) = retention.max_zones
             && held > max
         {
@@ -2238,9 +2307,7 @@ impl Capture {
     /// весу [`MEM_EVENT_ZONES`]) удалит срез `t` (предел удержания
     /// [`Retention::max_zones`] считает их вместе).
     fn held_ending_before(&self, t: u64) -> usize {
-        self.zones_ending_before(t)
-            + self.locks.ending_before(t)
-            + self.mem.ending_before(t) * MEM_EVENT_ZONES
+        self.zones_ending_before(t) + self.locks.ending_before(t)
     }
 
     /// Сколько зон кончилось раньше `t`.
@@ -2269,8 +2336,10 @@ impl Capture {
         mem.clear();
         let generation = self.generation;
         let settle_ns = self.settle_ns;
+        let mem_max_events = self.mem_max_events;
         *self = Self::new();
         self.settle_ns = settle_ns;
+        self.mem_max_events = mem_max_events;
         self.mem = mem;
         self.control = control;
         self.info = info;

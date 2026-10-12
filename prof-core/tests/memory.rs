@@ -801,7 +801,7 @@ fn realloc_without_old_block_is_a_new_allocation() {
 }
 
 #[test]
-fn retention_counts_memory_events_by_weight() {
+fn memory_events_have_their_own_retention_limit() {
     let mut c = Capture::new();
     let mut w = BlockWriter::new();
     for s in 0..10u64 {
@@ -811,25 +811,69 @@ fn retention_counts_memory_events_by_weight() {
             let p = 0x1000 + (s * 100 + k) * 0x40;
             w.mem_alloc(t, &alloc(p, 8));
             w.mem_free(t + 5, p, 0, 0);
+            // Зона на каждую пару: зоны в историю не входят в предел памяти.
+            w.zone_begin(t, LocationId::from_raw(1));
+            w.zone_end(t + 6, false);
         }
         c.ingest_block(&w.finish());
     }
     c.begin_batch();
     let events = c.mem().events().len();
     assert_eq!(events, 2_000);
-    let weight = prof_core::MEM_EVENT_ZONES;
-    assert!(weight >= 2, "{weight}");
-    // Предел в зонах: событий памяти — в `weight` раз меньше.
-    let max = events * weight / 2;
+    let zones = c.zone_count();
+    assert_eq!(zones, 1_000);
+    // Предел зон памятью не задет (даже крошечный по событиям памяти).
     let cut = c.enforce(&prof_core::Retention {
         max_age_ns: None,
-        max_zones: Some(max),
+        max_zones: Some(zones),
+    });
+    assert!(cut.is_none(), "события памяти в предел зон не входят");
+    assert_eq!(c.mem().events().len(), events);
+    // Свой предел событий памяти: срез только памяти, до 95 %.
+    c.set_mem_max_events(Some(1_000));
+    let cut = c.enforce(&prof_core::Retention {
+        max_age_ns: None,
+        max_zones: None,
     });
     assert!(cut.is_some());
     let kept = c.mem().events().len();
-    assert!(kept * weight <= max, "{kept} × {weight} > {max}");
+    assert!((900..=1_000).contains(&kept), "{kept}");
+    assert_eq!(c.zone_count(), zones, "зоны целы");
     // Оценка памяти видит и состояние приёма.
     assert!(c.memory().allocations > 0);
+}
+
+/// Срез памяти по пределу, который ничего не убирает (все события в один
+/// момент), «изменением» не считается — иначе приём крутил бы перерисовку;
+/// `Some(0)` — не хранить событий памяти.
+#[test]
+fn mem_limit_reports_changes_only_when_events_are_removed() {
+    let mut c = Capture::new();
+    let mut w = BlockWriter::new();
+    w.begin(Vec::new(), 1, 0, 0);
+    for k in 0..100u64 {
+        w.mem_alloc(1_000, &alloc(0x1000 + k * 0x40, 8));
+    }
+    c.ingest_block(&w.finish());
+    c.begin_batch();
+    assert_eq!(c.mem().events().len(), 100);
+    let none = prof_core::Retention {
+        max_age_ns: None,
+        max_zones: None,
+    };
+    c.set_mem_max_events(Some(10));
+    let generation = c.generation();
+    for _ in 0..3 {
+        assert_eq!(c.enforce(&none), None, "срез ничего бы не убрал");
+    }
+    assert_eq!(c.generation(), generation, "и поколение не растёт");
+    assert_eq!(c.mem().events().len(), 100);
+
+    // Не хранить событий памяти: срез сразу за последним.
+    c.set_mem_max_events(Some(0));
+    assert!(c.enforce(&none).is_some());
+    assert_eq!(c.mem().events().len(), 0);
+    assert_eq!(c.enforce(&none), None, "повтор ничего не меняет");
 }
 
 // ── Правила alloc.* ─────────────────────────────────────────────────────

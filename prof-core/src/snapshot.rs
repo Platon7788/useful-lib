@@ -203,6 +203,55 @@ impl Snapshot {
         self.spare.push(buf);
     }
 
+    /// Дописать копию блоков и таблиц `other` без записей учёта памяти
+    /// ([`crate::format::strip_memory_records`]; блоки без них — как есть).
+    /// Возвращает число убранных записей.
+    pub fn append_copy_thin(&mut self, other: &Self) -> u64 {
+        // Таблицы и счётчики — как у обычной копии, блоки — ниже.
+        self.append_copy(&other.clone_tables());
+        let mut removed = 0;
+        for block in &other.blocks {
+            let mut bytes = self.spare.pop().unwrap_or_default();
+            let mut meta = block.meta.clone();
+            let stripped = if block.stream_id == 0 {
+                None
+            } else {
+                crate::format::strip_memory_records(&block.bytes, &mut bytes)
+            };
+            if let Some(n) = stripped {
+                removed += n;
+                meta = crate::format::BlockMeta::scan(&bytes);
+            } else {
+                bytes.clear();
+                bytes.extend_from_slice(&block.bytes);
+            }
+            self.blocks.push(WireBlock {
+                stream_id: block.stream_id,
+                bytes,
+                meta,
+            });
+        }
+        removed
+    }
+
+    /// Копия таблиц и счётчиков без блоков.
+    fn clone_tables(&self) -> Self {
+        Self {
+            info: Arc::clone(&self.info),
+            locations: Arc::clone(&self.locations),
+            location_origins: Arc::clone(&self.location_origins),
+            location_origins_key: self.location_origins_key.clone(),
+            plots: Arc::clone(&self.plots),
+            threads: Arc::clone(&self.threads),
+            blocks: Vec::new(),
+            dropped_events: self.dropped_events,
+            whole_flush: self.whole_flush,
+            malformed_blocks: self.malformed_blocks,
+            transport_dropped_blocks: self.transport_dropped_blocks,
+            spare: Vec::new(),
+        }
+    }
+
     /// Дописать копию блоков и таблиц `other` (бэклог синка).
     pub fn append_copy(&mut self, other: &Self) {
         if !Arc::ptr_eq(&self.info, &other.info) {

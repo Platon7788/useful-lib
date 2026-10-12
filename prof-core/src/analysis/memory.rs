@@ -137,6 +137,10 @@ pub struct MemSummary {
     /// Блоков, потерянных транспортом с начала учёта памяти (за всё
     /// время; [`crate::MemIntegrity::lost_blocks`]).
     pub lost_blocks: u64,
+    /// Записей памяти, убранных прореживанием бэклога приёма с начала
+    /// учёта ([`crate::MemIntegrity::thinned_events`]): приём не успевал.
+    /// Больше нуля — запись памяти неполная, как при потерях.
+    pub thinned_events: u64,
 }
 
 impl MemSummary {
@@ -146,7 +150,7 @@ impl MemSummary {
     /// потерями — в [`MemSummary::lost`], не в утечках).
     #[must_use]
     pub const fn recording_complete(&self) -> bool {
-        self.dropped_events == 0 && self.lost_blocks == 0
+        self.dropped_events == 0 && self.lost_blocks == 0 && self.thinned_events == 0
     }
 
     /// Чистый прирост за окно, байт.
@@ -1149,6 +1153,7 @@ impl State {
             incomplete: !capture.integrity().is_complete(),
             dropped_events: integrity.dropped_events,
             lost_blocks: integrity.lost_blocks,
+            thinned_events: integrity.thinned_events,
             ..MemSummary::default()
         };
         if let Some(s) = series_of(m, query.pool) {

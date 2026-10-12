@@ -14,7 +14,8 @@ pub use sys::{
     module_generation, module_of, watch_modules,
 };
 pub use table::{
-    Definition, GIVE_UP, MAX_STACK_FRAMES, MAX_STACKS, StackTable, definitions, table,
+    AlreadyCreated, DEFAULT_MAX_FRAMES, DEFAULT_MAX_STACKS, Definition, GIVE_UP, MAX_STACK_FRAMES,
+    MAX_STACKS, StackTable, StackTableConfig, config, configure, definitions, table,
     table_if_ready,
 };
 
@@ -44,6 +45,15 @@ pub struct Stats {
     /// момент захвата: между захватом и сливом загрузчик сменил модули
     /// больше раз, чем помнит кольцо событий (64).
     pub stale_modules: u64,
+    /// Предел числа стеков таблицы ([`StackTableConfig::max_stacks`]; 0 —
+    /// таблица не заведена).
+    pub max_stacks: u32,
+    /// Предел адресов арены ([`StackTableConfig::max_frames`]; 0 — таблица
+    /// не заведена).
+    pub max_frames: u64,
+    /// Кусков арены, под которые выделена память (растёт по мере
+    /// заполнения).
+    pub arena_segments: usize,
 }
 
 /// Счётчики таблицы стеков (нули — таблица не заведена).
@@ -57,6 +67,9 @@ pub fn stats() -> Stats {
         abandoned: t.map_or(0, StackTable::abandoned),
         module_changes: module_generation(),
         stale_modules: table::stale_modules(),
+        max_stacks: t.map_or(0, StackTable::max_stacks),
+        max_frames: t.map_or(0, StackTable::max_frames),
+        arena_segments: t.map_or(0, StackTable::arena_segments),
     }
 }
 

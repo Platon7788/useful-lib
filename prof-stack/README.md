@@ -32,7 +32,8 @@ deny`).
 * **Stack table** (`StackTable`, `table()`): lock-free open addressing on
   a 64-bit hash with frames compared on a hash match, dense ids from 1,
   an append-only arena of frames; no allocation and no locks on the
-  capture path (`intern`). ≈ 21 MiB (2^17 stacks, 2^21 frames) come
+  capture path (`intern`) apart from growing the arena (below). The key,
+  id and entry arrays (≈ 10 MiB for the default 2^18 stacks) come
   zeroed straight from the OS allocator (`System::alloc_zeroed`, bypassing
   the program's global allocator) on first use and are touched as they
   fill: creating the table costs ≈ 20 µs and ≈ 30 KiB of working set
@@ -42,6 +43,20 @@ deny`).
   and a full table stops claiming key slots, so a probe still ends at the
   first empty slot and `intern` stays O(1) (≈ 20 ns in release) no
   matter how many new stacks keep arriving after the overflow.
+* **Sizes** (`configure`, `StackTableConfig`): the arena of frames is
+  **segmented and grows**: 1 Mi frames (8 MiB) per segment, each
+  allocated zeroed from `System` the first time an address inside it is
+  written (once per ≈ 100 thousand stacks; readers and writers of existing
+  segments never wait, a racing writer of the same new segment waits for
+  its allocation — microseconds), up to `max_frames` (default 2^26 frames
+  = 512 MiB). A stack never straddles two segments. The number of stacks
+  is fixed at creation: `max_stacks` (default 2^18, at most
+  `MAX_STACKS` = 2^20, the wire limit of `DefCallstack`; keys take
+  `2 × max_stacks` slots). `prof_stack::configure(StackTableConfig { .. })`
+  before the first use (start of `main`; `prof_alloc::configure_stacks`
+  is the same call) sets both; `Err(AlreadyCreated)` afterwards.
+  `stats()` shows `dropped` (stacks that did not fit — the event is
+  recorded without a stack), `max_stacks`, `max_frames`, `arena_segments`.
 * **Definition journal** (`definitions(from, emit)`): the collector reads
   newly published stacks in id order and, for their addresses, the
   modules (`DefModule`: base, size, full path via `RtlPcToFileHeader`,
