@@ -6,9 +6,9 @@
 fast-forward в D: `master` согласованно с egui-custom-mods `645a650`.
 Оба master отправлены в origin. Временные worktree удалены; исходники пилотов,
 CSV и логи сохранены в соседнем egui-custom-mods:
-`egui-prof/docs/validation/profiler-c-20261008/evidence.zip`.
+`egui-prof/docs/validation/profiler-c-20261008/evidence.zip` (удалён из дерева 2026-10-13; остаётся в истории git).
 Ограничения реализации и совместимость — `MESSAGE-PAIRED-2026-10-08.md`,
-`RESOURCE-POLICY-2026-10-08.md` и отчёт миграции соседнего egui-prof.
+`RESOURCE-POLICY.md` и README соседнего egui-prof (раздел «Guided investigation»).
 
 Цель (решение пользователя): `prof-core` + `egui-prof` — полная замена puffin + Tracy.
 Нормативный документ — [`SPEC.md`](SPEC.md): формат §3, запись §4, анализ §5, insights §6,
@@ -49,7 +49,7 @@ CSV и логи сохранены в соседнем egui-custom-mods:
 
 ## Осталось (порядок запуска)
 
-1. **Фаза 3, хвост**: граф вызовов на `egui-graph`; долги панели §14 (дерево вызовов по всей истории, точность графиков на плотных окнах).
+1. **Фаза 3, хвост**: граф вызовов на `egui-graph`; долг панели §14 (точность графиков на плотных окнах; дерево вызовов по всей истории готово).
 2. **Фаза 5b** — этап A готов (26.09.2026, ветка `feat/prof-symbols`): крейт `prof-symbols` (PDB / DWARF / экспорт, кэш, фоновый `SymbolService`, адаптеры `FrameNames`), `prof info/stats --symbols`; API для вида Callstack/Source (этап C) — SPEC §14 «Фаза 5b, этап A». Этап B готов (26.09.2026, та же ветка): крейт `prof-stack` (раскрутчик и таблица стеков процесса, общие с `prof-alloc`), фича `callstack` prof-core — стеки зон по колсайту (`profile_scope!("…", callstack)`, `#[profile(callstack)]`, `set_callsite_stack*`), сообщений от уровня и ожиданий блокировок (`CallstackConfig`), чтение `Capture::zone_callstack` / `MessageEvent::callstack` / `LockWaitSpan::callstack`, горячие стеки `analysis::{zone_stacks, message_stacks, lock_wait_stacks}`, PROTOCOL §3.6 / §13 — SPEC §14 «Фаза 5b — ход, этап B». Этап C готов (26.09.2026, та же ветка, egui-custom-mods): символы в UI (`egui_prof::ProfSymbols` — фоновый `SymbolService` с событием «готовы», без таймеров), имена функций во всех видах со стеками, вид «Стек / Исходник» (кадры со встроенными, горячие стеки колсайта / сообщений / ожиданий в фоне, исходник с подсветкой, счётчиками и переотображением путей, `SourceJump`), `prof-viewer` — символы по умолчанию, статус модулей, «Пути символов…», команда IDE — SPEC §14 «Фаза 5b — этап C». Осталось — слить `feat/prof-symbols` в `master` (useful-lib и egui-custom-mods). Блокировки (5a) — готовы (включая `Condvar`, SPEC §5.5); возможное развитие — обёртки `parking_lot`.
 3. **Фаза 6 — слить `feat/prof-alloc` в master** (useful-lib и egui-custom-mods; делает координатор). Вид «Память» в `egui-prof` готов (этап 2: вид, дорожки памяти, самопрофилирование, тема, демо `--alloc`, PROTOCOL §3.5) — SPEC §14 «Фаза 6 — итог». Аудит фазы 6 (26.09.2026): досчёт отчёта при живой записи (`MemoryReportCache`), рост без возврата после перезапуска учёта, итоги утечек до усечения, «неизвестно из-за потерь»; паритет с Tracy — дерево стеков выделений (top-down / bottom-up) и список отдельных выделений в виде «Память» (SPEC §5.6, §8.2, §14 «Аудит фазы 6: анализ памяти…»). Символы в стеках — фаза 5b (`FrameNames` — точка подключения резолвера).
 4. **Фаза 7** — `prof-sys` на `windows-sys` (ETW: сэмплинг CPU, переключения контекста).
