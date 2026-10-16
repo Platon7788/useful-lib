@@ -487,11 +487,7 @@ fn raw_client(lobby: &str, revision: u16) -> (DispatchClient, Arc<RawClient>) {
     let h = Arc::new(RawClient::default());
     let c = DispatchClient::connect(
         lobby,
-        ClientRegistration {
-            pid: std::process::id(),
-            revision,
-            name: "raw".into(),
-        },
+        ClientRegistration::new(std::process::id(), revision, "raw"),
         h.clone(),
         xshm::DispatchClientOptions::default(),
     )

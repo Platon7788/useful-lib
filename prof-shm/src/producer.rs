@@ -731,11 +731,8 @@ fn session(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>
         max_send_queue: MAX_SEND_QUEUE,
         ..DispatchClientOptions::default()
     };
-    let registration = ClientRegistration {
-        pid: std::process::id(),
-        revision: proto::PROTO_REV,
-        name: app_name(state, profiler),
-    };
+    let registration =
+        ClientRegistration::new(std::process::id(), proto::PROTO_REV, app_name(state, profiler));
     let client = match DispatchClient::connect(&state.config.lobby, registration, handler, options)
     {
         Ok(client) => client,
