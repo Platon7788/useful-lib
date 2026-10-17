@@ -28,7 +28,7 @@ use prof_core::format::{BlockMeta, BlockReader, StreamInfo};
 use prof_core::{CollectorStats, LiveCapture, LiveSource, LiveWaker, Snapshot, WireBlock};
 use xshm::{
     Beacon, ClientRegistration, DisconnectReason, DispatchHandler, DispatchOptions, DispatchServer,
-    ShmError,
+    ObjectSecurity, ShmError,
 };
 
 use crate::proto::{self, Bye, ByeReason, Control, Header};
@@ -527,12 +527,35 @@ fn random_generation() -> u64 {
 
 impl ShmServer {
     /// Поднять лобби `lobby` и взвести маяк (ждущие продюсеры проснутся).
+    /// Объекты — с политикой xshm по умолчанию
+    /// ([`ObjectSecurity::CurrentUser`]: открыть их могут процессы того же
+    /// пользователя и SYSTEM); другая — [`ShmServer::start_with`].
+    ///
+    /// # Errors
+    ///
+    /// Как у [`ShmServer::start_with`].
+    pub fn start(lobby: &str) -> Result<Self, ShmError> {
+        Self::start_with(lobby, &ObjectSecurity::default())
+    }
+
+    /// [`ShmServer::start`] с политикой безопасности `security` для лобби,
+    /// его мьютекса, каналов сессий, маяка лобби и маяка поколения (xshm
+    /// 0.10). Продюсер другого пользователя — служба SYSTEM при вьюере
+    /// пользователя в `Global\` — подключается и при политике по умолчанию
+    /// (SYSTEM в неё входит); продюсеру другого обычного пользователя или
+    /// из песочницы нужна [`ObjectSecurity::Everyone`],
+    /// `CurrentUserAllowLowIntegrity` или свой дескриптор. Уже созданные
+    /// объекты (маяк, который продюсер открыл раньше вьюера) открываются по
+    /// DACL их создателя — у продюсера та же политика задаётся в
+    /// [`ShmConfig::security`](crate::ShmConfig::security).
     ///
     /// # Errors
     ///
     /// Лобби с этим именем уже занято другим вьюером (маяк при этом не
-    /// трогается), ошибка ОС.
-    pub fn start(lobby: &str) -> Result<Self, ShmError> {
+    /// трогается); маяк или лобби созданы другим пользователем без доступа
+    /// для этого процесса — [`ShmError::AccessDenied`]; некорректный
+    /// дескриптор — [`ShmError::InvalidConfig`]; ошибка ОС.
+    pub fn start_with(lobby: &str, security: &ObjectSecurity) -> Result<Self, ShmError> {
         // Вьюер — не программа: его выделения «тихие» (учёт памяти
         // процесса вьюера, `prof_core::mem`), а рабочие потоки xshm,
         // созданные отсюда (лобби, каналы сессий), — внутренние с первой
@@ -540,14 +563,15 @@ impl ShmServer {
         let _quiet = prof_core::mem::quiet();
         let hook = xshm::thread_start_hook();
         xshm::set_thread_start_hook(Some(prof_core::mem::quiet_thread));
-        let started = Self::start_quiet(lobby);
+        let started = Self::start_quiet(lobby, security);
         xshm::set_thread_start_hook(hook);
         started
     }
 
-    fn start_quiet(lobby: &str) -> Result<Self, ShmError> {
+    fn start_quiet(lobby: &str, security: &ObjectSecurity) -> Result<Self, ShmError> {
         let generation = random_generation();
-        let generation_end = Beacon::open(&proto::generation_name(lobby, generation))?;
+        let generation_end =
+            Beacon::open_with(&proto::generation_name(lobby, generation), security)?;
         generation_end.lower()?;
         let shared = Arc::new(Shared {
             sessions: Mutex::new(Vec::new()),
@@ -559,13 +583,16 @@ impl ShmServer {
         let dispatch = DispatchServer::start(
             lobby,
             Arc::new(Handler(Arc::clone(&shared))),
-            DispatchOptions::default(),
+            DispatchOptions {
+                security: security.clone(),
+                ..DispatchOptions::default()
+            },
         )?;
         // Сразу, до всего, что может не удаться: колбэки ждут этого значения.
         let _ = shared.server.set(Arc::downgrade(&dispatch));
         // Маяк — строго после создания лобби: проснувшийся продюсер его
         // застанет.
-        let beacon = match Beacon::open(lobby).and_then(|b| b.raise().map(|()| b)) {
+        let beacon = match Beacon::open_with(lobby, security).and_then(|b| b.raise().map(|()| b)) {
             Ok(b) => b,
             Err(err) => {
                 dispatch.stop();

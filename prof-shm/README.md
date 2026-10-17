@@ -18,7 +18,10 @@ the stream header), `history_bytes` (32 MiB of wire blocks kept for a viewer
 that attaches later), `backlog_bytes` (send queue for the connected viewer),
 `on_demand` (the sink is attached only while a viewer is connected — with
 `Profiler::set_on_demand(true)` the app pays only the disabled path without
-a viewer; no history then). `ShmProducer::stats()`: connected, connects,
+a viewer; no history then), `security` (`prof_shm::ObjectSecurity` for the
+objects the producer creates itself — beacons opened before the viewer, the
+lobby mutex when no viewer runs; default `CurrentUser`, see
+[Security model](#security-model)). `ShmProducer::stats()`: connected, connects,
 sent messages / bytes, dropped blocks, history bytes, back-pressure waits,
 applied / rejected controls, failures, viewer rejections, `halted`;
 `ShmProducer::last_error()`.
@@ -32,6 +35,8 @@ history and in the send queue is stored once.
 
 ```rust
 let server = prof_shm::ShmServer::start("prof.lobby")?; // Err if the lobby is taken
+// or with an explicit object policy (xshm 0.10, default `CurrentUser`):
+// prof_shm::ShmServer::start_with("Global\\prof.lobby", &prof_shm::ObjectSecurity::Everyone)?;
 server.set_on_change(Some(Arc::new(move || ctx.request_repaint())));
 for session in server.sessions() {
     let capture = session.live().read(); // Arc<Capture> snapshot, never waits
@@ -94,15 +99,20 @@ Russian); the xshm transport contract it builds on is `xshm/INTEROP.md`.
   event — no polling, no connect attempts. The viewer raises the beacon
   only after its lobby exists and lowers it before stopping.
 - Viewer crashed with the beacon raised: the producer's connect finds no
-  lobby, so it lowers the beacon on the dead viewer's behalf, re-checks the
-  lobby (a viewer that came up meanwhile is found, or its new raise wakes
-  the producer) and sleeps without a timeout.
+  lobby, so it clears the beacon on the dead viewer's behalf
+  (`Beacon::clear_if_stale`, xshm 0.10: only when the process that raised
+  it is confirmed gone; a raise by a new viewer in between is restored by
+  xshm), re-checks the lobby (a viewer that came up meanwhile is found, or
+  its new raise wakes the producer) and sleeps without a timeout. The
+  producer never lowers or raises the lobby beacon itself. If the viewer
+  that raised it is still alive but has no lobby, the producer backs off
+  instead of spinning.
 - Connected: the producer sleeps on a condition variable woken by the
   profiler drain; a full xshm send queue (slow viewer) is waited out on the
   "space freed" event (`DispatchClientHandler::on_space_available`), not by
   sleeping. The viewer's session ingest thread is woken by channel
   messages; the UI by snapshot publication. All xshm threads (lobby,
-  channels) sleep until an event since xshm 0.9.
+  channels) sleep until an event.
 - Refused by the viewer (`BYE` with a rejection reason): the producer does
   not reconnect to that viewer — it sleeps until the viewer's generation
   ends (a generation beacon raised when the viewer stops) or the viewer
@@ -110,8 +120,9 @@ Russian); the xshm transport contract it builds on is `xshm/INTEROP.md`.
   watched (no PID, no access, another session) the wait is capped at the
   maximum backoff (30 s), then the producer goes back to the lobby beacon.
   A refusal sent right after the channel handshake (from
-  `on_client_connect`) always arrives (xshm 0.9 revision 2).
-- Any other failure (lobby busy, channel did not come up, send error,
+  `on_client_connect`) always arrives (xshm handshake revision 2+).
+- Any other failure (lobby busy or `AlreadyConnected`, more than 64
+  concurrent registrations at the viewer, channel did not come up, send error,
   channel dropped without `BYE` while the lobby is alive): exponential
   back-off 100 ms … 30 s with jitter, interrupted by stop; never an instant
   reconnect loop.
@@ -132,14 +143,24 @@ definitions and the history.
 
 ## Security model
 
-The lobby, the per-client channels and the beacons are named kernel objects
-created with a **NULL DACL** (xshm): any local process can open them — with
-a `Global\` lobby, from any session. There is **no authentication**: a local
-process can take the lobby name first (the second viewer then fails to
+The lobby, its mutex, the per-client channels and the beacons are named
+kernel objects created with the xshm 0.10 default policy
+`ObjectSecurity::CurrentUser`: the DACL grants the creating user and SYSTEM;
+a process of another user gets `ShmError::AccessDenied` (up to xshm 0.9 it
+was a NULL DACL — any process). The creator of an object picks the policy:
+the viewer with `ShmServer::start_with(lobby, &security)`, the producer with
+`ShmConfig::security`. A SYSTEM service streaming to a user's viewer over a
+`Global\` lobby works with the default as long as the viewer creates the
+objects; if the service may start first and create the beacon, give both
+sides the same policy (`ObjectSecurity::Everyone` or your own
+`Descriptor`). Sandboxed processes: `CurrentUserAllowLowIntegrity` or a
+`Descriptor`.
+
+There is **no authentication within one user account**: a process of the
+same user can take the lobby name first (the second viewer then fails to
 start), register as a producer, or open a channel if it guesses its random
-name. Do not stream secrets through `prof-shm`, and do not open a `Global\`
-lobby on a machine with untrusted users. The producer's stop signal is an
-unnamed event and cannot be opened from outside.
+name. Do not stream secrets through `prof-shm`. The producer's stop signal
+is an unnamed event and cannot be opened from outside.
 
 ## Tests
 
@@ -150,7 +171,10 @@ the viewer, history and live data arrive, viewer control is applied and an
 unknown call-site id is rejected, clean stop → `Exited`, reconnect to a new
 viewer with history, 2 000 call sites in one connection, a second viewer on a
 taken lobby fails and leaves the first intact, prompt stop in every state, a
-stale beacon is lowered and the producer sleeps until a viewer appears, a
+stale beacon raised by a dead process (a child test process) is cleared and
+the producer sleeps until a viewer appears, a live viewer's beacon is never
+lowered and attempts back off, an explicit `ObjectSecurity` on both sides
+connects, a
 closed session is not reopened until a new viewer generation, `on_demand`
 delivers the late-sink prelude, a foreign protocol revision gets `BYE` with
 reason and generation, a revision refusal sent from `on_client_connect` ends

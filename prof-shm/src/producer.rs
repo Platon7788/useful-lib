@@ -22,8 +22,10 @@
 //!   (`DispatchClientHandler::on_space_available`), без опроса;
 //! - вьюер ушёл или умер (xshm замечает смерть за 1–4 мс) — снова сон на
 //!   маяке, история продолжает копиться. Вьюер упал, не сбросив маяк, —
-//!   лобби нет: продюсер сам сбрасывает маяк, перепроверяет лобби и спит
-//!   до нового взвода;
+//!   лобби нет: продюсер сбрасывает маяк за него (`Beacon::clear_if_stale`
+//!   — только если процесса вьюера, взводившего маяк, больше нет),
+//!   перепроверяет лобби и спит до нового взвода; вьюер жив, а лобби нет —
+//!   отступ;
 //! - вьюер отказал (`BYE` с причиной: чужая ревизия протокола, сессию
 //!   закрыли во вьюере, ошибка) — сон до конца поколения этого вьюера (его
 //!   маяк поколения или смерть процесса; процесс не наблюдается — не
@@ -53,7 +55,7 @@ use prof_core::mem::{Definition, MAX_CALLSTACK_FRAMES};
 use prof_core::{Location, LocationId, Profiler, Sink, SinkId, Snapshot, ThreadDef};
 use xshm::{
     Beacon, ClientRegistration, DisconnectReason, DispatchClient, DispatchClientHandler,
-    DispatchClientOptions, ProcessExit, ShmError, Waitable,
+    DispatchClientOptions, ObjectSecurity, ProcessExit, ShmError, Waitable,
 };
 
 use crate::proto::{self, Bye, ByeReason, Control, Header};
@@ -88,6 +90,17 @@ pub struct ShmConfig {
     /// `Profiler::set_on_demand(true)` приложение без вьюера платит только
     /// выключенный путь. История при этом не ведётся.
     pub on_demand: bool,
+    /// Политика безопасности объектов, которые продюсер создаёт сам (xshm
+    /// 0.10): маяк лобби и маяк поколения, если продюсер открыл их раньше
+    /// вьюера, и мьютекс лобби, если вьюера ещё нет. Объекты, уже
+    /// созданные вьюером, открываются по его DACL. По умолчанию —
+    /// [`ObjectSecurity::CurrentUser`] (пользователь процесса + SYSTEM).
+    /// Продюсеру другого пользователя (служба SYSTEM в `Global\`), который
+    /// может стартовать раньше вьюера, нужна та же политика, что у вьюера
+    /// ([`ShmServer::start_with`](crate::ShmServer::start_with)), например
+    /// [`ObjectSecurity::Everyone`]: иначе вьюер получит `AccessDenied` на
+    /// маяке, созданном продюсером.
+    pub security: ObjectSecurity,
 }
 
 impl Default for ShmConfig {
@@ -99,6 +112,7 @@ impl Default for ShmConfig {
             history_bytes: 32 << 20,
             backlog_bytes: 32 << 20,
             on_demand: false,
+            security: ObjectSecurity::default(),
         }
     }
 }
@@ -441,7 +455,7 @@ impl ShmProducer {
             last_error: Mutex::new(None),
             seq: AtomicU32::new(0),
         });
-        let lobby = Beacon::open(&state.config.lobby)?;
+        let lobby = Beacon::open_with(&state.config.lobby, &state.config.security)?;
         let sink = Arc::new(Mutex::new(None));
         if !state.config.on_demand {
             *lock(&sink) = Some(profiler.add_sink(Box::new(ShmSink(Arc::clone(&state)))));
@@ -604,19 +618,29 @@ fn run(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>, lo
         }
         match session(state, profiler, sink) {
             Outcome::Stopped => return,
-            Outcome::NoLobby => {
-                // Сбросить маяк за упавшего вьюера и перепроверить: вьюер,
-                // поднявшийся в этот промежуток, взвёл маяк уже после
-                // создания лобби — его видно здесь, иначе разбудит новый
-                // взвод.
-                let _ = lobby.lower();
-                if DispatchClient::lobby_exists(&state.config.lobby) {
-                    // Лобби есть: вернуть маяк (его ждут и другие продюсеры)
-                    // и подключаться сразу.
-                    let _ = lobby.raise();
-                    skip_wait = true;
+            Outcome::NoLobby => match lobby.clear_if_stale() {
+                // Маяк взвёл упавший вьюер — сброшен. Взвод нового вьюера
+                // между проверкой и сбросом xshm возвращает сам (поколение
+                // маяка). `lower`/`raise` — только вьюеру: `lower` продюсера
+                // гасил бы маяк нового вьюера, `raise` публиковал бы PID
+                // продюсера как вьюера. Лобби уже есть — подключаться сразу,
+                // иначе ждать нового взвода.
+                Ok(true) => skip_wait = DispatchClient::lobby_exists(&state.config.lobby),
+                // Вьюер жив (или его не проверить — нет прав), а лобби нет:
+                // он уходит или маяк чужой. Маяк остаётся взведённым — без
+                // отступа это был бы холостой цикл.
+                Ok(false) => {
+                    if !DispatchClient::lobby_exists(&state.config.lobby) && !backoff.wait(state) {
+                        return;
+                    }
                 }
-            }
+                Err(err) => {
+                    state.record_failure(err);
+                    if !backoff.wait(state) {
+                        return;
+                    }
+                }
+            },
             Outcome::Ended { stable } => {
                 if stable {
                     backoff.reset();
@@ -661,9 +685,10 @@ fn wait_generation_end(
     server_pid: Option<u32>,
     backoff: &mut Backoff,
 ) -> bool {
-    let end = bye
-        .generation
-        .and_then(|g| Beacon::open(&proto::generation_name(&state.config.lobby, g)).ok());
+    let end = bye.generation.and_then(|g| {
+        let name = proto::generation_name(&state.config.lobby, g);
+        Beacon::open_with(&name, &state.config.security).ok()
+    });
     let exit = server_pid.and_then(ProcessExit::open);
     if end.is_none() && exit.is_none() {
         // Следить не за чем (вьюер старой версии, нет прав) — отступ.
@@ -729,10 +754,14 @@ fn session(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>
         response_timeout: Duration::from_secs(1),
         channel_timeout: Duration::from_secs(2),
         max_send_queue: MAX_SEND_QUEUE,
+        security: state.config.security.clone(),
         ..DispatchClientOptions::default()
     };
-    let registration =
-        ClientRegistration::new(std::process::id(), proto::PROTO_REV, app_name(state, profiler));
+    let registration = ClientRegistration::new(
+        std::process::id(),
+        proto::PROTO_REV,
+        app_name(state, profiler),
+    );
     let client = match DispatchClient::connect(&state.config.lobby, registration, handler, options)
     {
         Ok(client) => client,

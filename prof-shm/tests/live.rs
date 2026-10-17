@@ -337,15 +337,41 @@ fn stop_is_prompt_in_every_state() {
     drop(server);
 }
 
+/// Переменная окружения дочернего процесса [`beacon_raiser_child`].
+const RAISER_ENV: &str = "PROF_SHM_TEST_RAISE_BEACON";
+
+/// Дочерний процесс теста «упавшего вьюера»: взводит маяк лобби из
+/// [`RAISER_ENV`] и выходит, не сбросив его. Без переменной — пустой тест.
+#[test]
+fn beacon_raiser_child() {
+    if let Ok(lobby) = std::env::var(RAISER_ENV) {
+        Beacon::open(&lobby).unwrap().raise().unwrap();
+    }
+}
+
+/// Маяк лобби взвёл процесс, которого уже нет («вьюер упал, не сбросив
+/// маяк»). Событие и его состояние живут, пока открыт `keep`.
+fn raise_beacon_from_dead_process(lobby: &str, keep: &Beacon) {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "beacon_raiser_child", "--quiet"])
+        .env(RAISER_ENV, lobby)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "дочерний процесс: {status}");
+    assert!(keep.is_raised().unwrap());
+}
+
 /// Регрессия (аудит 2026-09-25): вьюер, упавший со взведённым маяком,
 /// заставлял продюсеров пробовать подключиться раз в секунду вечно.
-/// Теперь продюсер сбрасывает маяк за упавшего вьюера и спит до нового
+/// Теперь продюсер сбрасывает маяк за упавшего вьюера (xshm 0.10:
+/// `clear_if_stale` — процесса, взводившего маяк, нет) и спит до нового
 /// взвода.
 #[test]
 fn stale_beacon_is_lowered_and_the_producer_sleeps_until_a_viewer_appears() {
     let lobby = lobby();
     let beacon = Beacon::open(&lobby).unwrap();
-    beacon.raise().unwrap(); // «вьюер упал, не сбросив маяк»
+    raise_beacon_from_dead_process(&lobby, &beacon);
     let p = profiler();
     let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
     until("маяк сброшен продюсером", || {
@@ -361,6 +387,51 @@ fn stale_beacon_is_lowered_and_the_producer_sleeps_until_a_viewer_appears() {
     );
     let server = ShmServer::start(&lobby).unwrap();
     until("подключение к новому вьюеру", || producer.is_connected());
+    assert_eq!(first_session(&server).status(), SessionStatus::Streaming);
+}
+
+/// xshm 0.10: маяк живого вьюера продюсер не гасит, даже если лобби нет
+/// (до 0.10 продюсер делал `lower` — и гасил маяк вьюера, поднявшегося за
+/// мгновение до сброса). Маяк остаётся взведённым, а продюсер не крутится
+/// в холостом цикле: между попытками — отступ.
+#[test]
+fn live_viewer_beacon_is_not_lowered_and_attempts_back_off() {
+    let lobby = lobby();
+    let beacon = Beacon::open(&lobby).unwrap();
+    beacon.raise().unwrap(); // «вьюер» — этот процесс, он жив
+    let p = profiler();
+    let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
+    stays(
+        "маяк живого вьюера взведён",
+        Duration::from_millis(400),
+        || beacon.is_raised().unwrap(),
+    );
+    let st = producer.stats();
+    assert_eq!((st.connects, st.failures), (0, 0), "{st:?}");
+    assert!(producer.last_error().is_none());
+
+    // Лобби появилось — продюсер подключается после очередного отступа.
+    let server = ShmServer::start(&lobby).unwrap();
+    until("подключение", || producer.is_connected());
+    assert_eq!(first_session(&server).status(), SessionStatus::Streaming);
+}
+
+/// Политика безопасности объектов задаётся с обеих сторон и не мешает
+/// подключению.
+#[test]
+fn explicit_object_security_connects() {
+    let lobby = lobby();
+    let p = profiler();
+    let producer = ShmProducer::start(
+        &p,
+        ShmConfig {
+            security: prof_shm::ObjectSecurity::Everyone,
+            ..config(&lobby)
+        },
+    )
+    .unwrap();
+    let server = ShmServer::start_with(&lobby, &prof_shm::ObjectSecurity::Everyone).unwrap();
+    until("подключение", || producer.is_connected());
     assert_eq!(first_session(&server).status(), SessionStatus::Streaming);
 }
 
@@ -594,6 +665,10 @@ fn heavy_stream_is_lossless_under_backpressure() {
     fill(HISTORY);
     let server = ShmServer::start(&lobby).unwrap();
     let s = first_session(&server);
+    // Под нагрузкой (параллельные тесты) регистрация может не уложиться в
+    // `lobby_timeout` продюсера (200 мс): он штатно повторяет после отступа,
+    // ничего не теряя. Проверяется передача — ошибки только до подключения.
+    let failures_before = producer.stats().failures;
     fill(LIVE);
     let deadline = Instant::now() + Duration::from_secs(60);
     while s.live().read().zone_count() < HISTORY + LIVE {
@@ -615,7 +690,8 @@ fn heavy_stream_is_lossless_under_backpressure() {
     assert_eq!(st.dropped_blocks, 0, "без потерь у продюсера");
     assert_eq!(s.stats().lost_messages, 0, "без потерь в транспорте");
     assert_eq!(s.stats().dropped_blocks, 0, "без потерь при приёме");
-    assert_eq!(st.failures, 0);
+    assert_eq!(st.failures, failures_before, "ошибок после подключения нет");
+    assert_eq!(st.connects, 1, "одна сессия, без переподключений");
     eprintln!("heavy: {st:?}");
 }
 
