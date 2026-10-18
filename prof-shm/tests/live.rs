@@ -13,7 +13,10 @@ use prof_core::{
 };
 use prof_shm::proto::{self, Bye, ByeReason, Header};
 use prof_shm::{Control, SessionStatus, ShmConfig, ShmProducer, ShmServer};
-use xshm::{Beacon, ClientRegistration, DispatchClient, DispatchClientHandler};
+use xshm::c_core::{
+    Beacon, Client, ClientEvent, ClientSender, ClientWorker, DispatchClientOptions, DispatchEvent,
+    DispatchOptions, DispatchPeer, DispatchSender, DispatchWorker, QueueLimits,
+};
 
 fn lobby() -> String {
     static N: AtomicU32 = AtomicU32::new(0);
@@ -542,28 +545,52 @@ struct RawClient {
     down: AtomicU32,
 }
 
-impl DispatchClientHandler for RawClient {
-    fn on_connect(&self, _id: u32, _channel: &str) {
-        self.up.fetch_add(1, Ordering::AcqRel);
+struct RawTransport {
+    worker: Mutex<ClientWorker>,
+    sender: ClientSender,
+}
+impl RawTransport {
+    fn stop(&self) {
+        self.worker.lock().unwrap().stop().unwrap();
     }
-    fn on_disconnect(&self) {
-        self.down.fetch_add(1, Ordering::AcqRel);
-    }
-    fn on_message(&self, data: &[u8]) {
-        self.got.lock().unwrap().push(data.to_vec());
+    fn try_send(&self, data: &[u8]) -> xshm::c_core::Result<()> {
+        self.sender.submit_lossless(data)?.wait()
     }
 }
-
-fn raw_client(lobby: &str, revision: u16) -> (DispatchClient, Arc<RawClient>) {
+fn raw_client(lobby: &str, revision: u16) -> (RawTransport, Arc<RawClient>) {
     let h = Arc::new(RawClient::default());
-    let c = DispatchClient::connect(
+    let events = h.clone();
+    let (client, _) = Client::connect_dispatch(
         lobby,
-        ClientRegistration::new(std::process::id(), revision, "raw"),
-        h.clone(),
-        xshm::DispatchClientOptions::default(),
+        revision,
+        "raw",
+        DispatchClientOptions::default(),
+        None,
     )
     .unwrap();
-    (c, h)
+    let worker = ClientWorker::spawn(
+        client,
+        QueueLimits::default(),
+        move |_, event| match event {
+            ClientEvent::Connected { .. } => {
+                events.up.fetch_add(1, Ordering::AcqRel);
+            }
+            ClientEvent::Disconnected { .. } => {
+                events.down.fetch_add(1, Ordering::AcqRel);
+            }
+            ClientEvent::Message { data } => events.got.lock().unwrap().push(data.to_vec()),
+            _ => {}
+        },
+    )
+    .unwrap();
+    let sender = worker.sender();
+    (
+        RawTransport {
+            worker: Mutex::new(worker),
+            sender,
+        },
+        h,
+    )
 }
 
 fn raw_message(ty: u8, seq: u32, payload: &[u8]) -> Vec<u8> {
@@ -698,19 +725,13 @@ fn heavy_stream_is_lossless_under_backpressure() {
 /// Вьюер другой ревизии (моделируется сырым `DispatchServer`): отказывает
 /// `BYE(Revision, g)` прямо в `on_client_connect`, как `refuse`.
 struct NewerViewer {
-    server: std::sync::OnceLock<std::sync::Weak<xshm::DispatchServer>>,
     generation: u64,
     registrations: AtomicU32,
 }
 
-impl xshm::DispatchHandler for NewerViewer {
-    fn on_client_connect(&self, client_id: u32, _info: &ClientRegistration) {
+impl NewerViewer {
+    fn on_client_connect(&self, sender: &DispatchSender, peer: &DispatchPeer) {
         self.registrations.fetch_add(1, Ordering::AcqRel);
-        let server = self
-            .server
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-            .unwrap();
         let mut msg = Vec::new();
         Header {
             ty: proto::BYE,
@@ -723,11 +744,9 @@ impl xshm::DispatchHandler for NewerViewer {
             generation: Some(self.generation),
         }
         .encode(&mut msg);
-        let _ = server.try_send_to(client_id, &msg);
-        let _ = server.disconnect_client(client_id);
+        let _ = sender.submit_try_send(peer, &msg);
+        let _ = sender.submit_disconnect(peer);
     }
-    fn on_client_disconnect(&self, _client_id: u32) {}
-    fn on_message(&self, _client_id: u32, _data: &[u8]) {}
 }
 
 /// Регрессия (xshm, ревизия 2 от 25.09.2026): отказ из `on_client_connect`
@@ -743,14 +762,21 @@ fn revision_refusal_from_on_client_connect_is_a_rejection() {
     let generation_end = Beacon::open(&proto::generation_name(&lobby, generation)).unwrap();
     generation_end.lower().unwrap();
     let viewer = Arc::new(NewerViewer {
-        server: std::sync::OnceLock::new(),
         generation,
         registrations: AtomicU32::new(0),
     });
-    let server =
-        xshm::DispatchServer::start(&lobby, viewer.clone(), xshm::DispatchOptions::default())
-            .unwrap();
-    viewer.server.set(Arc::downgrade(&server)).unwrap();
+    let handler = viewer.clone();
+    let mut server = DispatchWorker::start(
+        &lobby,
+        DispatchOptions::default(),
+        QueueLimits::default(),
+        move |sender, event| {
+            if let DispatchEvent::Connected { peer, .. } = event {
+                handler.on_client_connect(sender, &peer);
+            }
+        },
+    )
+    .unwrap();
     let beacon = Beacon::open(&lobby).unwrap();
     beacon.raise().unwrap();
 
@@ -774,5 +800,45 @@ fn revision_refusal_from_on_client_connect_is_a_rejection() {
     });
     drop(producer);
     beacon.lower().unwrap();
-    server.stop();
+    server.stop().unwrap();
+}
+
+/// Собственный дескриптор передаётся C-ядру и работает для маяков, лобби
+/// и созданного позднее канала. Команда подтверждается фактической отправкой.
+#[test]
+fn descriptor_security_and_control_completion_use_the_c_core() {
+    let lobby = lobby();
+    let mut bytes = vec![0; 20];
+    bytes[0] = 1;
+    bytes[2] = 4;
+    bytes[3] = 0x80;
+    let security = prof_shm::ObjectSecurity::Descriptor(bytes.into());
+    let server = ShmServer::start_with(&lobby, &security).unwrap();
+    let p = profiler();
+    let producer = ShmProducer::start(
+        &p,
+        ShmConfig {
+            security,
+            ..config(&lobby)
+        },
+    )
+    .unwrap();
+    let session = first_session(&server);
+    session
+        .send_control(Control::CallsiteState(
+            LocationId::from_raw(0xFFFF_FFFE),
+            CallsiteState::Off,
+        ))
+        .unwrap()
+        .wait_timeout(Duration::from_secs(5))
+        .unwrap();
+    until(
+        "команда принята и проверена продюсером",
+        || producer.stats().rejected_controls == 1,
+    );
+    drop(producer);
+    until("сессия завершилась", || {
+        session.status() == SessionStatus::Exited
+    });
+    assert_eq!(session.stats().lost_messages, 0);
 }

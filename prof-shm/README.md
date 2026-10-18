@@ -4,6 +4,29 @@ Live transport of `prof-core` recordings from an application to an external
 viewer over shared memory (`xshm`, SPEC §7). Windows only (like xshm); on
 other targets the crate is empty.
 
+## C core migration (working branch)
+
+This branch uses `xshm::c_core` over the single C implementation in
+`xhook/ipc` (xipc 2.2 or later). The temporary sibling dependency is
+`../../xshm-c-core`; it will return to `../../xshm` when the coordinated
+migration is complete. Set exactly one build input:
+
+```powershell
+$env:XIPC_SOURCE_DIR = 'D:/GitHub/VsProjects/xhook/ipc'
+# Or XIPC_SDK_PREFIX pointing to an installed hosted Release SDK.
+cargo test -p prof-shm -- --test-threads=1
+```
+
+The SDK must match the target architecture and Rust's static/dynamic CRT
+setting. CMake and MSVC are required for the source build.
+
+`Session::send_control` now returns `CommandCompletion`: queue admission
+and the actual C send result are separate. Drop the receipt for asynchronous
+submission, or use `wait_timeout` outside transport callbacks. A timeout
+or dropping the receipt does not cancel the command. `last_error` returns
+`Option<Arc<ShmError>>`, preserving the underlying error without copying it.
+Transport workers inherit the profiler's thread startup hook.
+
 ## In the application
 
 ```rust
@@ -42,14 +65,16 @@ for session in server.sessions() {
     let capture = session.live().read(); // Arc<Capture> snapshot, never waits
     // session.name(), pid(), status(): Streaming / Exited / Crashed, stats()
 }
-session.send_control(prof_shm::Control::CallsiteState(id, CallsiteState::Off))?;
+let sent = session.send_control(prof_shm::Control::CallsiteState(id, CallsiteState::Off))?;
+// Outside a transport callback: check the actual C send (not peer acknowledgement).
+sent.wait_timeout(std::time::Duration::from_secs(1))?;
 server.disconnect_session(session.id()); // tab closed: BYE "closed", disconnect, drop from the list
 server.remove_session(session.id());     // forget a finished session
 ```
 
 Each session owns a `prof_core::LiveCapture` (ingest thread, published
 snapshots, retention, pause, `set_on_change`). A session whose process
-exited (`Exited`) or died (`Crashed`, noticed by xshm in 1–4 ms) keeps its
+exited (`Exited`) or died (`Crashed`, detected through the process exit signal) keeps its
 history for analysis and saving until `remove_session`. The session inbox
 is bounded (`INBOX_LIMIT`, 64 MiB between ingest wake-ups): thread blocks
 beyond it are dropped and counted (`SessionStats::dropped_blocks`), the
@@ -59,7 +84,7 @@ capture sees the `seq` gap; definitions are never dropped.
 
 Message = 8-byte header (`magic 'PF'`, type, flags, per-connection `seq`
 starting at 0 — a lost first message is visible too) + payload, the whole
-message ≤ 65 535 bytes (`xshm::MAX_MESSAGE_SIZE`).
+message ≤ 65 535 bytes (`prof_shm::proto::MAX_MESSAGE_SIZE`).
 
 Producer → viewer, in this order: `HELLO` (stream header; nothing is
 accepted before it, a broken `HELLO` is refused), `DEFS` × N (one
@@ -153,7 +178,7 @@ the viewer with `ShmServer::start_with(lobby, &security)`, the producer with
 `Global\` lobby works with the default as long as the viewer creates the
 objects; if the service may start first and create the beacon, give both
 sides the same policy (`ObjectSecurity::Everyone` or your own
-`Descriptor`). Sandboxed processes: `CurrentUserAllowLowIntegrity` or a
+`Descriptor`). Sandboxed processes: `CurrentUserAllowLow` or a
 `Descriptor`.
 
 There is **no authentication within one user account**: a process of the

@@ -1,13 +1,13 @@
 //! Сервер во вьюере: лобби, сессии, живые истории (SPEC §7.2, §7.6).
 //!
-//! [`ShmServer::start`] поднимает лобби xshm (`DispatchServer`, синхронно:
+//! [`ShmServer::start`] поднимает лобби xshm (`DispatchWorker`, синхронно:
 //! занятое имя — ошибка) и **после этого** взводит маяк: продюсеры, спящие
 //! на нём, просыпаются и подключаются. Каждое приложение — [`Session`] со
 //! своей живой историей ([`prof_core::LiveCapture`]): сообщения из канала
 //! складываются во входящий слив и будят поток приёма сессии (всё по
 //! событиям; UI читает опубликованные снимки и получает событие
 //! публикации). Процесс вышел штатно — [`SessionStatus::Exited`], умер —
-//! [`SessionStatus::Crashed`] (xshm замечает за 1–4 мс): история остаётся
+//! [`SessionStatus::Crashed`] (по сигналу завершения процесса): история остаётся
 //! для анализа и сохранения.
 //!
 //! Отказы продюсеру — `BYE` с причиной и поколением этого вьюера (продюсер
@@ -21,14 +21,15 @@
 
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use prof_core::format::{BlockMeta, BlockReader, StreamInfo};
 use prof_core::{CollectorStats, LiveCapture, LiveSource, LiveWaker, Snapshot, WireBlock};
-use xshm::{
-    Beacon, ClientRegistration, DisconnectReason, DispatchHandler, DispatchOptions, DispatchServer,
-    ObjectSecurity, ShmError,
+use xshm::c_core::{
+    Beacon, ChannelConfig, CommandCompletion, DisconnectReason, DispatchEvent, DispatchOptions,
+    DispatchPeer, DispatchSender, DispatchWorker, Error as ShmError, QueueLimits, Registration,
+    Security as ObjectSecurity,
 };
 
 use crate::proto::{self, Bye, ByeReason, Control, Header};
@@ -64,7 +65,7 @@ pub struct SessionStats {
     pub lost_messages: u64,
     /// История продюсера передана, дальше — живые данные.
     pub backlog_done: bool,
-    /// Отправлено команд.
+    /// Команд принято в локальную очередь; фактический результат — в подтверждении.
     pub controls: u64,
     /// Блоков выброшено при приёме: входящий слив переполнен
     /// ([`INBOX_LIMIT`]) или блок не разобрался.
@@ -117,7 +118,8 @@ pub struct Session {
     waker: LiveWaker,
     stats: Mutex<SessionStats>,
     expected_seq: Mutex<Option<u32>>,
-    server: Weak<DispatchServer>,
+    sender: DispatchSender,
+    peer: DispatchPeer,
     generation: u64,
     out_seq: AtomicU32,
 }
@@ -181,25 +183,28 @@ impl Session {
         *lock(&self.stats)
     }
 
-    /// Отправить команду приложению (управление записью).
+    /// Поставить команду приложению в очередь (управление записью).
+    /// Возвращённое подтверждение позволяет проверить фактическую отправку
+    /// C-ядром, включая заполненное кольцо. Drop подтверждения не отменяет
+    /// команду. В callback сервера используйте неблокирующий try_result;
+    /// синхронно ждать собственный поток нельзя.
     ///
     /// # Errors
     ///
     /// Сессия уже не подключена, очередь канала полна.
-    pub fn send_control(&self, control: Control) -> Result<(), ShmError> {
+    pub fn send_control(&self, control: Control) -> Result<CommandCompletion, ShmError> {
         if self.status() != SessionStatus::Streaming {
-            return Err(ShmError::NotConnected);
+            return Err(ShmError::Disconnected(DisconnectReason::Local));
         }
         let mut payload = Vec::with_capacity(16);
         control.encode(&mut payload);
-        self.send(proto::CONTROL, &payload)?;
+        let completion = self.send(proto::CONTROL, &payload)?;
         lock(&self.stats).controls += 1;
-        Ok(())
+        Ok(completion)
     }
 
     /// Сообщение приложению (номер — свой счётчик вьюера, с 0).
-    fn send(&self, ty: u8, payload: &[u8]) -> Result<(), ShmError> {
-        let server = self.server.upgrade().ok_or(ShmError::NotConnected)?;
+    fn send(&self, ty: u8, payload: &[u8]) -> Result<CommandCompletion, ShmError> {
         let mut msg = Vec::with_capacity(proto::HEADER + payload.len());
         Header {
             ty,
@@ -208,19 +213,19 @@ impl Session {
         }
         .write(&mut msg);
         msg.extend_from_slice(payload);
-        server.try_send_to(self.id, &msg)
+        self.sender.submit_try_send(&self.peer, &msg)
     }
 
     /// `BYE` с причиной и поколением вьюера (одна попытка: канал сейчас
     /// будет закрыт; xshm дописывает принятое до закрытия).
-    fn send_bye(&self, reason: ByeReason) {
+    fn send_bye(&self, reason: ByeReason) -> Option<CommandCompletion> {
         let mut payload = Vec::with_capacity(9);
         Bye {
             reason,
             generation: Some(self.generation),
         }
         .encode(&mut payload);
-        let _ = self.send(proto::BYE, &payload);
+        self.send(proto::BYE, &payload).ok()
     }
 
     fn set_status(&self, status: SessionStatus) {
@@ -374,7 +379,6 @@ fn push(inbox: &mut Inbox, block: &[u8], always: bool) -> bool {
 struct Shared {
     sessions: Mutex<Vec<Arc<Session>>>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    server: OnceLock<Weak<DispatchServer>>,
     /// Поколение этого вьюера (случайное; в `BYE` отказа).
     generation: u64,
 }
@@ -395,18 +399,8 @@ impl Shared {
             .cloned()
     }
 
-    /// Сервер лобби. Колбэки приходят только после `DispatchServer::start`,
-    /// а `ShmServer::start` кладёт его сюда сразу после — ожидание
-    /// мгновенное.
-    fn server(&self) -> Option<Arc<DispatchServer>> {
-        self.server.wait().upgrade()
-    }
-
     /// Отказать клиенту без сессии: `BYE` с причиной и отключение.
-    fn refuse(&self, client_id: u32, reason: ByeReason) {
-        let Some(server) = self.server() else {
-            return;
-        };
+    fn refuse(&self, sender: &DispatchSender, peer: &DispatchPeer, reason: ByeReason) {
         let mut msg = Vec::with_capacity(proto::HEADER + 9);
         Header {
             ty: proto::BYE,
@@ -419,26 +413,27 @@ impl Shared {
             generation: Some(self.generation),
         }
         .encode(&mut msg);
-        let _ = server.try_send_to(client_id, &msg);
-        let _ = server.disconnect_client(client_id);
+        let _ = sender.submit_try_send(peer, &msg);
+        let _ = sender.submit_disconnect(peer);
     }
 }
 
 struct Handler(Arc<Shared>);
 
-impl DispatchHandler for Handler {
-    fn on_client_connect(&self, client_id: u32, info: &ClientRegistration) {
+impl Handler {
+    fn on_client_connect(&self, sender: &DispatchSender, peer: DispatchPeer, info: &Registration) {
+        let client_id = peer.client_id();
         if info.revision != proto::PROTO_REV {
             // Чужая версия протокола: отказ с причиной — продюсер не будет
             // переподключаться к этому вьюеру.
-            self.0.refuse(client_id, ByeReason::Revision);
+            self.0.refuse(sender, &peer, ByeReason::Revision);
             return;
         }
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let waker = LiveCapture::waker();
         let Ok(live) = LiveCapture::new(Box::new(InboxSource(Arc::clone(&inbox))), &waker) else {
             // Приём не создался (поток ОС) — не оставлять клиента висеть.
-            self.0.refuse(client_id, ByeReason::Error);
+            self.0.refuse(sender, &peer, ByeReason::Error);
             return;
         };
         let session = Arc::new(Session {
@@ -452,16 +447,13 @@ impl DispatchHandler for Handler {
             waker,
             stats: Mutex::new(SessionStats::default()),
             expected_seq: Mutex::new(None),
-            server: self.0.server.wait().clone(),
+            sender: sender.clone(),
+            peer,
             generation: self.0.generation,
             out_seq: AtomicU32::new(0),
         });
         lock(&self.0.sessions).push(session);
         self.0.changed();
-    }
-
-    fn on_client_disconnect(&self, client_id: u32) {
-        self.on_client_disconnect_reason(client_id, DisconnectReason::Graceful);
     }
 
     fn on_client_disconnect_reason(&self, client_id: u32, reason: DisconnectReason) {
@@ -491,17 +483,15 @@ impl DispatchHandler for Handler {
             return;
         }
         if let Err(reason) = s.receive(data) {
-            s.send_bye(reason);
-            if let Some(server) = self.0.server() {
-                let _ = server.disconnect_client(client_id);
-            }
+            let _ = s.send_bye(reason);
+            let _ = s.sender.submit_disconnect(&s.peer);
         }
     }
 }
 
 /// Сервер вьюера (см. модуль).
 pub struct ShmServer {
-    dispatch: Arc<DispatchServer>,
+    dispatch: Mutex<DispatchWorker>,
     beacon: Beacon,
     /// Взводится при остановке: продюсеры, получившие отказ, просыпаются.
     generation_end: Beacon,
@@ -539,8 +529,8 @@ impl ShmServer {
     }
 
     /// [`ShmServer::start`] с политикой безопасности `security` для лобби,
-    /// его мьютекса, каналов сессий, маяка лобби и маяка поколения (xshm
-    /// 0.10). Продюсер другого пользователя — служба SYSTEM при вьюере
+    /// его мьютекса, каналов сессий, маяка лобби и маяка поколения через
+    /// C-ядро. Продюсер другого пользователя — служба SYSTEM при вьюере
     /// пользователя в `Global\` — подключается и при политике по умолчанию
     /// (SYSTEM в неё входит); продюсеру другого обычного пользователя или
     /// из песочницы нужна [`ObjectSecurity::Everyone`],
@@ -570,37 +560,55 @@ impl ShmServer {
 
     fn start_quiet(lobby: &str, security: &ObjectSecurity) -> Result<Self, ShmError> {
         let generation = random_generation();
-        let generation_end =
-            Beacon::open_with(&proto::generation_name(lobby, generation), security)?;
+        let generation_end = Beacon::open_with(
+            &proto::generation_name(lobby, generation),
+            security.clone(),
+            None,
+        )?;
         generation_end.lower()?;
         let shared = Arc::new(Shared {
             sessions: Mutex::new(Vec::new()),
             on_change: Mutex::new(None),
-            server: OnceLock::new(),
             generation,
         });
         // Лобби создаётся синхронно: занято — ошибка здесь, до маяка.
-        let dispatch = DispatchServer::start(
+        let handler = Handler(Arc::clone(&shared));
+        let mut dispatch = DispatchWorker::start(
             lobby,
-            Arc::new(Handler(Arc::clone(&shared))),
             DispatchOptions {
-                security: security.clone(),
+                channel: ChannelConfig {
+                    security: security.clone(),
+                    ..ChannelConfig::default()
+                },
                 ..DispatchOptions::default()
             },
+            QueueLimits::default(),
+            move |sender, event| match event {
+                DispatchEvent::Connected { peer, registration } => {
+                    handler.on_client_connect(sender, peer, &registration)
+                }
+                DispatchEvent::Message { peer, data, .. } => {
+                    handler.on_message(peer.client_id(), data)
+                }
+                DispatchEvent::Disconnected { peer, reason, .. } => {
+                    handler.on_client_disconnect_reason(peer.client_id(), reason)
+                }
+                _ => {}
+            },
         )?;
-        // Сразу, до всего, что может не удаться: колбэки ждут этого значения.
-        let _ = shared.server.set(Arc::downgrade(&dispatch));
         // Маяк — строго после создания лобби: проснувшийся продюсер его
         // застанет.
-        let beacon = match Beacon::open_with(lobby, security).and_then(|b| b.raise().map(|()| b)) {
+        let beacon = match Beacon::open_with(lobby, security.clone(), None)
+            .and_then(|b| b.raise().map(|()| b))
+        {
             Ok(b) => b,
             Err(err) => {
-                dispatch.stop();
+                let _ = dispatch.stop();
                 return Err(err);
             }
         };
         Ok(Self {
-            dispatch,
+            dispatch: Mutex::new(dispatch),
             beacon,
             generation_end,
             shared,
@@ -648,8 +656,8 @@ impl ShmServer {
             return false;
         };
         if s.status() == SessionStatus::Streaming {
-            s.send_bye(ByeReason::Closed);
-            let _ = self.dispatch.disconnect_client(id);
+            let _ = s.send_bye(ByeReason::Closed);
+            let _ = s.sender.submit_disconnect(&s.peer);
             if s.status() == SessionStatus::Streaming {
                 s.set_status(SessionStatus::Exited);
             }
@@ -672,12 +680,15 @@ impl Drop for ShmServer {
         // Сначала маяк: новые продюсеры не просыпаются к уходящему вьюеру.
         let _ = self.beacon.lower();
         // Штатное прощание: xshm дописывает его в канал перед закрытием.
+        let deadline = Instant::now() + std::time::Duration::from_millis(100);
         for s in self.sessions() {
-            if s.status() == SessionStatus::Streaming {
-                s.send_bye(ByeReason::Normal);
+            if s.status() == SessionStatus::Streaming
+                && let Some(completion) = s.send_bye(ByeReason::Normal)
+            {
+                let _ = completion.wait_timeout(deadline.saturating_duration_since(Instant::now()));
             }
         }
-        self.dispatch.stop();
+        let _ = lock(&self.dispatch).stop();
         // Поколение кончилось: продюсеры, которым этот вьюер отказал, снова
         // ждут маяк.
         let _ = self.generation_end.raise();

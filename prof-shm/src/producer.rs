@@ -19,8 +19,8 @@
 //!   живые блоки: спит на условной переменной, будит слив профайлера;
 //! - отправка — только `try_send` (без перезаписи непрочитанного); очередь
 //!   xshm полна — сон до события «вьюер освободил место»
-//!   (`DispatchClientHandler::on_space_available`), без опроса;
-//! - вьюер ушёл или умер (xshm замечает смерть за 1–4 мс) — снова сон на
+//!   (`ClientEvent::QueueAvailable`), без опроса;
+//! - вьюер ушёл или умер (C-ядро замечает смерть по сигналу процесса) — снова сон на
 //!   маяке, история продолжает копиться. Вьюер упал, не сбросив маяк, —
 //!   лобби нет: продюсер сбрасывает маяк за него (`Beacon::clear_if_stale`
 //!   — только если процесса вьюера, взводившего маяк, больше нет),
@@ -53,9 +53,11 @@ use std::time::{Duration, Instant};
 use prof_core::format::{BlockWriter, MAX_BLOCK_BYTES, MAX_BUILD_ID_BYTES, PlotDef};
 use prof_core::mem::{Definition, MAX_CALLSTACK_FRAMES};
 use prof_core::{Location, LocationId, Profiler, Sink, SinkId, Snapshot, ThreadDef};
-use xshm::{
-    Beacon, ClientRegistration, DisconnectReason, DispatchClient, DispatchClientHandler,
-    DispatchClientOptions, ObjectSecurity, ProcessExit, ShmError, Waitable,
+use std::os::windows::io::AsHandle;
+use xshm::c_core::{
+    Beacon, CancellationToken, Client, ClientEvent, ClientSender, ClientWorker,
+    DispatchClientOptions, Error as ShmError, ProcessExit, QueueLimits, Security as ObjectSecurity,
+    Wait, lobby_exists, wait_any,
 };
 
 use crate::proto::{self, Bye, ByeReason, Control, Header};
@@ -64,8 +66,6 @@ use crate::proto::{self, Bye, ByeReason, Control, Header};
 const CHUNK_BYTES: usize = 1 << 20;
 /// Очередь xshm (сообщений ≤ 64 КиБ): вдвое больше кольца канала (2 МиБ).
 const MAX_SEND_QUEUE: usize = 64;
-/// Сколько ждать подъёма выделенного канала после регистрации.
-const CHANNEL_UP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Отступ после ошибки: от…
 const BACKOFF_MIN: Duration = Duration::from_millis(100);
 /// …до.
@@ -90,8 +90,8 @@ pub struct ShmConfig {
     /// `Profiler::set_on_demand(true)` приложение без вьюера платит только
     /// выключенный путь. История при этом не ведётся.
     pub on_demand: bool,
-    /// Политика безопасности объектов, которые продюсер создаёт сам (xshm
-    /// 0.10): маяк лобби и маяк поколения, если продюсер открыл их раньше
+    /// Политика безопасности объектов, которые продюсер создаёт сам через C-ядро:
+    /// маяк лобби и маяк поколения, если продюсер открыл их раньше
     /// вьюера, и мьютекс лобби, если вьюера ещё нет. Объекты, уже
     /// созданные вьюером, открываются по его DACL. По умолчанию —
     /// [`ObjectSecurity::CurrentUser`] (пользователь процесса + SYSTEM).
@@ -184,8 +184,6 @@ struct Queue {
     tables: Option<Tables>,
     /// Идёт передача вьюеру: новые блоки — и в очередь отправки.
     streaming: bool,
-    /// Канал поднят (событие xshm `on_connect`).
-    channel_up: bool,
     /// Канал разорван (или вьюер прислал `BYE`).
     disconnected: bool,
     /// `BYE` вьюера в этом подключении.
@@ -234,9 +232,9 @@ struct State {
     queue: Mutex<Queue>,
     cv: Condvar,
     /// Безымянный сигнал остановки (рядом с маяком лобби в `wait_any`).
-    stop_beacon: Beacon,
+    stop_beacon: CancellationToken,
     stats: Mutex<ShmStats>,
-    last_error: Mutex<Option<ShmError>>,
+    last_error: Mutex<Option<Arc<ShmError>>>,
     /// Номер следующего сообщения в подключении.
     seq: AtomicU32,
 }
@@ -257,14 +255,14 @@ impl State {
     /// Неудачная попытка: счётчик и последняя ошибка.
     fn record_failure(&self, err: ShmError) {
         lock(&self.stats).failures += 1;
-        *lock(&self.last_error) = Some(err);
+        *lock(&self.last_error) = Some(Arc::new(err));
     }
 
     /// Ожидание ОС невозможно — поток передачи останавливается (без
     /// холостого цикла); видно в статистике.
     fn halt(&self, err: ShmError) {
         lock(&self.stats).halted = true;
-        *lock(&self.last_error) = Some(err);
+        *lock(&self.last_error) = Some(Arc::new(err));
     }
 }
 
@@ -373,17 +371,9 @@ impl Handler {
     }
 }
 
-impl DispatchClientHandler for Handler {
-    fn on_connect(&self, _client_id: u32, _channel_name: &str) {
-        self.update(|q| q.channel_up = true);
-    }
-
+impl Handler {
     fn on_disconnect(&self) {
         self.update(|q| q.disconnected = true);
-    }
-
-    fn on_disconnect_reason(&self, _reason: DisconnectReason) {
-        self.on_disconnect();
     }
 
     fn on_space_available(&self) {
@@ -450,12 +440,12 @@ impl ShmProducer {
             config,
             queue: Mutex::new(Queue::default()),
             cv: Condvar::new(),
-            stop_beacon: Beacon::unnamed()?,
+            stop_beacon: CancellationToken::new()?,
             stats: Mutex::new(ShmStats::default()),
             last_error: Mutex::new(None),
             seq: AtomicU32::new(0),
         });
-        let lobby = Beacon::open_with(&state.config.lobby, &state.config.security)?;
+        let lobby = Beacon::open_with(&state.config.lobby, state.config.security.clone(), None)?;
         let sink = Arc::new(Mutex::new(None));
         if !state.config.on_demand {
             *lock(&sink) = Some(profiler.add_sink(Box::new(ShmSink(Arc::clone(&state)))));
@@ -476,10 +466,7 @@ impl ShmProducer {
                 if let Some(id) = lock(&sink).take() {
                     profiler.remove_sink(id);
                 }
-                return Err(ShmError::WindowsError {
-                    code: e.raw_os_error().map_or(u32::MAX, |c| c as u32),
-                    context: "spawn prof-shm",
-                });
+                return Err(ShmError::Os(e));
             }
         };
         Ok(Self {
@@ -498,7 +485,7 @@ impl ShmProducer {
 
     /// Последняя ошибка передачи (подключение, канал, ожидание ОС).
     #[must_use]
-    pub fn last_error(&self) -> Option<ShmError> {
+    pub fn last_error(&self) -> Option<Arc<ShmError>> {
         lock(&self.state.last_error).clone()
     }
 
@@ -519,7 +506,7 @@ impl ShmProducer {
         // засыпает под тем же мьютексом, пробуждение не теряется.
         lock(&self.state.queue).stop = true;
         self.state.cv.notify_all();
-        let _ = self.state.stop_beacon.raise();
+        let _ = self.state.stop_beacon.cancel();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -557,9 +544,9 @@ impl Backoff {
         let spread = base.as_millis().max(4) as u64 / 2;
         let jitter = random_u64() % spread;
         let delay = base - Duration::from_millis(spread / 2) + Duration::from_millis(jitter);
-        match state.stop_beacon.wait(Some(delay)) {
-            Ok(true) => false,
-            Ok(false) => !state.stopped(),
+        match wait_any(&[&state.stop_beacon], Wait::For(delay)) {
+            Ok(_) => false,
+            Err(ShmError::Timeout) => !state.stopped(),
             Err(err) => {
                 state.halt(err);
                 false
@@ -606,8 +593,8 @@ fn run(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>, lo
     loop {
         if !skip_wait {
             // Ждать вьюер или остановку — без опроса и без таймаута.
-            match Beacon::wait_any(&[&state.stop_beacon, lobby], None) {
-                Ok(Some(1)) => {}
+            match wait_any(&[&state.stop_beacon, lobby], Wait::Infinite) {
+                Ok(1) => {}
                 Ok(_) => return,
                 Err(err) => return state.halt(err),
             }
@@ -625,12 +612,14 @@ fn run(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>, lo
                 // гасил бы маяк нового вьюера, `raise` публиковал бы PID
                 // продюсера как вьюера. Лобби уже есть — подключаться сразу,
                 // иначе ждать нового взвода.
-                Ok(true) => skip_wait = DispatchClient::lobby_exists(&state.config.lobby),
+                Ok(true) => skip_wait = lobby_exists(&state.config.lobby, None).unwrap_or(false),
                 // Вьюер жив (или его не проверить — нет прав), а лобби нет:
                 // он уходит или маяк чужой. Маяк остаётся взведённым — без
                 // отступа это был бы холостой цикл.
                 Ok(false) => {
-                    if !DispatchClient::lobby_exists(&state.config.lobby) && !backoff.wait(state) {
+                    if !lobby_exists(&state.config.lobby, None).unwrap_or(false)
+                        && !backoff.wait(state)
+                    {
                         return;
                     }
                 }
@@ -648,7 +637,8 @@ fn run(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>, lo
                 // Вьюер ушёл штатно или умер — лобби нет, ждём маяк. Лобби
                 // есть, а канал закрыт без отказа — не переподключаться
                 // мгновенно.
-                if DispatchClient::lobby_exists(&state.config.lobby) && !backoff.wait(state) {
+                if lobby_exists(&state.config.lobby, None).unwrap_or(false) && !backoff.wait(state)
+                {
                     return;
                 }
             }
@@ -687,18 +677,18 @@ fn wait_generation_end(
 ) -> bool {
     let end = bye.generation.and_then(|g| {
         let name = proto::generation_name(&state.config.lobby, g);
-        Beacon::open_with(&name, &state.config.security).ok()
+        Beacon::open_with(&name, state.config.security.clone(), None).ok()
     });
-    let exit = server_pid.and_then(ProcessExit::open);
+    let exit = server_pid.and_then(|pid| ProcessExit::open(pid).ok());
     if end.is_none() && exit.is_none() {
         // Следить не за чем (вьюер старой версии, нет прав) — отступ.
         return backoff.wait(state);
     }
     // Вьюер уже остановился, пока мы открывали маяк поколения.
-    if !DispatchClient::lobby_exists(&state.config.lobby) {
+    if !lobby_exists(&state.config.lobby, None).unwrap_or(false) {
         return !state.stopped();
     }
-    let mut objects: Vec<&dyn Waitable> = vec![&state.stop_beacon];
+    let mut objects: Vec<&dyn AsHandle> = vec![&state.stop_beacon];
     if let Some(end) = &end {
         objects.push(end);
     }
@@ -708,13 +698,13 @@ fn wait_generation_end(
     // Выход процесса гарантированно сигналится ядром; один маяк поколения —
     // нет (вьюер мог упасть), поэтому без `exit` — дедлайн.
     let limit = if exit.is_some() {
-        None
+        Wait::Infinite
     } else {
-        Some(BACKOFF_MAX)
+        Wait::For(BACKOFF_MAX)
     };
-    match xshm::wait_any(&objects, limit) {
-        Ok(Some(0)) => false,
-        Ok(_) => !state.stopped(),
+    match wait_any(&objects, limit) {
+        Ok(0) => false,
+        Ok(_) | Err(ShmError::Timeout) => !state.stopped(),
         Err(err) => {
             state.halt(err);
             false
@@ -741,72 +731,61 @@ fn app_name(state: &State, profiler: &Profiler) -> String {
 fn session(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>) -> Outcome {
     {
         let mut q = lock(&state.queue);
-        q.channel_up = false;
         q.disconnected = false;
         q.bye = None;
     }
-    let handler = Arc::new(Handler {
+    let handler = Handler {
         state: Arc::clone(state),
         profiler: profiler.clone(),
-    });
+    };
     let options = DispatchClientOptions {
-        lobby_timeout: Duration::from_millis(200),
-        response_timeout: Duration::from_secs(1),
-        channel_timeout: Duration::from_secs(2),
-        max_send_queue: MAX_SEND_QUEUE,
+        lobby_timeout: Wait::For(Duration::from_millis(200)),
+        response_timeout: Wait::For(Duration::from_secs(1)),
+        channel_timeout: Wait::For(Duration::from_secs(2)),
         security: state.config.security.clone(),
         ..DispatchClientOptions::default()
     };
-    let registration = ClientRegistration::new(
-        std::process::id(),
+    let (mut connection, _) = match Client::connect_dispatch(
+        &state.config.lobby,
         proto::PROTO_REV,
-        app_name(state, profiler),
-    );
-    let client = match DispatchClient::connect(&state.config.lobby, registration, handler, options)
-    {
-        Ok(client) => client,
+        &app_name(state, profiler),
+        options,
+        Some(&state.stop_beacon),
+    ) {
+        Ok(result) => result,
+        Err(_) if state.stopped() => return Outcome::Stopped,
         Err(err) => {
-            return if DispatchClient::lobby_exists(&state.config.lobby) {
+            return if lobby_exists(&state.config.lobby, None).unwrap_or(false) {
                 Outcome::Failed(err)
             } else {
                 Outcome::NoLobby
             };
         }
     };
-    // Канал поднимается асинхронно — ждать события `on_connect` (дедлайн,
-    // не опрос).
-    {
-        let mut q = lock(&state.queue);
-        let deadline = Instant::now() + CHANNEL_UP_TIMEOUT;
-        while !q.channel_up && !q.disconnected && !q.stop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
+    let server_pid = connection.peer_pid();
+    let mut worker = match ClientWorker::spawn(
+        connection,
+        QueueLimits {
+            commands: MAX_SEND_QUEUE,
+            bytes: MAX_SEND_QUEUE * proto::MAX_MESSAGE_SIZE,
+        },
+        move |_, event| match event {
+            ClientEvent::Message { data } => handler.on_message(data),
+            ClientEvent::QueueAvailable | ClientEvent::Writable { .. } => {
+                handler.on_space_available()
             }
-            q = state
-                .cv
-                .wait_timeout(q, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        let outcome = if q.stop {
-            Some(Outcome::Stopped)
-        } else if !q.channel_up {
-            Some(Outcome::Failed(if q.disconnected {
-                ShmError::NotConnected
-            } else {
-                ShmError::Timeout
-            }))
-        } else {
-            None
-        };
-        if let Some(outcome) = outcome {
-            drop(q);
-            client.stop();
-            return outcome;
-        }
-    }
-    let server_pid = client.server_pid();
+            ClientEvent::Disconnected { .. } => handler.on_disconnect(),
+            ClientEvent::Failed { error } => {
+                handler.state.record_failure(ShmError::WorkerFailed(error));
+                handler.on_disconnect();
+            }
+            _ => {}
+        },
+    ) {
+        Ok(worker) => worker,
+        Err(error) => return Outcome::Failed(error),
+    };
+    let client = worker.sender();
     state.seq.store(0, Ordering::Relaxed);
     let start = begin_streaming(state);
     if state.config.on_demand {
@@ -849,7 +828,9 @@ fn session(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>
         },
         Err(Interrupt::Failed(err)) => Outcome::Failed(err),
     };
-    client.stop();
+    if let Err(error) = worker.stop() {
+        state.record_failure(error);
+    }
     outcome
 }
 
@@ -902,7 +883,7 @@ const fn interrupted(q: &Queue) -> Option<Interrupt> {
 fn stream(
     state: &State,
     profiler: &Profiler,
-    client: &DispatchClient,
+    client: &ClientSender,
     start: StreamStart,
     streamed: &mut bool,
 ) -> Result<(), Interrupt> {
@@ -1129,7 +1110,7 @@ fn defs_blocks_from(
 /// Отправить определения (`DEFS` на блок).
 fn send_defs(
     state: &State,
-    client: &DispatchClient,
+    client: &ClientSender,
     t: &Tables,
     mark: Option<(u64, u64)>,
 ) -> Result<(), Interrupt> {
@@ -1147,7 +1128,7 @@ fn send_defs(
 /// вьюера): блоки двух сливов в одно сообщение не попадают.
 fn send_blocks(
     state: &State,
-    client: &DispatchClient,
+    client: &ClientSender,
     flags: u8,
     blocks: &[Block],
 ) -> Result<(), Interrupt> {
@@ -1244,7 +1225,7 @@ fn message(state: &State, ty: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
 /// освободил место» (или остановки / разрыва), без опроса.
 fn send(
     state: &State,
-    client: &DispatchClient,
+    client: &ClientSender,
     ty: u8,
     flags: u8,
     payload: &[u8],
@@ -1260,14 +1241,14 @@ fn send(
             }
             q.space_epoch
         };
-        match client.try_send(&msg) {
-            Ok(()) => {
+        match client.submit_lossless(&msg) {
+            Ok(_completion) => {
                 let mut st = lock(&state.stats);
                 st.sent_messages += 1;
                 st.sent_bytes += msg.len() as u64;
                 return Ok(());
             }
-            Err(ShmError::QueueFull) => {
+            Err(ShmError::Full) => {
                 lock(&state.stats).backpressure_waits += 1;
                 let mut q = lock(&state.queue);
                 while q.space_epoch == seen && interrupted(&q).is_none() {
@@ -1276,7 +1257,7 @@ fn send(
             }
             // Канал закрыт прокси xshm (разрыв) — `BYE` вьюера, если был,
             // уже принят.
-            Err(ShmError::NotReady | ShmError::NotConnected) => {
+            Err(ShmError::NotReady | ShmError::WorkerStopped | ShmError::Disconnected(_)) => {
                 return Err(Interrupt::Disconnected);
             }
             Err(err) => return Err(Interrupt::Failed(err)),
@@ -1284,19 +1265,18 @@ fn send(
     }
 }
 
-/// Штатный `BYE` вьюеру при остановке — одна попытка, без ожидания места
-/// (остановка не должна ждать медленного вьюера; без `BYE` он всё равно
+/// Штатный `BYE` вьюеру при остановке — одна попытка без ожидания места
+/// в кольце, с общим сроком очереди 100 мс (без `BYE` вьюер всё равно
 /// увидит штатное отключение).
-fn send_bye(state: &State, client: &DispatchClient) {
+fn send_bye(state: &State, client: &ClientSender) {
     let mut payload = Vec::new();
     Bye {
         reason: ByeReason::Normal,
         generation: None,
     }
     .encode(&mut payload);
-    if client
-        .try_send(&message(state, proto::BYE, 0, &payload))
-        .is_ok()
+    if let Ok(completion) = client.submit_try_send(&message(state, proto::BYE, 0, &payload))
+        && completion.wait_timeout(Duration::from_millis(100)).is_ok()
     {
         lock(&state.stats).sent_messages += 1;
     }

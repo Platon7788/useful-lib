@@ -14,7 +14,7 @@ description            = "Live transport of prof-core captures over xshm shared 
 
 [target.'cfg(windows)'.dependencies]
 prof-core = { path = "../prof-core" }
-xshm      = { path = "../../xshm" }
+xshm      = { path = "../../xshm-c-core", features = ["c-core"] }
 
 # Тесты стеков зон через транспорт (`tests/callstacks.rs`): фича
 # `callstack` prof-core (крейт сам от неё не зависит — стеки идут теми же

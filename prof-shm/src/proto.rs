@@ -3,7 +3,7 @@
 //! [`ShmServer`](crate::ShmServer).
 //!
 //! Сообщение = заголовок 8 байт + payload (всё сообщение ≤
-//! `xshm::DEFAULT_MAX_MESSAGE_SIZE` = 65 535 байт — раскладка канала по умолчанию):
+//! [`MAX_MESSAGE_SIZE`] = 65 535 байт):
 //!
 //! ```text
 //! magic u16 LE = 0x5046 ('PF') · ty u8 · flags u8 · seq u32 LE
@@ -44,14 +44,16 @@
 
 use prof_core::{CallsiteStack, CallsiteState, LocationId};
 
-/// Версия протокола (регистрация в лобби, `ClientRegistration::revision`).
+/// Версия протокола (регистрация в лобби, `Registration::revision`).
 pub const PROTO_REV: u16 = 2;
 /// Magic заголовка.
 pub const MAGIC: u16 = 0x5046;
 /// Размер заголовка.
 pub const HEADER: usize = 8;
 /// Наибольший payload одного сообщения.
-pub const MAX_PAYLOAD: usize = xshm::DEFAULT_MAX_MESSAGE_SIZE - HEADER;
+pub const MAX_PAYLOAD: usize = MAX_MESSAGE_SIZE - HEADER;
+/// Верхняя граница сообщения протокола профайлера, включая заголовок.
+pub const MAX_MESSAGE_SIZE: usize = 65_535;
 
 /// Заголовок потока продюсера (payload — `StreamInfo::encode`).
 pub const HELLO: u8 = 1;
