@@ -62,11 +62,11 @@ pub use proto::Control;
 pub use server::{INBOX_LIMIT, Session, SessionStats, SessionStatus, ShmServer};
 /// Подтверждение фактической C-операции (постановка в очередь ещё не отправка).
 #[cfg(windows)]
-pub use xshm::c_core::CommandCompletion;
+pub use xshm::CommandCompletion;
 /// Ошибка C-транспорта и его безопасного Rust-слоя.
 #[cfg(windows)]
-pub use xshm::c_core::Error as ShmError;
+pub use xshm::Error as ShmError;
 /// Политика безопасности объектов xshm ([`ShmConfig::security`],
 /// [`ShmServer::start_with`]) — без прямой зависимости от xshm.
 #[cfg(windows)]
-pub use xshm::c_core::Security as ObjectSecurity;
+pub use xshm::Security as ObjectSecurity;

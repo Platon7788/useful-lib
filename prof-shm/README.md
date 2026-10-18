@@ -4,12 +4,11 @@ Live transport of `prof-core` recordings from an application to an external
 viewer over shared memory (`xshm`, SPEC §7). Windows only (like xshm); on
 other targets the crate is empty.
 
-## C core migration (working branch)
+## Build
 
-This branch uses `xshm::c_core` over the single C implementation in
-`xhook/ipc` (xipc 2.2 or later). The temporary sibling dependency is
-`../../xshm-c-core`; it will return to `../../xshm` when the coordinated
-migration is complete. Set exactly one build input:
+Requires xshm 1.0 and the shared xipc C core, version 2.2 or later.
+The Rust dependency is the canonical sibling `../../xshm`; C sources live
+in `xhook/ipc`. Set exactly one build input:
 
 ```powershell
 $env:XIPC_SOURCE_DIR = 'D:/GitHub/VsProjects/xhook/ipc'
@@ -20,8 +19,8 @@ cargo test -p prof-shm -- --test-threads=1
 The SDK must match the target architecture and Rust's static/dynamic CRT
 setting. CMake and MSVC are required for the source build.
 
-`Session::send_control` now returns `CommandCompletion`: queue admission
-and the actual C send result are separate. Drop the receipt for asynchronous
+`Session::send_control` returns `CommandCompletion`: queue admission and
+the actual C send result are separate. Drop the receipt for asynchronous
 submission, or use `wait_timeout` outside transport callbacks. A timeout
 or dropping the receipt does not cancel the command. `last_error` returns
 `Option<Arc<ShmError>>`, preserving the underlying error without copying it.
@@ -58,7 +57,7 @@ history and in the send queue is stored once.
 
 ```rust
 let server = prof_shm::ShmServer::start("prof.lobby")?; // Err if the lobby is taken
-// or with an explicit object policy (xshm 0.10, default `CurrentUser`):
+// or with an explicit object policy (xshm 1.0, default `CurrentUser`):
 // prof_shm::ShmServer::start_with("Global\\prof.lobby", &prof_shm::ObjectSecurity::Everyone)?;
 server.set_on_change(Some(Arc::new(move || ctx.request_repaint())));
 for session in server.sessions() {
@@ -125,7 +124,7 @@ Russian); the xshm transport contract it builds on is `xshm/INTEROP.md`.
   only after its lobby exists and lowers it before stopping.
 - Viewer crashed with the beacon raised: the producer's connect finds no
   lobby, so it clears the beacon on the dead viewer's behalf
-  (`Beacon::clear_if_stale`, xshm 0.10: only when the process that raised
+  (`Beacon::clear_if_stale`, xshm 1.0: only when the process that raised
   it is confirmed gone; a raise by a new viewer in between is restored by
   xshm), re-checks the lobby (a viewer that came up meanwhile is found, or
   its new raise wakes the producer) and sleeps without a timeout. The
@@ -169,7 +168,7 @@ definitions and the history.
 ## Security model
 
 The lobby, its mutex, the per-client channels and the beacons are named
-kernel objects created with the xshm 0.10 default policy
+kernel objects created with the xshm 1.0 default policy
 `ObjectSecurity::CurrentUser`: the DACL grants the creating user and SYSTEM;
 a process of another user gets `ShmError::AccessDenied` (up to xshm 0.9 it
 was a NULL DACL — any process). The creator of an object picks the policy:

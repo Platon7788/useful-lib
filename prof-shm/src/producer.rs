@@ -54,7 +54,7 @@ use prof_core::format::{BlockWriter, MAX_BLOCK_BYTES, MAX_BUILD_ID_BYTES, PlotDe
 use prof_core::mem::{Definition, MAX_CALLSTACK_FRAMES};
 use prof_core::{Location, LocationId, Profiler, Sink, SinkId, Snapshot, ThreadDef};
 use std::os::windows::io::AsHandle;
-use xshm::c_core::{
+use xshm::{
     Beacon, CancellationToken, Client, ClientEvent, ClientSender, ClientWorker,
     DispatchClientOptions, Error as ShmError, ProcessExit, QueueLimits, Security as ObjectSecurity,
     Wait, lobby_exists, wait_any,

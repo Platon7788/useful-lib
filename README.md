@@ -45,7 +45,7 @@ loop {
 * **`serde`** (derive) — optional serialisation of enumeration payloads.
 * **`windows-sys`** — SCM bindings for `drv_enum`'s service enrichment.
 * **[`xshm`](https://github.com/Platon7788/xshm)** (path dep `../../xshm`)
-  — shared-memory IPC for `prof-shm` (0.9: `Beacon`, event-driven).
+  — safe Rust IPC over the shared C core xipc 2.2+ for `prof-shm` (xshm 1.0).
 
 ## Build
 

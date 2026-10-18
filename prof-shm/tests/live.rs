@@ -13,7 +13,7 @@ use prof_core::{
 };
 use prof_shm::proto::{self, Bye, ByeReason, Header};
 use prof_shm::{Control, SessionStatus, ShmConfig, ShmProducer, ShmServer};
-use xshm::c_core::{
+use xshm::{
     Beacon, Client, ClientEvent, ClientSender, ClientWorker, DispatchClientOptions, DispatchEvent,
     DispatchOptions, DispatchPeer, DispatchSender, DispatchWorker, QueueLimits,
 };
@@ -553,7 +553,7 @@ impl RawTransport {
     fn stop(&self) {
         self.worker.lock().unwrap().stop().unwrap();
     }
-    fn try_send(&self, data: &[u8]) -> xshm::c_core::Result<()> {
+    fn try_send(&self, data: &[u8]) -> xshm::Result<()> {
         self.sender.submit_lossless(data)?.wait()
     }
 }

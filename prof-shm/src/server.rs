@@ -26,7 +26,7 @@ use std::time::Instant;
 
 use prof_core::format::{BlockMeta, BlockReader, StreamInfo};
 use prof_core::{CollectorStats, LiveCapture, LiveSource, LiveWaker, Snapshot, WireBlock};
-use xshm::c_core::{
+use xshm::{
     Beacon, ChannelConfig, CommandCompletion, DisconnectReason, DispatchEvent, DispatchOptions,
     DispatchPeer, DispatchSender, DispatchWorker, Error as ShmError, QueueLimits, Registration,
     Security as ObjectSecurity,

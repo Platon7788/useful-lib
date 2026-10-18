@@ -182,7 +182,8 @@ fn capture_skip(skip: u32, depth: usize) -> CallstackId {
         };
         count_capture();
         let mut buf = [0u64; 64];
-        let n = depth.min(prof_stack::MAX_FRAMES).min(buf.len());
+        // prof_stack::capture сам ограничивает платформенный MAX_FRAMES.
+        let n = depth.min(buf.len());
         let got = prof_stack::capture(skip, &mut buf[..n]);
         CallstackId(table.intern(&buf[..got]))
     }
