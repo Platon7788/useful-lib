@@ -1230,7 +1230,8 @@ fn send(
     flags: u8,
     payload: &[u8],
 ) -> Result<(), Interrupt> {
-    let msg = message(state, ty, flags, payload);
+    let mut msg = message(state, ty, flags, payload);
+    let message_len = msg.len();
     loop {
         // Номер события места — ДО попытки: событие между отказом и
         // засыпанием не теряется.
@@ -1241,14 +1242,20 @@ fn send(
             }
             q.space_epoch
         };
-        match client.submit_lossless(&msg) {
+        match client.submit_lossless_owned(msg) {
             Ok(_completion) => {
                 let mut st = lock(&state.stats);
                 st.sent_messages += 1;
-                st.sent_bytes += msg.len() as u64;
+                st.sent_bytes += message_len as u64;
                 return Ok(());
             }
-            Err(ShmError::Full) => {
+            Err(xshm::OwnedSendError {
+                error: ShmError::Full,
+                data,
+            }) => {
+                // Возвращён тот же буфер: повторная попытка без сериализации
+                // и копирования. space_epoch защищает от потерянного wake.
+                msg = data;
                 lock(&state.stats).backpressure_waits += 1;
                 let mut q = lock(&state.queue);
                 while q.space_epoch == seen && interrupted(&q).is_none() {
@@ -1257,10 +1264,11 @@ fn send(
             }
             // Канал закрыт прокси xshm (разрыв) — `BYE` вьюера, если был,
             // уже принят.
-            Err(ShmError::NotReady | ShmError::WorkerStopped | ShmError::Disconnected(_)) => {
-                return Err(Interrupt::Disconnected);
-            }
-            Err(err) => return Err(Interrupt::Failed(err)),
+            Err(xshm::OwnedSendError {
+                error: ShmError::NotReady | ShmError::WorkerStopped | ShmError::Disconnected(_),
+                ..
+            }) => return Err(Interrupt::Disconnected),
+            Err(error) => return Err(Interrupt::Failed(error.error)),
         }
     }
 }
@@ -1275,7 +1283,7 @@ fn send_bye(state: &State, client: &ClientSender) {
         generation: None,
     }
     .encode(&mut payload);
-    if let Ok(completion) = client.submit_try_send(&message(state, proto::BYE, 0, &payload))
+    if let Ok(completion) = client.submit_try_send_owned(message(state, proto::BYE, 0, &payload))
         && completion.wait_timeout(Duration::from_millis(100)).is_ok()
     {
         lock(&state.stats).sent_messages += 1;

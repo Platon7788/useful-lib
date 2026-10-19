@@ -6,7 +6,7 @@ other targets the crate is empty.
 
 ## Build
 
-Requires xshm 1.0 and the shared xipc C core, version 2.2 or later.
+Requires xshm 1.1 and the shared xipc C core, version 2.2 or later.
 The Rust dependency is the canonical sibling `../../xshm`; C sources live
 in `xhook/ipc`. Set exactly one build input:
 
@@ -25,6 +25,9 @@ submission, or use `wait_timeout` outside transport callbacks. A timeout
 or dropping the receipt does not cancel the command. `last_error` returns
 `Option<Arc<ShmError>>`, preserving the underlying error without copying it.
 Transport workers inherit the profiler's thread startup hook.
+Serialized messages transfer their Vec allocation into the worker queue without
+an extra payload copy. Backpressure returns the original buffer for retry;
+queue byte limits include the retained Vec capacity.
 
 ## In the application
 

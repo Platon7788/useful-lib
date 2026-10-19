@@ -213,7 +213,9 @@ impl Session {
         }
         .write(&mut msg);
         msg.extend_from_slice(payload);
-        self.sender.submit_try_send(&self.peer, &msg)
+        self.sender
+            .submit_try_send_owned(&self.peer, msg)
+            .map_err(|error| error.error)
     }
 
     /// `BYE` с причиной и поколением вьюера (одна попытка: канал сейчас
@@ -413,7 +415,7 @@ impl Shared {
             generation: Some(self.generation),
         }
         .encode(&mut msg);
-        let _ = sender.submit_try_send(peer, &msg);
+        let _ = sender.submit_try_send_owned(peer, msg);
         let _ = sender.submit_disconnect(peer);
     }
 }
