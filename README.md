@@ -9,6 +9,7 @@ boundary is the whole point of the workspace.
 
 | Crate | Purpose |
 |---|---|
+| [`proc_control`](proc_control/) | Owned Windows process handles, explicit rights, process identity, bounded waits, cancellation and structured diagnostics. |
 | [`proc_enum`](proc_enum/) | Windows process enumeration with delta updates. Wraps `NtQuerySystemInformation(SystemProcessInformation)` behind an `Arc<str>`-caching, single-allocation-per-tick API. |
 | [`drv_enum`](drv_enum/) | Windows kernel-driver enumeration. Same pattern as `proc_enum`, backed by `NtQuerySystemInformation(SystemModuleInformation)` + Win32 SCM enrichment. |
 | [`disasm-knowledge`](disasm-knowledge/) | Static reference data for x86/x64 disassembly (mnemonics, operand shapes, ABI info, anti-disasm patterns). No runtime disassembly — just canonicalised metadata. |

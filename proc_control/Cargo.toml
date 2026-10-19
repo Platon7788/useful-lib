@@ -1,0 +1,36 @@
+[package]
+name = "proc_control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+description = "Headless owned Windows process lifecycle and startup observation"
+
+[target.'cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))'.dependencies]
+syscalls = { workspace = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[[bin]]
+name = "proc-control-fixture"
+path = "tests/support/fixture.rs"
+required-features = ["test-fixture"]
+
+[features]
+test-fixture = []
+
+[[test]]
+name = "native"
+path = "tests/native.rs"
+required-features = ["test-fixture"]
+
+[[bin]]
+name = "proc-control-gui-fixture"
+path = "tests/support/gui.rs"
+required-features = ["test-fixture"]

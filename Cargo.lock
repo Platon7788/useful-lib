@@ -695,6 +695,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "proc_control"
+version = "0.1.0"
+dependencies = [
+ "syscalls",
+]
+
+[[package]]
 name = "proc_enum"
 version = "0.1.0"
 dependencies = [
