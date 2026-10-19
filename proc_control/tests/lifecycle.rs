@@ -47,6 +47,10 @@ fn duplicate_ownership_survives_the_original_owner() {
     let mut child = child("sleep");
     let original = observe(&child);
     let identity = original.identity();
+    assert_eq!(
+        std::fs::canonicalize(original.image_path().unwrap()).unwrap(),
+        std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap()
+    );
     let shared = original.handle().clone();
     let duplicate = original.try_duplicate().unwrap();
     assert_eq!(shared.as_raw(), original.handle().as_raw());

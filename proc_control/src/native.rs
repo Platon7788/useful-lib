@@ -323,6 +323,37 @@ impl Process {
     pub fn identity(&self) -> ProcessIdentity {
         self.identity
     }
+    /// Full executable path through the documented, read-only Windows API.
+    /// Default query access suffices. This does not read remote memory.
+    pub fn image_path(&self) -> Result<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryFullProcessImageNameW(
+                process: HANDLE,
+                flags: u32,
+                path: *mut u16,
+                size: *mut u32,
+            ) -> i32;
+        }
+        let mut buffer = vec![0u16; 32768];
+        let mut size = buffer.len() as u32;
+        // SAFETY: retained process handle and a writable UTF-16 buffer whose
+        // capacity is supplied in characters; flags request a Win32 path.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(self.handle.raw(), 0, buffer.as_mut_ptr(), &mut size)
+        };
+        if ok == 0 {
+            return Err(Error::io(
+                "QueryFullProcessImageNameW",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        if size == 0 || size as usize >= buffer.len() {
+            return Err(Error::input("invalid executable path length"));
+        }
+        Ok(PathBuf::from(OsString::from_wide(&buffer[..size as usize])))
+    }
     pub fn handle(&self) -> &Handle {
         &self.handle
     }

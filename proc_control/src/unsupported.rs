@@ -47,6 +47,9 @@ impl Process {
     pub fn identity(&self) -> ProcessIdentity {
         match self.unavailable {}
     }
+    pub fn image_path(&self) -> Result<PathBuf> {
+        unsupported()
+    }
     pub fn handle(&self) -> &Handle {
         match self.unavailable {}
     }

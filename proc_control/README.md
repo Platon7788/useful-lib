@@ -4,6 +4,10 @@ Headless Windows x86/x64 process library. This iteration covers ordinary process
 lifecycle: retained handles, explicit access rights, identity, bounded waits,
 cooperative cancellation and structured diagnostics.
 
+`Process::image_path()` obtains the executable path with the documented read-only
+`QueryFullProcessImageNameW` API and the retained query handle. It preserves
+UTF-16 paths, propagates OS errors and does not read remote memory.
+
 ```rust,no_run
 use proc_control::{CancellationToken, Process, ProcessAccess, WaitOutcome};
 use std::time::Duration;

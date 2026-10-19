@@ -1,6 +1,6 @@
 //! Owned process lifecycle with explicit access, bounded waits and cancellation.
-//! Native process operations use `syscalls`; there is no Win32 process-control
-//! fallback. This crate has no UI, async-runtime or application-domain dependency.
+//! Lifecycle operations use `syscalls`; executable path observation uses the
+//! documented Windows query API. No UI or async-runtime dependency.
 //! Dropping a process closes its handle and never terminates it implicitly.
 #![doc = include_str!("../README.md")]
 
