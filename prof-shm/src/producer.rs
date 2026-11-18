@@ -235,7 +235,8 @@ struct State {
     stop_beacon: CancellationToken,
     stats: Mutex<ShmStats>,
     last_error: Mutex<Option<Arc<ShmError>>>,
-    /// Номер следующего сообщения в подключении.
+    /// Номер следующего сообщения в подключении. Только поток `run`
+    /// формирует сообщения: `stream` / `send`, затем `send_bye`.
     seq: AtomicU32,
 }
 
@@ -1208,13 +1209,14 @@ pub(crate) fn data_payloads(flushes: &[Snapshot]) -> Vec<(u8, Vec<u8>)> {
     out
 }
 
-/// Сообщение с заголовком и очередным номером.
+/// Подготовить сообщение, не расходуя номер до принятия в очередь xshm.
+/// Прерывание до submit (в том числе после Full) не означает потерю в канале.
 fn message(state: &State, ty: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
     let mut msg = Vec::with_capacity(proto::HEADER + payload.len());
     Header {
         ty,
         flags,
-        seq: state.seq.fetch_add(1, Ordering::Relaxed),
+        seq: state.seq.load(Ordering::Relaxed),
     }
     .write(&mut msg);
     msg.extend_from_slice(payload);
@@ -1244,6 +1246,9 @@ fn send(
         };
         match client.submit_lossless_owned(msg) {
             Ok(_completion) => {
+                // submit принял буфер: команда уже принадлежит worker.
+                // Только теперь номер занят, даже если stop пришёл параллельно.
+                state.seq.fetch_add(1, Ordering::Relaxed);
                 let mut st = lock(&state.stats);
                 st.sent_messages += 1;
                 st.sent_bytes += message_len as u64;
@@ -1283,10 +1288,11 @@ fn send_bye(state: &State, client: &ClientSender) {
         generation: None,
     }
     .encode(&mut payload);
-    if let Ok(completion) = client.submit_try_send_owned(message(state, proto::BYE, 0, &payload))
-        && completion.wait_timeout(Duration::from_millis(100)).is_ok()
-    {
-        lock(&state.stats).sent_messages += 1;
+    if let Ok(completion) = client.submit_try_send_owned(message(state, proto::BYE, 0, &payload)) {
+        state.seq.fetch_add(1, Ordering::Relaxed);
+        if completion.wait_timeout(Duration::from_millis(100)).is_ok() {
+            lock(&state.stats).sent_messages += 1;
+        }
     }
 }
 
@@ -1294,6 +1300,89 @@ fn send_bye(state: &State, client: &ClientSender) {
 mod tests {
     use super::*;
     use prof_core::format::BlockReader;
+
+    /// Stopping between two stream messages must not manufacture a transport gap:
+    /// an interrupted DATA was never submitted, so BYE must reuse its sequence.
+    #[test]
+    fn interrupted_send_does_not_leave_a_sequence_gap_before_bye() {
+        interrupted_send_before_bye(false);
+    }
+
+    #[test]
+    fn backpressured_send_does_not_leave_a_sequence_gap_before_bye() {
+        interrupted_send_before_bye(true);
+    }
+
+    fn interrupted_send_before_bye(backpressure: bool) {
+        let lobby = format!(
+            "prof.shm.interrupted-send.{}.{backpressure}",
+            std::process::id()
+        );
+        let server = crate::ShmServer::start(&lobby).unwrap();
+        let (connection, _) = Client::connect_dispatch(
+            &lobby,
+            proto::PROTO_REV,
+            "interrupted-send",
+            DispatchClientOptions::default(),
+            None,
+        )
+        .unwrap();
+        let mut worker = ClientWorker::spawn(
+            connection,
+            QueueLimits {
+                commands: 4,
+                bytes: proto::HEADER + 128,
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        let client = worker.sender();
+        let state = State {
+            config: ShmConfig::default(),
+            queue: Mutex::new(Queue::default()),
+            cv: Condvar::new(),
+            stop_beacon: CancellationToken::new().unwrap(),
+            stats: Mutex::new(ShmStats::default()),
+            last_error: Mutex::new(None),
+            seq: AtomicU32::new(0),
+        };
+        assert!(send(&state, &client, proto::BACKLOG_END, 0, &[]).is_ok());
+        if backpressure {
+            std::thread::scope(|scope| {
+                // This message cannot fit the local byte budget. Wait for the
+                // actual Full result before cancelling, rather than racing a sleep.
+                let pending = scope.spawn(|| send(&state, &client, proto::DATA, 0, &[0; 129]));
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while lock(&state.stats).backpressure_waits == 0 {
+                    assert!(Instant::now() < deadline, "send never reached backpressure");
+                    std::thread::yield_now();
+                }
+                lock(&state.queue).stop = true;
+                state.cv.notify_all();
+                assert!(matches!(pending.join().unwrap(), Err(Interrupt::Stopped)));
+            });
+        } else {
+            lock(&state.queue).stop = true;
+            assert!(matches!(
+                send(&state, &client, proto::DATA, 0, &[]),
+                Err(Interrupt::Stopped)
+            ));
+        }
+        send_bye(&state, &client);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let session = loop {
+            if let Some(session) = server.sessions().first()
+                && session.status() == crate::SessionStatus::Exited
+            {
+                break Arc::clone(session);
+            }
+            assert!(Instant::now() < deadline, "BYE was not received");
+            std::thread::yield_now();
+        };
+        assert_eq!(session.stats().messages, 2);
+        assert_eq!(session.stats().lost_messages, 0);
+        worker.stop().unwrap();
+    }
 
     fn block(id: u64, system: bool, len: usize) -> Block {
         Block {

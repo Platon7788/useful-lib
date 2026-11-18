@@ -7,7 +7,7 @@ exactly the analysis and insight rules the egui viewer shows
 (`prof_core::analysis`, `prof_core::insights`), so a CI failure and the
 Insights panel always agree. No UI, no `unsafe`.
 
-Requires **Rust 1.99+** (edition 2024).
+Requires **Rust 1.100+** (edition 2024).
 
 ```text
 cargo install --path prof-cli        # or: cargo run -p prof-cli -- <command>

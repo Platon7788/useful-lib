@@ -32,7 +32,7 @@ description            = "Opt-in fast recording front-end for prof-core: thread-
 
 # `membarrier(2)` — тяжёлая половина асимметричного барьера (`barrier`).
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2.190"
+libc = "0.2.191"
 
 [dev-dependencies]
 divan = "0.1.21"
@@ -43,7 +43,7 @@ harness = false
 
 # Модельная проверка производителя (`RUSTFLAGS="--cfg loom"`, tests/loom.rs).
 [target.'cfg(loom)'.dependencies]
-loom = "0.7.2"
+loom = "0.7.3"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

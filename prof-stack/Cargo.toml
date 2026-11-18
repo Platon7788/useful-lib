@@ -35,7 +35,7 @@ divan = "0.1.21"
 
 # Модельная проверка таблицы стеков (`RUSTFLAGS="--cfg loom"`).
 [target.'cfg(loom)'.dependencies]
-loom = "0.7.2"
+loom = "0.7.3"
 
 [[bench]]
 name    = "capture"

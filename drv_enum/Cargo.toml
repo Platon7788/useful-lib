@@ -63,4 +63,4 @@ cast_ptr_alignment         = "warn"
 must_use_candidate         = "warn"
 
 [dev-dependencies]
-serde_json = "1.0.151"
+serde_json = "1.0.154"

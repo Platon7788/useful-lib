@@ -8,7 +8,7 @@ shared-memory transport (`prof-shm`). No UI, no `unsafe`. The egui viewer lives 
 `egui-custom-mods/egui-prof`; the roadmap and the normative format are in
 `docs/SPEC.md`.
 
-Requires **Rust 1.99+** (edition 2024).
+Requires **Rust 1.100+** (edition 2024).
 
 ## Record
 

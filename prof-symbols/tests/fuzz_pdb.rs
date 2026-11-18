@@ -673,7 +673,12 @@ fn dropping_the_service_during_a_cold_load_of_a_big_pdb_is_fast() {
         .collect();
     for _ in 0..5 {
         let sym = Arc::new(Symbolizer::new(config()));
-        let svc = SymbolService::with_workers(sym, 2, |_| {}).unwrap();
+        let (gone_tx, gone_rx) = mpsc::channel();
+        let signal = DropSignal(Mutex::new(gone_tx));
+        let svc = SymbolService::with_workers(sym, 2, move |_| {
+            let _keep = &signal;
+        })
+        .unwrap();
         let _ = svc.request(
             addrs.iter().map(|a| (&m, *a)),
             AddressKind::Instruction,
@@ -684,6 +689,11 @@ fn dropping_the_service_during_a_cold_load_of_a_big_pdb_is_fast() {
         drop(svc);
         let took = t.elapsed();
         assert!(took < Duration::from_millis(50), "Drop: {took:?}");
+        // The Drop latency measurement ends above. Wait only for cleanup:
+        // detached workers must not allocate into the next test's global budget.
+        gone_rx
+            .recv_timeout(HANG)
+            .expect("background symbol workers completed cleanup");
     }
 }
 

@@ -352,3 +352,20 @@ fn failed_image_creation_closes_partial_handles() {
         "native creation leaked handles: {before} -> {after}"
     );
 }
+
+#[test]
+fn repeated_suspended_creation_retains_process_and_thread_handles() {
+    let _serial = SERIAL.lock().unwrap();
+    for iteration in 0..128 {
+        let suspended = Process::spawn_suspended(&options(&["sleep"]))
+            .unwrap_or_else(|error| panic!("creation {iteration}: {error:?}"));
+        let keeper = Child(suspended.process.try_duplicate().unwrap());
+        let thread_id = suspended
+            .primary_thread_id()
+            .unwrap_or_else(|error| panic!("thread {iteration}: {error:?}"));
+        assert_ne!(thread_id, 0);
+        assert_eq!(keeper.0.try_wait().unwrap(), None);
+        drop(suspended);
+        assert_eq!(keeper.0.try_wait().unwrap(), None);
+    }
+}

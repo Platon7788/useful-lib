@@ -3,7 +3,7 @@
 This separate workspace checks block decoding, stream decoding and capture
 loading through the `decode_block`, `decode_stream` and `load_capture` targets.
 It uses prof-core by path and libfuzzer-sys 0.4.13; it is not published.
-The parent workspace pins Rust 1.99.0, and this package requires Rust 1.99+.
+The parent workspace pins Rust 1.100.0, and this package requires Rust 1.100+.
 
 Stable build and formatting checks, run from this directory:
 

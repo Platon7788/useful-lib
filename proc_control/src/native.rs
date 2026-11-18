@@ -160,11 +160,13 @@ impl Process {
         // We only request DetectManifest so the kernel resolves a side-by-side
         // manifest and reports it in SuccessState.{ManifestAddress,ManifestSize}.
         const PS_CREATE_INIT_FLAGS_DETECT_MANIFEST: syscalls::ULONG = 0x02;
-        info.Data = PS_CREATE_INFO_STATE {
-            InitState: PS_CREATE_INIT_STATE {
-                InitFlags: PS_CREATE_INIT_FLAGS_DETECT_MANIFEST,
-                AdditionalFileAccess: 0,
-            },
+        // Write only the input member. Replacing the entire union with its
+        // smaller InitState member would copy an uninitialized tail over the
+        // zeroed output slots. NT can leave those optional handles untouched;
+        // cleanup must not mistake stale stack bytes for owned handles.
+        info.Data.InitState = PS_CREATE_INIT_STATE {
+            InitFlags: PS_CREATE_INIT_FLAGS_DETECT_MANIFEST,
+            AdditionalFileAccess: 0,
         };
         let mut client_id = CLIENT_ID {
             UniqueProcess: ptr::null_mut(),

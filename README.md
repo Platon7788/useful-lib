@@ -55,7 +55,7 @@ cargo build --release
 cargo test --workspace
 ```
 
-Requires **Rust 1.99+** (edition 2024). Rust 1.99.0 is pinned in `rust-toolchain.toml`.
+Requires **Rust 1.100+** (edition 2024). Rust 1.100.0 is pinned in `rust-toolchain.toml`.
 
 The completed `proc_enum` / `drv_enum` refactor, correctness fixes, platform
 matrix and measurements are recorded in [docs/ENUMERATOR-AUDIT.md](docs/ENUMERATOR-AUDIT.md).

@@ -13,7 +13,7 @@ members = ["proc_control", "proc_enum", "drv_enum", "disasm-knowledge", "prof-al
 [workspace.package]
 version      = "0.1.0"
 edition      = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 license      = "MIT OR Apache-2.0"
 authors      = ["Platon"]
 # Крейты — только path-зависимости (не crates.io): `publish = false`,

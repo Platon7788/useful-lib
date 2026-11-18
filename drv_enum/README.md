@@ -2,7 +2,7 @@
 
 Headless Windows kernel-driver enumeration with delta-update support and SCM service join. UI-agnostic.
 
-Requires Rust 1.99+ (edition 2024). This crate is a path dependency in the
+Requires Rust 1.100+ (edition 2024). This crate is a path dependency in the
 useful-lib workspace and is not published to crates.io.
 
 ## API and guarantees

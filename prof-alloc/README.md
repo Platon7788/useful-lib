@@ -21,7 +21,7 @@ id whether it came from an allocation or a zone. Each `unsafe` block
 carries a `// SAFETY:` comment (clippy `undocumented_unsafe_blocks` =
 deny, one operation per block).
 
-Requires **Rust 1.99+** (edition 2024).
+Requires **Rust 1.100+** (edition 2024).
 
 ## Enable
 

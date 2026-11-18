@@ -228,29 +228,6 @@ fn wait_flag(flag: &AtomicBool) {
     }
 }
 
-/// Поток `name`: `take` захватывает и вызывает переданное «держать» —
-/// оно отмечает захват и спит `ms` мс. Возвращается, когда захвачено.
-fn hold_in_thread<F>(name: &str, ms: u64, take: F) -> std::thread::JoinHandle<()>
-where
-    F: FnOnce(&dyn Fn()) + Send + 'static,
-{
-    let held = Arc::new(AtomicBool::new(false));
-    let h = {
-        let held = Arc::clone(&held);
-        std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
-                take(&|| {
-                    held.store(true, Ordering::Release);
-                    std::thread::sleep(Duration::from_millis(ms));
-                });
-            })
-            .unwrap()
-    };
-    wait_flag(&held);
-    h
-}
-
 // ── порядок регистрации потоков ─────────────────────────────────────────
 
 #[test]
@@ -347,31 +324,79 @@ fn callsite_off_in_the_middle_of_a_hold_closes_it() {
 fn rwlock_writer_waits_for_readers_and_reader_for_writer() {
     let (p, _serial) = profiler();
     let l = Arc::new(RwLock::named("rw-contended", 0u32));
-    // Писатель ждёт двух читателей: держатель — отпустивший последним.
-    let l1 = Arc::clone(&l);
-    let short = hold_in_thread("reader-short", 100, move |hold| {
-        let _g = l1.read().unwrap();
+    use std::sync::mpsc;
+
+    // Держатели отпускают только по сигналу, а не по таймеру: даже задержка
+    // старта второго читателя не должна менять число держателей писателя.
+    let hold = |name: &str, take: fn(&RwLock<u32>, &dyn Fn())| {
+        let l = Arc::clone(&l);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                take(&l, &|| {
+                    ready_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("держатель не получил сигнал отпустить");
+                });
+            })
+            .unwrap();
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("поток не захватил блокировку");
+        (release_tx, thread)
+    };
+    let (release_short, short) = hold("reader-short", |l, hold| {
+        let _g = l.read().unwrap();
         hold();
     });
-    let l2 = Arc::clone(&l);
-    let long = hold_in_thread("reader-long", 200, move |hold| {
-        let _g = l2.read().unwrap();
+    let (release_long, long) = hold("reader-long", |l, hold| {
+        let _g = l.read().unwrap();
         hold();
     });
-    *l.write().unwrap() += 1;
-    short.join().unwrap();
-    long.join().unwrap();
-    // Читатель ждёт писателя.
     let lw = Arc::clone(&l);
-    let writer = hold_in_thread("writer", 30, move |hold| {
-        let mut g = lw.write().unwrap();
+    let waiting_writer = std::thread::Builder::new()
+        .name("waiting-writer".into())
+        .spawn(move || *lw.write().unwrap() += 1)
+        .unwrap();
+    let mut c = Capture::new();
+    ingest_until(
+        p,
+        &mut c,
+        "писатель ждёт двух читателей",
+        |c| tracks(c, "rw-contended").any(|t| !t.ongoing_waits().is_empty()),
+    );
+    // Сначала завершается короткое удержание, длинное — строго последним.
+    release_short.send(()).unwrap();
+    short.join().unwrap();
+    release_long.send(()).unwrap();
+    long.join().unwrap();
+    waiting_writer.join().unwrap();
+
+    // Читатель действительно ждёт писателя: отпускаем после записи ожидания.
+    let (release_writer, writer) = hold("writer", |l, hold| {
+        let mut g = l.write().unwrap();
         *g += 1;
         hold();
     });
-    assert_eq!(*l.read().unwrap(), 2);
+    let lr = Arc::clone(&l);
+    let reader = std::thread::Builder::new()
+        .name("waiting-reader".into())
+        .spawn(move || assert_eq!(*lr.read().unwrap(), 2))
+        .unwrap();
+    ingest_until(
+        p,
+        &mut c,
+        "читатель ждёт писателя",
+        |c| tracks(c, "rw-contended").any(|t| !t.ongoing_waits().is_empty()),
+    );
+    release_writer.send(()).unwrap();
     writer.join().unwrap();
+    reader.join().unwrap();
+    c.ingest(&p.sync());
 
-    let c = capture(p);
     let t = track(&c, "rw-contended");
     let name = |tid: u32| c.lane(tid).map(|l| l.name().to_owned()).unwrap_or_default();
     assert_eq!(t.waits().len(), 2, "{:?}", t.waits());

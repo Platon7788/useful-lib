@@ -237,7 +237,7 @@ mod imp {
                 (n.buffer.cast_const(), usize::from(n.length) / 2)
             });
         let chars = chars.min(NAME_CHARS);
-        for w in 0..chars.div_ceil(4) {
+        for (w, name_word) in slot.name[..chars.div_ceil(4)].iter().enumerate() {
             let mut word = 0u64;
             for k in 0..4 {
                 let i = w * 4 + k;
@@ -250,7 +250,7 @@ mod imp {
                     word |= u64::from(c) << (16 * k);
                 }
             }
-            slot.name[w].store(word, Ordering::Relaxed);
+            name_word.store(word, Ordering::Relaxed);
         }
         slot.name_len.store(chars as u64, Ordering::Relaxed);
         slot.stamp.store(g + 1, Ordering::Release);
@@ -276,8 +276,8 @@ mod imp {
             let size_reason = slot.size_reason.load(Ordering::Relaxed);
             let chars = (slot.name_len.load(Ordering::Relaxed) as usize).min(NAME_CHARS);
             let mut name = Vec::with_capacity(chars);
-            for w in 0..chars.div_ceil(4) {
-                let word = slot.name[w].load(Ordering::Relaxed);
+            for (w, name_word) in slot.name[..chars.div_ceil(4)].iter().enumerate() {
+                let word = name_word.load(Ordering::Relaxed);
                 for k in 0..4 {
                     if w * 4 + k < chars {
                         name.push((word >> (16 * k)) as u16);
