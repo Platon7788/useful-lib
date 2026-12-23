@@ -21,7 +21,7 @@
 
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use prof_core::format::{BlockMeta, BlockReader, StreamInfo};
@@ -47,7 +47,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub enum SessionStatus {
     /// Канал поднят, идёт передача.
     Streaming,
-    /// Приложение отключилось штатно (или сессию закрыли во вьюере).
+    /// Приложение отключилось штатно, сессию закрыли во вьюере либо отказал
+    /// транспорт вьюера (причину возвращает [`Session::send_control`]).
     Exited,
     /// Процесс приложения умер без отключения.
     Crashed,
@@ -113,6 +114,8 @@ pub struct Session {
     name: String,
     started: Instant,
     status: AtomicU8,
+    /// Отказ транспорта вьюера, оборвавший сессию.
+    failure: OnceLock<Arc<ShmError>>,
     live: LiveCapture,
     inbox: Arc<Mutex<Inbox>>,
     waker: LiveWaker,
@@ -191,9 +194,14 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Сессия уже не подключена, очередь канала полна.
+    /// Сессия уже не подключена, очередь канала полна. Если сессию оборвал
+    /// отказ транспорта вьюера — [`ShmError::WorkerFailed`] с его причиной:
+    /// этот сервер больше никого не примет, его нужно создать заново.
     pub fn send_control(&self, control: Control) -> Result<CommandCompletion, ShmError> {
         if self.status() != SessionStatus::Streaming {
+            if let Some(error) = self.failure.get() {
+                return Err(ShmError::WorkerFailed(Arc::clone(error)));
+            }
             return Err(ShmError::Disconnected(DisconnectReason::Local));
         }
         let mut payload = Vec::with_capacity(16);
@@ -423,6 +431,35 @@ impl Shared {
 struct Handler(Arc<Shared>);
 
 impl Handler {
+    fn on_event(&self, sender: &DispatchSender, event: DispatchEvent<'_>) {
+        match event {
+            DispatchEvent::Connected { peer, registration } => {
+                self.on_client_connect(sender, peer, &registration);
+            }
+            DispatchEvent::Message { peer, data, .. } => self.on_message(peer.client_id(), data),
+            DispatchEvent::Disconnected { peer, reason, .. } => {
+                self.on_client_disconnect_reason(peer.client_id(), reason);
+            }
+            DispatchEvent::Failed { error } => self.on_failed(&error),
+            _ => {}
+        }
+    }
+
+    /// Транспорт вьюера отказал. Это последнее событие, отдельных отключений
+    /// клиентов не будет: сессии завершаются здесь, их истории остаются.
+    fn on_failed(&self, error: &Arc<ShmError>) {
+        let sessions = lock(&self.0.sessions).clone();
+        for s in sessions {
+            if s.status() == SessionStatus::Streaming {
+                // Причина — раньше состояния: увидевший конец сессии её найдёт.
+                let _ = s.failure.set(Arc::clone(error));
+                s.set_status(SessionStatus::Exited);
+            }
+            s.waker.wake();
+        }
+        self.0.changed();
+    }
+
     fn on_client_connect(&self, sender: &DispatchSender, peer: DispatchPeer, info: &Registration) {
         let client_id = peer.client_id();
         if info.revision != proto::PROTO_REV {
@@ -444,6 +481,7 @@ impl Handler {
             name: info.name.clone(),
             started: Instant::now(),
             status: AtomicU8::new(0),
+            failure: OnceLock::new(),
             live,
             inbox,
             waker,
@@ -585,18 +623,7 @@ impl ShmServer {
                 ..DispatchOptions::default()
             },
             QueueLimits::default(),
-            move |sender, event| match event {
-                DispatchEvent::Connected { peer, registration } => {
-                    handler.on_client_connect(sender, peer, &registration)
-                }
-                DispatchEvent::Message { peer, data, .. } => {
-                    handler.on_message(peer.client_id(), data)
-                }
-                DispatchEvent::Disconnected { peer, reason, .. } => {
-                    handler.on_client_disconnect_reason(peer.client_id(), reason)
-                }
-                _ => {}
-            },
+            move |sender, event| handler.on_event(sender, event),
         )?;
         // Маяк — строго после создания лобби: проснувшийся продюсер его
         // застанет.
@@ -671,7 +698,7 @@ impl ShmServer {
     }
 
     /// Событие «список сессий или их состояние изменились» (из потоков
-    /// xshm; UI заказывает кадр). `None` — снять.
+    /// xshm; UI заказывает кадр). Приходит и при отказе транспорта вьюера. `None` — снять.
     pub fn set_on_change(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *lock(&self.shared.on_change) = hook;
     }
@@ -782,6 +809,72 @@ mod tests {
 
     use super::*;
     use crate::producer::data_payloads;
+
+    /// Настоящий отказ цикла: паника допуска второго клиента роняет worker, а
+    /// первая сессия в этот момент передаёт. Отдельных `Disconnected` xshm при
+    /// этом не присылает.
+    #[test]
+    fn worker_failure_ends_sessions_and_tells_the_owner() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use xshm::{Client, DispatchClientOptions};
+
+        let limit = Duration::from_secs(10);
+        let lobby = format!("prof.shm.failed.{}", std::process::id());
+        let shared = Arc::new(Shared {
+            sessions: Mutex::new(Vec::new()),
+            on_change: Mutex::new(None),
+            generation: 1,
+        });
+        let (changed, changes) = mpsc::channel();
+        let seen = Arc::downgrade(&shared);
+        *lock(&shared.on_change) = Some(Arc::new(move || {
+            let shared = seen.upgrade().unwrap();
+            let statuses: Vec<_> = lock(&shared.sessions).iter().map(|s| s.status()).collect();
+            let _ = changed.send(statuses);
+        }));
+        let handler = Handler(Arc::clone(&shared));
+        let mut worker = DispatchWorker::start_with_admission(
+            &lobby,
+            DispatchOptions::default(),
+            QueueLimits::default(),
+            |registration| {
+                assert!(registration.name != "bad", "проверка отказа допуска");
+                true
+            },
+            move |sender, event| handler.on_event(sender, event),
+        )
+        .unwrap();
+        let connect = |name| {
+            let options = DispatchClientOptions::default();
+            Client::connect_dispatch(&lobby, proto::PROTO_REV, name, options, None)
+        };
+        let _client = connect("good").unwrap();
+        assert_eq!(
+            changes.recv_timeout(limit),
+            Ok(vec![SessionStatus::Streaming])
+        );
+        let session = Arc::clone(&lock(&shared.sessions)[0]);
+        session.send_control(Control::Enabled(true)).unwrap();
+
+        assert!(connect("bad").is_err());
+        let failure = worker.stop().unwrap_err();
+        assert!(matches!(&failure, ShmError::WorkerFailed(_)), "{failure}");
+        assert_eq!(session.status(), SessionStatus::Exited);
+        assert_eq!(
+            changes.recv_timeout(limit),
+            Ok(vec![SessionStatus::Exited]),
+            "владельца известили после смены состояния"
+        );
+        let ShmError::WorkerFailed(cause) = failure else {
+            unreachable!()
+        };
+        let refused = session.send_control(Control::Enabled(true));
+        assert!(
+            matches!(&refused, Err(ShmError::WorkerFailed(error)) if Arc::ptr_eq(error, &cause)),
+            "{refused:?}"
+        );
+    }
 
     /// Граница целых сливов (`FLAG_FLUSH_END`): вход, кончающийся
     /// сообщением с флагом, отдаётся приёму с `whole_flush = true`;

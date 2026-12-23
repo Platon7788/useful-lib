@@ -6,7 +6,7 @@ other targets the crate is empty.
 
 ## Build
 
-Requires xshm 1.1 and the shared xipc C core, version 2.2 or later.
+Requires xshm 1.2 and the shared xipc C core, version 2.3 or a later 2.x.
 The Rust dependency is the canonical sibling `../../xshm`; C sources live
 in `xhook/ipc`. Set exactly one build input:
 
@@ -24,6 +24,9 @@ the actual C send result are separate. Drop the receipt for asynchronous
 submission, or use `wait_timeout` outside transport callbacks. A timeout
 or dropping the receipt does not cancel the command. `last_error` returns
 `Option<Arc<ShmError>>`, preserving the underlying error without copying it.
+If the viewer's own transport fails, every streaming session ends as `Exited`,
+`set_on_change` fires and `send_control` returns `WorkerFailed` with the cause;
+create a new `ShmServer` to accept producers again.
 Transport workers inherit the profiler's thread startup hook.
 Serialized messages transfer their Vec allocation into the worker queue without
 an extra payload copy. Backpressure returns the original buffer for retry;
@@ -60,7 +63,7 @@ history and in the send queue is stored once.
 
 ```rust
 let server = prof_shm::ShmServer::start("prof.lobby")?; // Err if the lobby is taken
-// or with an explicit object policy (xshm 1.0, default `CurrentUser`):
+// or with an explicit object policy (default `CurrentUser`):
 // prof_shm::ShmServer::start_with("Global\\prof.lobby", &prof_shm::ObjectSecurity::Everyone)?;
 server.set_on_change(Some(Arc::new(move || ctx.request_repaint())));
 for session in server.sessions() {
@@ -127,7 +130,7 @@ Russian); the xshm transport contract it builds on is `xshm/INTEROP.md`.
   only after its lobby exists and lowers it before stopping.
 - Viewer crashed with the beacon raised: the producer's connect finds no
   lobby, so it clears the beacon on the dead viewer's behalf
-  (`Beacon::clear_if_stale`, xshm 1.0: only when the process that raised
+  (`Beacon::clear_if_stale`: only when the process that raised
   it is confirmed gone; a raise by a new viewer in between is restored by
   xshm), re-checks the lobby (a viewer that came up meanwhile is found, or
   its new raise wakes the producer) and sleeps without a timeout. The
@@ -171,7 +174,7 @@ definitions and the history.
 ## Security model
 
 The lobby, its mutex, the per-client channels and the beacons are named
-kernel objects created with the xshm 1.0 default policy
+kernel objects created with the xshm default policy
 `ObjectSecurity::CurrentUser`: the DACL grants the creating user and SYSTEM;
 a process of another user gets `ShmError::AccessDenied` (up to xshm 0.9 it
 was a NULL DACL — any process). The creator of an object picks the policy:
