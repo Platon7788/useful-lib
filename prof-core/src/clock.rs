@@ -331,6 +331,20 @@ impl Clock {
         }
     }
 
+    /// Сырые тики события памяти: прочитаны после завершения всех
+    /// предыдущих чтений потока. Освобождение блока, полученного от
+    /// другого потока, не окажется раньше его выделения
+    /// (`prof_fast::tsc::now_ordered`: почему и какой ценой). Прочим
+    /// событиям достаточно [`Clock::now`].
+    #[inline(always)]
+    pub(crate) fn now_ordered(&self) -> u64 {
+        match self {
+            #[cfg(feature = "tsc")]
+            Self::Tsc(_) => prof_fast::tsc::now_ordered(),
+            Self::Instant(_) | Self::Manual(_) => self.now(),
+        }
+    }
+
     pub(crate) fn advance(&self, delta: u64) -> bool {
         match self {
             Self::Manual(ticks) => {

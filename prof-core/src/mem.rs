@@ -446,7 +446,7 @@ pub fn realloc_hook(old: usize) -> Realloc {
         };
         let tracked = found == Found::Sampled || SAMPLE_BYTES.load(Ordering::Relaxed) == 0;
         let free_tick = if tracked {
-            installed().map_or(0, Profiler::now_ticks)
+            installed().map_or(0, Profiler::mem_ticks)
         } else {
             0
         };
@@ -681,7 +681,7 @@ impl Entered {
     pub fn realloc_begin(&self, old: usize) -> ReallocStart {
         let found = TABLE.get().map_or(Found::None, |t| t.remove(old as u64));
         let tracked = found == Found::Sampled || SAMPLE_BYTES.load(Ordering::Relaxed) == 0;
-        let free_tick = installed().map_or(0, Profiler::now_ticks);
+        let free_tick = installed().map_or(0, Profiler::mem_ticks);
         ReallocStart {
             free_tick,
             old,
@@ -1179,7 +1179,7 @@ impl Pool {
         let (Some(_e), Some(p)) = (Self::entry(), installed()) else {
             return false;
         };
-        let now = p.now_ticks();
+        let now = p.mem_ticks();
         p.mem_raw_realloc(
             pool,
             true,

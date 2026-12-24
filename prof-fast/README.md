@@ -10,8 +10,8 @@
 подключает фичей `fast` (**opt-in**) и отдаёт сюда память своего кольца
 (`Arc<[AtomicU64]>` + [`Layout`]), оставаясь `forbid(unsafe_code)`;
 асимметричный барьер [`barrier`] событийного коллектора prof-core
-использует всегда. Весь `unsafe` — здесь: семь блоков в пяти модулях
-(на одной цели компилируется не больше шести), каждый с `// SAFETY:`
+использует всегда. Весь `unsafe` — здесь: девять блоков в пяти модулях
+(на одной цели компилируется не больше восьми), каждый с `// SAFETY:`
 (clippy `undocumented_unsafe_blocks` = deny, `unsafe_op_in_unsafe_fn` =
 deny).
 
@@ -62,7 +62,7 @@ Windows, release; «безопасный» — prof-core без фичи `fast` 
 
 | Модуль | Что | `unsafe` |
 |---|---|---|
-| [`tsc`] | `rdtsc` (`_rdtsc` — `unsafe`-интринсик) | 1 блок |
+| [`tsc`] | `rdtsc` для зон; `rdtscp` (без неё — `lfence; rdtsc`) для событий памяти, чей порядок между потоками важен | 3 блока (интринсики) |
 | [`ring`] | [`Producer`]: запись в `Arc<[AtomicU64]>` по проверенной раскладке | 2 блока (`get_unchecked`) |
 | [`lane`] | полоса потока: `thread_local!` на `UnsafeCell`, быстрые `zone_begin` / `zone_end`, [`LaneRef`] для записей с пользовательским кодом | 1 блок (`&mut` из `UnsafeCell`) |
 | [`barrier`] | асимметричный барьер: `light` — барьер компилятора на горячем пути писателя, `heavy` — `ntdll!NtFlushProcessWriteBuffers` (Windows, прямая линковка с ntdll) / `membarrier` (Linux) у потребителя перед сном | по 1 блоку FFI на цель |

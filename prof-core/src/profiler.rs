@@ -2036,7 +2036,7 @@ impl Profiler {
         }
         let _quiet = crate::mem::quiet();
         let free_tick = if r.free_tick == 0 {
-            self.now_ticks()
+            self.mem_ticks()
         } else {
             r.free_tick
         };
@@ -2120,6 +2120,13 @@ impl Profiler {
         self.mem_write(&mut words[..n], None)
     }
 
+    /// Тик события памяти, снятый до его записи (освобождение прежнего
+    /// блока перевыделения): упорядочен, как у самих записей.
+    #[inline]
+    pub(crate) fn mem_ticks(&self) -> u64 {
+        self.shared.hot.clock.now_ordered()
+    }
+
     /// Записать сырую запись `MEM` (тик — сейчас или `tick`) в полосу
     /// потока. Спящий коллектор будит проверка слова после записи, как у
     /// любой записи.
@@ -2133,13 +2140,13 @@ impl Profiler {
         let clock = &self.shared.hot.clock;
         #[cfg(all(feature = "fast", not(loom)))]
         if self.fast_route() {
-            let time = tick.unwrap_or_else(|| clock.now());
+            let time = tick.unwrap_or_else(|| clock.now_ordered());
             words[1] = time;
             // Спящий коллектор будит сама полоса (`prof_fast::armed`).
             return self.fast_write(words, time);
         }
         let written = with_binding(self, |b| {
-            let time = tick.unwrap_or_else(|| clock.now());
+            let time = tick.unwrap_or_else(|| clock.now_ordered());
             words[1] = time;
             push_words(b, words, time).then_some(())
         })
@@ -3126,7 +3133,8 @@ impl Shared {
         let mut e = lock(&self.mem_epoch);
         if on && (!e.on || e.sample != sample) {
             e.generation += 1;
-            e.tick = self.hot.clock.now();
+            // Отметка сравнивается с событиями памяти других потоков.
+            e.tick = self.hot.clock.now_ordered();
             // Адреса блоков прежнего поколения учёта — устаревшие
             // (освобождения в паузе не видны).
             crate::mem::new_generation();
