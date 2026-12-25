@@ -42,7 +42,9 @@ fn run(profiler: &Profiler, round: usize, with_memory: bool) {
                 std::thread::spawn(move || {
                     let p = prof_core::installed().expect("установлен");
                     let pool = prof_core::pool!("record_stress.pool");
-                    let base = 0x1000_0000usize * (t + 1);
+                    // Шаг — с запасом на адреса потока (16 КБ), а сумма для
+                    // всех потоков помещается и в 32-битный адрес.
+                    let base = 0x0100_0000usize * (t + 1);
                     start.wait();
                     for z in 0..ZONES {
                         let _zone = p.zone(
