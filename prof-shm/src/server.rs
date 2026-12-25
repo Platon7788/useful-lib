@@ -103,7 +103,9 @@ impl LiveSource for InboxSource {
         into.info = info;
         // Граница целых сливов — только по флагу продюсера; без него (или
         // посреди слива) — часть потока: приём ждёт отстающие потоки.
-        into.whole_flush = inbox.flush_end;
+        // Флаг — этой выдачи: следующая из одних `DEFS` — ещё не слив, и
+        // рубежи приёма («два целых слива назад») двигать не должна.
+        into.whole_flush = std::mem::take(&mut inbox.flush_end);
     }
 }
 
@@ -896,6 +898,31 @@ mod tests {
             source.take(&mut out, &mut stats);
             assert_eq!(out.whole_flush, whole, "флаги {flags}");
         }
+    }
+
+    /// Определения между сливами: выдачи из одних `DEFS` не считаются
+    /// сливами, иначе рубеж приёма обгоняет ещё не пришедшие события.
+    #[test]
+    fn definitions_alone_are_not_a_flush() {
+        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let mut source = InboxSource(Arc::clone(&inbox));
+        let mut stats = CollectorStats::default();
+        let mut out = Snapshot::new();
+        lock(&inbox).info = Some(Arc::new(StreamInfo::default()));
+        let mut w = prof_core::format::BlockWriter::new();
+        let mut empty = |stream| {
+            w.begin(Vec::new(), stream, 0, 0);
+            w.finish()
+        };
+        let mut data = Vec::new();
+        proto::push_block(&mut data, &empty(1));
+        receive_blocks(&mut lock(&inbox), proto::DATA, proto::FLAG_FLUSH_END, &data);
+        source.take(&mut out, &mut stats);
+        assert!(out.whole_flush);
+        receive_blocks(&mut lock(&inbox), proto::DEFS, 0, &empty(0));
+        source.take(&mut out, &mut stats);
+        assert_eq!(out.blocks.len(), 1);
+        assert!(!out.whole_flush);
     }
 
     /// Слив продюсера из блоков `(поток, байты)`.
