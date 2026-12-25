@@ -106,7 +106,8 @@ impl StreamRecorder<Vec<u8>> {
     pub fn in_memory(info: &StreamInfo, options: RecorderOptions) -> Self {
         let mut out = Vec::new();
         info.encode(&mut out);
-        Self::start(out, options)
+        let pos = out.len() as u64;
+        Self::start(out, pos, options)
     }
 
     /// Записанные байты (без несброшенного сегмента) — читаются как файл
@@ -148,15 +149,15 @@ impl<W: Write> StreamRecorder<W> {
         let mut header = Vec::new();
         info.encode(&mut header);
         out.write_all(&header)?;
-        let mut rec = Self::start(out, options);
-        rec.pos = header.len() as u64;
-        Ok(rec)
+        Ok(Self::start(out, header.len() as u64, options))
     }
 
-    fn start(out: W, options: RecorderOptions) -> Self {
+    /// `pos` — сколько уже записано в `out` (заголовок): от него считаются
+    /// смещения индекса.
+    fn start(out: W, pos: u64, options: RecorderOptions) -> Self {
         Self {
             out: Some(out),
-            pos: 0,
+            pos,
             options,
             index: FileIndex::default(),
             segment: Vec::new(),

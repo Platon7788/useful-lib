@@ -189,3 +189,24 @@ fn untrusted_maximum_totals_saturate_when_more_losses_follow() {
     assert_eq!(integrity.text_storage_losses, u64::MAX);
     assert!(!integrity.is_complete());
 }
+
+/// Смещения футера записи в память — от начала файла, как у любой другой.
+#[test]
+fn in_memory_recording_has_a_readable_footer() {
+    use prof_core::export::{RecorderOptions, StreamRecorder};
+    let info = prof_core::format::StreamInfo::default();
+    let mut rec = StreamRecorder::in_memory(&info, RecorderOptions::default());
+    let mut w = prof_core::format::BlockWriter::new();
+    w.begin(Vec::new(), 1, 0, 10);
+    w.gap(1, 10, 20, 1, 0);
+    let mut s = prof_core::Snapshot::new();
+    s.blocks = vec![prof_core::WireBlock {
+        stream_id: 1,
+        bytes: w.finish(),
+        ..prof_core::WireBlock::default()
+    }];
+    rec.push(&s);
+    let file = rec.finish().unwrap();
+    let footer = prof_core::format::read_footer(&file).unwrap();
+    assert!(footer.index_offset + footer.index_len < file.len());
+}
