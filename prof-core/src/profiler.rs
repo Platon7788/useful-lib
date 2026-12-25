@@ -1784,6 +1784,15 @@ impl Profiler {
 
     /// Событие блокировки (`prof_core::sync`) — без проверки включения
     /// (см. [`Profiler::lock_traced`]).
+    ///
+    /// Часы упорядочены. «Захвачена» — иначе процессор вправе взять время
+    /// до самого захвата, и удержание начнётся раньше, чем кончилось чужое.
+    /// «Отпущена» — иначе время берётся, не дожидаясь чтений под
+    /// блокировкой: порядок верен (чтение часов завершается до того, как
+    /// следующая запись становится видна другим потокам), но удержание с
+    /// промахом кэша выходит короче настоящего (медиана 70 нс вместо 190), и
+    /// у 29 % ожиданий вместо 1,3 % не находится держателя (условия замера —
+    /// SPEC §4.5). Выигрыш был бы ≈ 7 нс.
     pub(crate) fn lock_event(&self, op: LockOp, lock: LocationId, instance: u32) {
         let (shared, site) = match op {
             LockOp::Obtain { shared } => (shared, 0),
@@ -1795,14 +1804,14 @@ impl Profiler {
         let clock = &self.shared.hot.clock;
         #[cfg(all(feature = "fast", not(loom)))]
         if self.fast_route() {
-            let time = clock.now();
+            let time = clock.now_ordered();
             let words = [raw::header(raw::LOCK, 2, aux, lock.raw()), time, packed];
             // Спящий коллектор будит сама полоса (`prof_fast::armed`).
             self.fast_write(&words, time);
             return;
         }
         with_binding(self, |b| {
-            let time = clock.now();
+            let time = clock.now_ordered();
             push_words(
                 b,
                 &[raw::header(raw::LOCK, 2, aux, lock.raw()), time, packed],
@@ -1817,20 +1826,21 @@ impl Profiler {
     }
 
     /// «Ждёт» блокировку со стеком места ожидания (`stack`; `NONE` — без
-    /// стека) — как [`Profiler::lock_event`] с `LockOp::Wait`.
+    /// стека) — как [`Profiler::lock_event`] с `LockOp::Wait`. Часы
+    /// упорядочены: ожидание не начнётся раньше сорвавшейся попытки.
     pub(crate) fn lock_wait(&self, lock: LocationId, instance: u32, stack: CallstackId) {
         let aux = u16::from(crate::format::kind::LOCK_WAIT);
         let packed = u64::from(instance) | (u64::from(stack.raw()) << 32);
         let clock = &self.shared.hot.clock;
         #[cfg(all(feature = "fast", not(loom)))]
         if self.fast_route() {
-            let time = clock.now();
+            let time = clock.now_ordered();
             let words = [raw::header(raw::LOCK, 2, aux, lock.raw()), time, packed];
             self.fast_write(&words, time);
             return;
         }
         with_binding(self, |b| {
-            let time = clock.now();
+            let time = clock.now_ordered();
             push_words(
                 b,
                 &[raw::header(raw::LOCK, 2, aux, lock.raw()), time, packed],
