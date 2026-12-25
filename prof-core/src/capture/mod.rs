@@ -384,9 +384,13 @@ pub struct Capture {
     /// её общность со снимками на каждом блоке.
     skipped_seq: FastMap<u32, u64>,
     /// Конец истории после трёх последних **целых** сливов (старший —
-    /// первым): рубеж сирот и повторов памяти не ниже старшего
+    /// первым): рубеж сирот и повторов памяти и рубеж держателей
+    /// блокировок не ниже старшего
     /// ([`Capture::begin_batch`]).
     mem_batches: [u64; 3],
+    /// Границы целых сливов известны ([`Capture::begin_batch`], целый
+    /// слив): рубеж держателей блокировок — только по ним.
+    batched: bool,
     /// Окно «потоки пишут» водяного знака и страховка рубежа памяти, нс
     /// ([`Capture::settle_ns`]).
     settle_ns: u64,
@@ -457,6 +461,7 @@ impl Capture {
             max_depth: 0,
             skipped_seq: FastMap::default(),
             mem_batches: [0; 3],
+            batched: false,
             settle_ns: DEFAULT_SETTLE_NS,
             mem_max_events: Some(DEFAULT_MEM_MAX_EVENTS),
             lane_born: FastMap::default(),
@@ -483,9 +488,21 @@ impl Capture {
         for series in &mut self.series {
             series.share();
         }
+        // Снимок видит всё принятое, и посреди слива тоже.
+        self.locks.catch_up();
         self.locks.share();
         self.mem.share();
         self.clone()
+    }
+
+    /// Копия, где принятые блокировки влиты все; `None` — влиты и здесь
+    /// (сохранение посреди слива не должно их терять).
+    pub(crate) fn with_all_locks(&self) -> Option<Self> {
+        self.locks.behind().then(|| {
+            let mut all = self.clone();
+            all.locks.catch_up();
+            all
+        })
     }
 
     #[inline]
@@ -880,19 +897,29 @@ impl Capture {
                 .integrity
                 .malformed_records
                 .saturating_add(snapshot.malformed_blocks);
-            self.locks.begin_batch(self.end_ns);
             self.ingest_tables(snapshot);
         }
+        // Держатели блокировок — один раз, по всей порции.
+        self.locks.begin_part();
         for block in &snapshot.blocks[start..end] {
             self.ingest_block_inner(&block.bytes);
         }
         // Память — партией: события всех потоков порции по времени; конец
         // целого слива — граница целых сливов.
-        if end == snapshot.blocks.len() && snapshot.whole_flush {
+        let whole = end == snapshot.blocks.len() && snapshot.whole_flush;
+        if whole {
             self.end_whole_batch();
         } else {
             self.flush_mem(false);
         }
+        let next = if whole {
+            locks::AfterPart::Boundary
+        } else if end < snapshot.blocks.len() {
+            locks::AfterPart::More
+        } else {
+            locks::AfterPart::Unknown
+        };
+        self.locks.end_part(self.lock_frontier(), next);
         if end == snapshot.blocks.len() {
             self.ingest_thread_names(snapshot);
         }
@@ -930,6 +957,8 @@ impl Capture {
                 self.skip_block(&block.bytes)
             };
         }
+        // Удержания, закрытые паузой, могли сменить держателей ожиданий.
+        self.locks.settle(self.lock_frontier());
         self.ingest_thread_names(snapshot);
         changed |=
             self.thread_names_revision != names_before || self.control.revision() != control_before;
@@ -1173,10 +1202,15 @@ impl Capture {
     /// Принять один wire-блок (сообщение транспорта) — часть слива:
     /// события памяти применяются до водяного знака (см.
     /// [`Capture::settle_ns`]). Транспорт, знающий границы сливов
-    /// продюсера, отмечает их [`Capture::begin_batch`].
+    /// продюсера, отмечает их [`Capture::begin_batch`]. Блокировки
+    /// длинного слива видны порциями: последние — после границы, в
+    /// [`Capture::snapshot`] и в сохранённом файле.
     pub fn ingest_block(&mut self, block: &[u8]) {
+        self.locks.begin_part();
         self.ingest_block_inner(block);
         self.flush_mem(false);
+        self.locks
+            .end_part(self.lock_frontier(), locks::AfterPart::Unknown);
     }
 
     /// Граница **целых сливов**: всё принятое до вызова — целые сливы
@@ -1188,17 +1222,44 @@ impl Capture {
     ///
     /// Память: отложенные события применяются все (водяной знак не
     /// нужен), рубеж сирот и повторов поднимается до конца истории два
-    /// целых слива назад — молчащий поток его не держит. Блокировки:
-    /// начало партии уточнения держателей.
+    /// целых слива назад — молчащий поток его не держит. Блокировки: тот
+    /// же рубеж делает держателей ожиданий окончательными, а блоки,
+    /// принятые с прошлой границы, видны все.
     pub fn begin_batch(&mut self) {
         self.end_whole_batch();
-        self.locks.begin_batch(self.end_ns);
+        self.locks.settle(self.lock_frontier());
+    }
+
+    /// Рубеж приёма по целым сливам: всё, что раньше конца истории два
+    /// целых слива назад, уже слито со всех потоков; без границ сливов —
+    /// «конец − [`Capture::settle_ns`]».
+    fn batch_frontier(&self) -> u64 {
+        self.mem_batches[0].max(self.end_ns.saturating_sub(self.settle_ns))
+    }
+
+    /// Рубеж держателей блокировок. Границы сливов известны — только по
+    /// ним: слив может быть длиннее окна [`Capture::settle_ns`], и конец
+    /// истории ничего не говорит о потоках, чьи блоки ещё не пришли.
+    /// Неизвестны — окно или наименьший последний момент живых потоков:
+    /// удержание, начатое раньше, уже принято (кроме потока, которого
+    /// среди дорожек ещё нет).
+    fn lock_frontier(&self) -> u64 {
+        if self.batched {
+            return self.mem_batches[0];
+        }
+        if !self.locks.has_pending() {
+            return 0;
+        }
+        let lanes = self.lanes.iter().filter(|l| !l.exited);
+        let lanes = lanes.map(|l| l.last_ns).min().unwrap_or(u64::MAX);
+        self.batch_frontier().max(lanes)
     }
 
     /// Конец целого слива: рубеж памяти по целым сливам, всё отложенное —
     /// в историю.
     fn end_whole_batch(&mut self) {
         self.mem_batches = [self.mem_batches[1], self.mem_batches[2], self.end_ns];
+        self.batched = true;
         self.flush_mem(true);
     }
 
@@ -1256,6 +1317,7 @@ impl Capture {
     /// временем раньше этого минимума.
     fn flush_mem(&mut self, whole: bool) {
         let floor = self.end_ns.saturating_sub(self.settle_ns);
+        let batches = self.batch_frontier();
         let (mut all, mut recent) = (u64::MAX, u64::MAX);
         for l in self.lanes.iter().filter(|l| !l.exited) {
             all = all.min(l.last_ns);
@@ -1273,7 +1335,7 @@ impl Capture {
         }
         let watermark = if whole { u64::MAX } else { recent.max(floor) };
         let lanes = if whole { all } else { 0 };
-        let frontier = lanes.max(self.mem_batches[0]).max(floor);
+        let frontier = lanes.max(batches);
         self.mem.flush(watermark, frontier);
     }
 
@@ -1304,6 +1366,13 @@ impl Capture {
             .map_or(LocationId::NONE, |z| z.location)
     }
 
+    /// События блокировок потока дорожки между его последним моментом и
+    /// `next` (начало нового блока) потеряны.
+    fn note_locks_lost(&mut self, lane: usize, next: u64) {
+        let (thread, from) = (self.lanes[lane].thread_id, self.lanes[lane].last_ns);
+        self.locks.note_lost(thread, from, next.max(from));
+    }
+
     fn ingest_block_inner(&mut self, block: &[u8]) {
         let Ok(reader) = self.block_reader(block) else {
             self.integrity.malformed_records = self.integrity.malformed_records.saturating_add(1);
@@ -1318,6 +1387,12 @@ impl Capture {
             // Разрыв `seq` — блоки потеряны в транспорте: состояние стека
             // неизвестно, открытые зоны закрываем незавершёнными.
             let skipped = self.skipped_seq.remove(&header.stream_id);
+            // Первый принятый блок потока — не первый у производителя: что было
+            // раньше, неизвестно.
+            let late = self.lanes[lane].next_seq.is_none() && header.seq > 0;
+            if late || skipped.is_some() || header.dropped_before > 0 {
+                self.note_locks_lost(lane, info.ticks_to_ns(header.base_tick));
+            }
             let l = self.lanes[lane].get_mut();
             if let Some(expected) = skipped.or(l.next_seq)
                 && header.seq > expected
@@ -1329,6 +1404,7 @@ impl Capture {
                 let t = l.last_ns;
                 self.close_from(lane, 0, t);
                 self.locks.on_loss(header.stream_id, t);
+                self.note_locks_lost(lane, info.ticks_to_ns(header.base_tick));
                 // Память: выделения и освобождения потока в потерянных
                 // блоках неизвестны.
                 let hi = t.max(info.ticks_to_ns(header.base_tick));
@@ -1399,21 +1475,6 @@ impl Capture {
             }
             self.apply(lane, &info, record);
         }
-        // Держатели ожиданий, чьи удержания пришли этим блоком; рубеж —
-        // наименьший последний момент живых потоков (удержание, начатое
-        // раньше, уже принято).
-        let frontier = if self.locks.has_pending() {
-            self.lanes
-                .iter()
-                .filter(|l| !l.exited)
-                .map(|l| l.last_ns)
-                .min()
-                .unwrap_or(u64::MAX)
-                .max(self.locks.frontier_floor())
-        } else {
-            0
-        };
-        self.locks.settle(frontier);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1611,7 +1672,17 @@ impl Capture {
             Record::DefPlot { id, def } => {
                 self.plot_defs.insert(id.raw(), def);
             }
-            Record::CaptureIntegrity { totals } => self.integrity.merge_saved(totals),
+            Record::CaptureIntegrity { totals } => {
+                let lost = [
+                    totals.dropped_events,
+                    totals.lost_blocks,
+                    totals.transport_dropped_blocks,
+                ];
+                if lost != [0; 3] {
+                    self.locks.note_lost_somewhere(self.end_ns);
+                }
+                self.integrity.merge_saved(totals);
+            }
             Record::AppInfo { text } => {
                 if !self.app_info.iter().any(|t| t == text) {
                     Arc::make_mut(&mut self.app_info).push(text.to_owned());
@@ -1643,6 +1714,7 @@ impl Capture {
                 // «Отпущена» могла потеряться: открытые удержания потока —
                 // до начала потери (пришедшее потом «отпущена» продлит).
                 self.locks.on_loss(gap.thread_id, gap.from_ns);
+                self.locks.note_lost(gap.thread_id, gap.from_ns, t);
                 // Открытые у нас зоны глубже, чем у производителя, свой
                 // конец потеряли.
                 self.close_from(lane, usize::from(open_depth.unwrap_or(0)), t);

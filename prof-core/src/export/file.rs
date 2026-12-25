@@ -507,6 +507,8 @@ pub fn save_capture_with(
     w: &mut impl Write,
     options: RecorderOptions,
 ) -> io::Result<()> {
+    let all = capture.with_all_locks();
+    let capture = all.as_ref().unwrap_or(capture);
     let info = capture.info().cloned().unwrap_or_default();
     let options = RecorderOptions {
         flush_interval: Duration::MAX,
@@ -613,6 +615,12 @@ pub fn save_capture_with(
             if let Some(site) = wspan.site {
                 list.push((wspan.start_ns, lock(LockOp::Mark { site })));
             }
+        }
+        // «Отпущена» без захвата: по ней загрузка, как и живой приём, не
+        // станет угадывать держателя.
+        if let Some(h) = track.hidden() {
+            let list = events.entry(h.thread_id).or_default();
+            list.push((h.end_ns, lock(LockOp::Release)));
         }
         for h in track.holds() {
             let list = events.entry(h.thread_id).or_default();
