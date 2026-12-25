@@ -765,7 +765,10 @@ fn thread_exit_while_recording_off_frees_ring() {
     assert_eq!(with_ring.threads, base.threads + 1);
     assert!(with_ring.memory_used > base.memory_used);
 
-    let before = p.recorder_stats().collector_wakeups;
+    // Сначала — сон: `unpark` от выключения, попавший в короткий
+    // `thread::sleep` между сливами, остался бы неиспользованным и дал бы
+    // лишнее пробуждение уже после `parked`.
+    let before = wait_asleep(&p, 0);
     p.set_enabled(false);
     let parked = wait_asleep(&p, before);
     let still = p.recorder_stats();
