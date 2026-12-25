@@ -1910,7 +1910,7 @@ pub(super) const MAX_PENDING: usize = 1 << 20;
 const PENDING_SPARE: usize = 1 << 16;
 
 /// Предел числа удержаний без захвата на экземпляр ([`Hidden`]).
-const MAX_HIDDEN: usize = 1;
+const MAX_HIDDEN: usize = 16;
 
 /// Предел числа промежутков потерь ([`Locks::note_lost`]).
 const MAX_LOST: usize = 1024;
@@ -4405,6 +4405,85 @@ mod tests {
             l.settle(0);
             assert_eq!(l.tracks()[0].ongoing_waits()[0].holder, want);
         }
+    }
+
+    /// Слитые удержания без захвата скрывают и промежуток между собой:
+    /// ожидания в нём, уже окончательные, судят заново.
+    #[test]
+    fn joined_hidden_holds_review_what_is_between() {
+        let mut l = Locks::default();
+        l.obtain(5, key(1), 1, false);
+        l.release(5, key(1), 2);
+        l.release(9, key(1), 50);
+        for k in 0..100 {
+            let t = 1_000 + k * 1_000;
+            l.obtain(3, key(1), t, true);
+            l.wait(1, key(1), t + 10);
+            l.release(3, key(1), t + 100);
+            l.obtain(1, key(1), t + 110, false);
+            l.release(1, key(1), t + 200);
+        }
+        l.settle(1_000_000);
+        let known = |l: &Locks| {
+            let waits = l.tracks()[0].waits();
+            waits.iter().filter(|w| w.holder.is_some()).count()
+        };
+        for k in 1..=MAX_HIDDEN as u64 {
+            assert_eq!(known(&l), 100, "{k}");
+            l.release(9, key(1), 1_000_000 + k * 10);
+            l.settle(2_000_000);
+        }
+        assert_eq!(known(&l), 0);
+    }
+
+    /// Две «отпущена» без захвата в начале и в конце долгой истории
+    /// ничего не говорят об ожиданиях между ними.
+    #[test]
+    fn hidden_holds_far_apart_do_not_hide_what_is_between() {
+        let mut l = Locks::default();
+        l.obtain(5, key(1), 1, false);
+        l.release(5, key(1), 2);
+        l.release(9, key(1), 50);
+        for k in 0..1_000 {
+            let t = 1_000 + k * 1_000;
+            l.obtain(3, key(1), t, true);
+            l.wait(1, key(1), t + 10);
+            l.release(3, key(1), t + 100);
+            l.obtain(1, key(1), t + 110, false);
+            l.release(1, key(1), t + 200);
+        }
+        l.settle(3_000_000);
+        let known = |l: &Locks| {
+            let waits = l.tracks()[0].waits();
+            waits.iter().filter(|w| w.holder.is_some()).count()
+        };
+        assert_eq!(known(&l), 1_000);
+        l.reviewed = 0;
+        l.release(9, key(1), 2_000_000);
+        l.settle(3_000_000);
+        assert_eq!(known(&l), 1_000);
+        assert!(l.reviewed <= 1, "просмотрено {}", l.reviewed);
+    }
+
+    /// Лишние удержания без захвата сливаются со старыми вместе с тем, что
+    /// между ними: память ограничена, а ответ лишь осторожнее.
+    #[test]
+    fn hidden_holds_stay_bounded() {
+        let mut h = Hidden::default();
+        for k in 0..100 {
+            h.add(HiddenHold {
+                from_ns: k * 100 + 10,
+                end_ns: k * 100 + 20,
+                thread_id: 1,
+                joined: false,
+                placed: true,
+            });
+        }
+        assert_eq!(h.0.len(), MAX_HIDDEN);
+        assert!(h.0[0].joined && !h.0[1].joined);
+        assert!(h.within(30, 40), "слитые — вместе с промежутком");
+        assert!(!h.within(9_830, 9_840) && h.within(9_815, 9_816));
+        assert!(h.outlives(9_915, 9_918) && !h.outlives(9_915, 9_920));
     }
 
     /// Блок потока до обрыва не дошёл, а живой приём его принёс: держателя

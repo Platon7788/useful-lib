@@ -1688,6 +1688,44 @@ fn real_holders(holds: &[(u32, u64, u64, bool)], waiter: u32, start: u64, end: u
     next().filter(|h| Some(h.1) == first).map(|h| h.0).collect()
 }
 
+/// Каждая «отпущена» без захвата переживает файл: он называет тех же, что
+/// и живой приём, а слитые — скрывают в нём не меньше.
+#[test]
+fn file_keeps_every_hidden_release() {
+    for hidden in [2, 40] {
+        let mut c = Capture::new();
+        let (mut a, mut b, mut d) = (Vec::new(), Vec::new(), Vec::new());
+        for k in 0..200u64 {
+            let t = 1_000 + k * 1_000;
+            b.extend([(t, 1, E::Obtain { shared: true }), (t + 100, 1, E::Release)]);
+            a.extend([
+                (t + 10, 1, E::Wait),
+                (t + 110, 1, O),
+                (t + 200, 1, E::Release),
+            ]);
+            if k % (200 / hidden) == 0 {
+                d.push((t + 105, 1, E::Release));
+            }
+        }
+        c.ingest(&flush(vec![
+            block(1, 0, &a),
+            block(3, 0, &b),
+            block(4, 0, &d),
+        ]));
+        let live = waits(&c);
+        let file = waits(&reloaded(&c));
+        let known = |w: &[(u32, Wait)]| w.iter().filter(|w| w.1.3.is_some()).count();
+        assert_eq!(live.len(), 200);
+        assert!(
+            known(&live) >= if hidden == 2 { 198 } else { 60 },
+            "{hidden}: {}",
+            known(&live)
+        );
+        assert_eq!(file, live, "{hidden}");
+        assert_eq!(waits(&reloaded(&reloaded(&c))), file, "{hidden}, повторно");
+    }
+}
+
 /// Служебные записи сохранения действуют только в системном потоке файла:
 /// в живом приёме и в чужом потоке они ничего не значат.
 #[test]
