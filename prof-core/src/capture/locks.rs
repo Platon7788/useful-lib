@@ -1259,16 +1259,22 @@ impl LockTrack {
             let holder = sure.then_some(h.thread_id);
             return (holder, count, exclusive.is_some() && !open);
         }
-        let hidden = self
-            .hidden
-            .is_some_and(|h| h.from_ns < end && start < h.end_ns);
-        if hidden || lost.any.meets(start, end) {
+        if !self.may_guess(start, end, lost) {
             return (None, 0, false);
         }
         let after = self
             .first_after(start, end, |h| h.thread_id != thread)
             .map(|h| h.thread_id);
         (after, 0, false)
+    }
+
+    /// Можно ли гадать, кто держал в `(start, end)`: за это время ничего не
+    /// потеряно и нет удержания без захвата.
+    fn may_guess(&self, start: u64, end: u64, lost: &Losses) -> bool {
+        let hidden = self
+            .hidden
+            .is_some_and(|h| h.from_ns < end && start < h.end_ns);
+        !hidden && !lost.any.meets(start, end)
     }
 
     /// Открыть удержание (в малый список).
@@ -1742,6 +1748,9 @@ pub(super) struct Locks {
     /// То же с последнего пересмотра окончательных держателей
     /// ([`Locks::review_found`]).
     review_from: Option<u64>,
+    /// Терявшие с того же пересмотра и начало самой ранней потери каждого:
+    /// держатель, которого видно, ненадёжен только у них.
+    review_of: FastMap<u32, u64>,
     /// Принятых событий с того же пересмотра: ими оплачен следующий.
     since_review: usize,
     /// В загружаемом файле есть места потерь ([`Locks::load_lost`]).
@@ -1939,6 +1948,7 @@ impl Locks {
         self.fresh.clear();
         self.lost_from = None;
         self.review_from = None;
+        self.review_of.clear();
         self.losses_loaded = false;
     }
 
@@ -2308,6 +2318,8 @@ impl Locks {
             .entry(thread)
             .or_default()
             .add(from, to);
+        let since = self.review_of.entry(thread).or_insert(from);
+        *since = from.min(*since);
         self.lost_since(from);
     }
 
@@ -2400,12 +2412,15 @@ impl Locks {
 
     /// Потерянный блок виден только по номеру следующего блока потока, а
     /// тот может прийти через много сливов: держатели ожиданий за это время
-    /// уже окончательны. Найденные по истории с потерей пересматриваются
-    /// заново — от начала самой ранней новой потери. «Неизвестные» остаются
-    /// неизвестными: потеря ничего не проясняет, а вытесненные из списка
-    /// уточнения держателя уже не узнают. `paid` — только если событий с
-    /// прошлого пересмотра не меньше, чем ожиданий в нём: посреди слива
-    /// работа остаётся линейной.
+    /// уже окончательны. Под сомнение они попадают в двух случаях: держатель
+    /// был догадкой, а за ожидание теряли события, — он «неизвестен»; или
+    /// терял он сам до конца ожидания — потеря закрыла его удержание, и
+    /// держатель ищется заново (не нашлось — «неизвестен»; из читателей
+    /// последним мог оказаться другой). Остальные ожидания просматриваются
+    /// без поиска, и «неизвестные» такими и остаются: молчавший поток
+    /// ставит под сомнение всю историю, и таких потоков бывает много.
+    /// `paid` — только если событий с прошлого пересмотра не меньше, чем
+    /// ожиданий в нём: посреди слива работа остаётся линейной.
     fn review_found(&mut self, paid: bool) {
         let Some(from) = self.review_from.filter(|_| !self.bulk && !self.part) else {
             return;
@@ -2423,23 +2438,46 @@ impl Locks {
                 let Some(&w) = track.waits().get(at) else {
                     break;
                 };
-                if w.holder.is_none() || w.start_ns < self.cut_ns {
+                let Some(holder) = w.holder else {
                     continue;
-                }
-                #[cfg(test)]
-                {
-                    self.lookups += 1;
-                }
-                let (holder, holders, _) =
-                    track.holder_of(w.thread_id, w.start_ns, w.end_ns, &self.losses);
-                if (w.holder, w.holders) != (holder, holders)
+                };
+                let found = if w.holders == 0 {
+                    let guessed = track.may_guess(w.start_ns, w.end_ns, &self.losses);
+                    (w.holder.filter(|_| guessed), 0)
+                } else {
+                    match self.review_of.get(&holder) {
+                        Some(&lost) if lost < w.end_ns => {
+                            if w.start_ns < self.cut_ns {
+                                // Удержания могли уйти за срез: искать не по
+                                // чему. Держал он в начале точно, только если
+                                // терял позже, а последним был — если один.
+                                let sure = lost >= w.start_ns && w.holders == 1;
+                                (w.holder.filter(|_| sure), w.holders)
+                            } else {
+                                #[cfg(test)]
+                                {
+                                    self.lookups += 1;
+                                }
+                                let (holder, holders, _) = track.holder_of(
+                                    w.thread_id,
+                                    w.start_ns,
+                                    w.end_ns,
+                                    &self.losses,
+                                );
+                                (holder, holders)
+                            }
+                        }
+                        _ => continue,
+                    }
+                };
+                if found != (w.holder, w.holders)
                     && let Some(w) = track.data.get_mut().waits.get_mut(at)
                 {
-                    w.holder = holder;
-                    w.holders = holders;
+                    (w.holder, w.holders) = found;
                 }
             }
         }
+        self.review_of.clear();
         self.review_from = None;
         self.since_review = 0;
     }
@@ -2622,6 +2660,7 @@ impl Locks {
             + self.thread_of.capacity() * entry(4, 8)
             + self.pending_of.capacity() * 4
             + self.losses.heap_bytes()
+            + self.review_of.capacity() * entry(4, 8)
             + self.hidden.capacity() * entry(size_of::<LockKey>(), size_of::<HiddenHold>())
             + (self.fresh_from.capacity() + self.fresh.capacity()) * 8
     }
@@ -2913,6 +2952,199 @@ mod tests {
         l.note_lost(4, 90, 2_000);
         l.settle(0);
         assert_eq!(holders(&l), [None, Some(3), None]);
+    }
+
+    /// Долго молчавший поток терял события: удержание ищется заново только
+    /// у него, а не у всей истории.
+    #[test]
+    fn late_loss_searches_only_for_the_holds_of_the_loser() {
+        let mut l = Locks::default();
+        for k in 0..1_000 {
+            let t = 100 + k * 100;
+            let holder = if k == 500 { 7 } else { 9 };
+            l.obtain(holder, key(1), t, false);
+            l.wait(1, key(1), t + 10);
+            l.release(holder, key(1), t + 20);
+            l.obtain(1, key(1), t + 30, false);
+            l.release(1, key(1), t + 40);
+        }
+        l.settle(200_000);
+        assert_eq!(l.pending_len(), 0);
+        let before = l.lookups;
+        // Удержание потока 7 — [50 100, 50 120], ожидание — с 50 110.
+        l.note_lost(8, 5, 150_000);
+        l.settle(200_000);
+        assert_eq!(l.lookups, before, "терявший никого не держал");
+        let unknown = |l: &Locks| {
+            let waits = l.tracks()[0].waits();
+            waits.iter().filter(|w| w.holder.is_none()).count()
+        };
+        assert_eq!(unknown(&l), 0);
+        // О двух потерях стало известно сразу: важна ранняя.
+        l.note_lost(7, 50_105, 50_106);
+        l.note_lost(7, 90_000, 150_000);
+        l.settle(200_000);
+        assert_eq!((l.lookups - before, unknown(&l)), (1, 1));
+        // Потерянное потоком 7 уже учтено.
+        l.obtain(7, key(2), 60_000, false);
+        l.wait(1, key(2), 60_010);
+        l.release(7, key(2), 60_020);
+        l.obtain(1, key(2), 60_030, false);
+        l.settle(200_000);
+        let before = l.lookups;
+        l.note_lost(8, 5, 150_000);
+        l.settle(200_000);
+        assert_eq!(l.lookups, before);
+    }
+
+    /// Ожидание, начатое до среза и кончившееся после, поздняя потеря тоже
+    /// лишает держателя: догадку — чья угодно, видимого — его собственная.
+    #[test]
+    fn late_loss_reaches_the_waits_across_the_cut() {
+        for (covering, loser, want) in [(false, 7, None), (true, 7, Some(3)), (true, 3, None)] {
+            let mut l = Locks::default();
+            let from = if covering { 50 } else { 150 };
+            l.obtain(3, key(1), from, false);
+            l.release(3, key(1), 400);
+            l.wait(1, key(1), 100);
+            l.obtain(1, key(1), 500, false);
+            l.release(1, key(1), 510);
+            l.settle(1_000);
+            l.retain_since(450);
+            assert_eq!(l.tracks()[0].waits()[0].holder, Some(3));
+            l.note_lost(loser, 60, 2_000);
+            l.settle(1_000);
+            assert_eq!(l.tracks()[0].waits()[0].holder, want, "{covering} {loser}");
+        }
+    }
+
+    /// «Отпущена» читателя потеряна, и он числился последним. Потеря закрывает
+    /// его удержание, и последним оказывается другой: им и становится
+    /// держатель — как до окончательности и как после загрузки файла.
+    #[test]
+    fn late_loss_of_a_reader_leaves_the_other_reader() {
+        for (lost_from, holders) in [(60, 1), (150, 2)] {
+            let mut l = Locks::default();
+            l.obtain(3, key(1), 50, true);
+            l.obtain(4, key(1), 90, true);
+            l.wait(1, key(1), 100);
+            l.release(4, key(1), 490);
+            l.obtain(1, key(1), 500, false);
+            l.settle(1_000);
+            assert_eq!(l.pending_len(), 0);
+            let w = l.tracks()[0].waits()[0];
+            assert_eq!((w.holder, w.holders), (Some(3), 2));
+            l.on_loss(3, lost_from);
+            l.note_lost(3, lost_from, 2_000);
+            l.settle(1_000);
+            let w = l.tracks()[0].waits()[0];
+            assert_eq!((w.holder, w.holders), (Some(4), holders), "{lost_from}");
+        }
+    }
+
+    /// Случайные удержания (наложенные, читатели и писатели), потери —
+    /// повторные, потоков с удержаниями и без: после каждой держатель
+    /// окончательного ожидания — как при поиске заново по всему принятому.
+    #[test]
+    fn late_losses_agree_with_a_full_search() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        let (mut checked, mut moved) = (0, 0);
+        for round in 0..3_000 {
+            let mut l = Locks::default();
+            let mut t = 100;
+            // Потоки 1..=5; 6 не держит ничего.
+            let mut held = [false; 6];
+            let mut waits = [false; 6];
+            // Последнее принятое от потока: потерянное — всегда позже.
+            let mut last = [100u64; 7];
+            for _ in 0..40 {
+                t += 1 + below(20);
+                let th = 1 + below(5) as usize;
+                let thread = th as u32;
+                last[th] = t;
+                if held[th] {
+                    held[th] = false;
+                    l.release(thread, key(1), t);
+                } else if waits[th] || below(3) == 0 {
+                    waits[th] = false;
+                    held[th] = true;
+                    l.obtain(thread, key(1), t, below(2) == 0);
+                } else {
+                    waits[th] = true;
+                    l.wait(thread, key(1), t);
+                }
+            }
+            l.settle(10_000);
+            assert_eq!(l.pending_len(), 0);
+            for _ in 0..4 {
+                let before: Vec<_> = l.tracks()[0].waits().iter().map(|w| w.holder).collect();
+                let th = 1 + below(6) as usize;
+                let (loser, from) = (th as u32, last[th] + below(60));
+                last[th] = from + below(150);
+                l.on_loss(loser, from);
+                l.note_lost(loser, from, last[th]);
+                // Захват потерян, «отпущена» пришла.
+                if !held.get(th).is_some_and(|&h| h) && below(3) == 0 {
+                    last[th] += below(200);
+                    l.release(loser, key(1), last[th]);
+                }
+                l.settle(10_000);
+                let track = &l.tracks()[0];
+                for (w, before) in track.waits().iter().zip(before) {
+                    let (want, ..) = track.holder_of(w.thread_id, w.start_ns, w.end_ns, &l.losses);
+                    // Неизвестный не угадывается снова.
+                    let want = before.and(want);
+                    // Кончившееся до потери пересматривать не обязательно.
+                    let skipped = w.end_ns <= from && w.holder == before;
+                    // Оба читателя пережили ожидание: кто из них отпустил
+                    // последним, решила потеря после него, и верен любой.
+                    let outlived = |holder: Option<u32>| {
+                        track.covering(w.start_ns).any(|h| {
+                            Some(h.thread_id) == holder && h.shared && h.end_ns >= w.end_ns
+                        })
+                    };
+                    let same =
+                        skipped || w.holder == want || (outlived(w.holder) && outlived(want));
+                    assert!(
+                        same,
+                        "круг {round}, потеря {loser} с {from}: {want:?}, {w:?}"
+                    );
+                    checked += 1;
+                    moved += usize::from(want.is_some() && want != before);
+                }
+            }
+        }
+        assert!(checked > 50_000 && moved > 20, "{checked} {moved}");
+    }
+
+    /// То же, но начало ожидания уже за срезом: другого читателя не найти.
+    /// Терявший после начала держал точно — но последним был, только если
+    /// один.
+    #[test]
+    fn late_loss_of_a_reader_across_the_cut() {
+        for (second, want) in [(false, Some(3)), (true, None)] {
+            let mut l = Locks::default();
+            l.obtain(3, key(1), 50, true);
+            if second {
+                l.obtain(4, key(1), 90, true);
+                l.release(4, key(1), 420);
+            }
+            l.wait(1, key(1), 100);
+            l.obtain(1, key(1), 500, false);
+            l.settle(1_000);
+            l.retain_since(450);
+            assert_eq!(l.tracks()[0].waits()[0].holder, Some(3));
+            l.on_loss(3, 150);
+            l.note_lost(3, 150, 2_000);
+            l.settle(1_000);
+            assert_eq!(l.tracks()[0].waits()[0].holder, want);
+        }
     }
 
     /// Потеря в каждой порции: окончательные держатели пересматриваются не
