@@ -20,8 +20,9 @@ use crate::capture::{
 use crate::control::{CallsiteState, ControlRecord, StateReason};
 use crate::format::{
     AllocRecord, BlockMeta, BlockWriter, FOOTER_COMPRESSED, FileIndex, FormatError, FrameEvent,
-    IndexAnnotation, IndexBlock, IndexFrame, LockOp, MAX_BLOCK_BYTES, ReallocRecord, STREAM_MAGIC,
-    StreamInfo, StreamItem, put_block_frame, put_index_and_footer, read_footer, scan_stream,
+    IndexAnnotation, IndexBlock, IndexFrame, LOST_SPANS_PER_RECORD, LockOp, MAX_BLOCK_BYTES,
+    ReallocRecord, STREAM_MAGIC, StreamInfo, StreamItem, put_block_frame, put_index_and_footer,
+    read_footer, scan_stream,
 };
 use crate::location::LocationId;
 use crate::sink::Sink;
@@ -694,6 +695,24 @@ pub fn save_capture_with(
     // объединяет восстановленные dropped/orphan, не удваивая их. После
     // загрузки новые живые потери прибавляются к уже объединённым итогам.
     let integrity = capture.integrity();
+    // Места потерь — до итогов: без них загрузка сочла бы ненадёжной всю
+    // историю. Потери были, а мест нет (ушли за срез) — пустая запись.
+    let counted = [
+        integrity.dropped_events,
+        integrity.lost_blocks,
+        integrity.transport_dropped_blocks,
+    ] != [0; 3];
+    let lost = capture
+        .lost_lock_spans()
+        .or_else(|| counted.then(|| vec![(0, &[][..])]));
+    let ticks = |&(from, to): &(u64, u64)| (info.ns_to_ticks(from), info.ns_to_ticks(to));
+    for (thread, spans) in lost.into_iter().flatten() {
+        let empty = spans.is_empty().then_some(spans);
+        for part in spans.chunks(LOST_SPANS_PER_RECORD).chain(empty) {
+            sys.writer(&mut writer, &mut rec)
+                .lock_losses(thread, part.iter().map(ticks));
+        }
+    }
     if integrity != crate::capture::Integrity::default() {
         sys.writer(&mut writer, &mut rec)
             .capture_integrity(crate::format::SavedIntegrity {
@@ -705,8 +724,8 @@ pub fn save_capture_with(
                 transport_dropped_blocks: integrity.transport_dropped_blocks,
                 text_storage_losses: integrity.text_storage_losses,
             });
-        sys.flush(&mut writer, &mut rec);
     }
+    sys.flush(&mut writer, &mut rec);
     rec.close()?;
     if let Some(err) = rec.error.take() {
         return Err(err);

@@ -1614,6 +1614,9 @@ impl Spans {
     }
 }
 
+/// Поток и его промежутки потерь, нс ([`Locks::lost_spans`]).
+pub(crate) type ThreadLosses<'a> = (u32, &'a [(u64, u64)]);
+
 /// Промежутки, события которых потеряны.
 #[derive(Clone, Debug, Default)]
 struct Losses {
@@ -1741,6 +1744,8 @@ pub(super) struct Locks {
     review_from: Option<u64>,
     /// Принятых событий с того же пересмотра: ими оплачен следующий.
     since_review: usize,
+    /// В загружаемом файле есть места потерь ([`Locks::load_lost`]).
+    losses_loaded: bool,
     /// Удержания без захвата на блокировках, у которых ещё нет экземпляра
     /// в истории (пустой он читателям не нужен).
     hidden: FastMap<LockKey, HiddenHold>,
@@ -1934,6 +1939,7 @@ impl Locks {
         self.fresh.clear();
         self.lost_from = None;
         self.review_from = None;
+        self.losses_loaded = false;
     }
 
     /// Пересчитать держателей идущих ожиданий экземпляра `i` (одного
@@ -2312,9 +2318,49 @@ impl Locks {
         }
     }
 
-    /// Файл сохранён из истории с потерями; где они были, он не хранит:
-    /// ненадёжна вся история до `end`.
+    /// Места потерь для файла: `(поток, промежутки)`, первым — поток 0
+    /// (любой). `None` — потерь не было.
+    pub(crate) fn lost_spans(&self) -> Option<Vec<ThreadLosses<'_>>> {
+        if self.losses.any.0.is_empty() {
+            return None;
+        }
+        let threads = self.losses.by_thread.iter();
+        let mut out: Vec<_> = threads.map(|(&t, s)| (t, &*s.0)).collect();
+        out.push((0, &*self.losses.any.0));
+        out.sort_unstable_by_key(|s| s.0);
+        Some(out)
+    }
+
+    /// Места потерь из файла — все, какие знала сохранённая история:
+    /// выведенные из блоков (потерянное потоком пишется при его первом
+    /// событии) заменяются ими. Момент, раньше которого удержание без
+    /// захвата начаться не могло, выводился из тех же — теперь неизвестен.
+    pub(super) fn load_lost(&mut self, thread: u32, spans: impl Iterator<Item = (u64, u64)>) {
+        if self.bulk && !self.losses_loaded {
+            self.losses = Losses::default();
+            let tracks = self.tracks.iter_mut().filter_map(|t| t.hidden.as_mut());
+            for h in tracks.chain(self.hidden.values_mut()) {
+                h.from_ns = 0;
+            }
+        }
+        self.losses_loaded = true;
+        for (from, to) in spans {
+            if thread == 0 {
+                self.losses.any.add(from.min(to), to);
+                self.lost_since(from.min(to));
+            } else {
+                self.note_lost(thread, from, to);
+            }
+        }
+    }
+
+    /// Файл сохранён из истории с потерями. Где они были, старый файл не
+    /// хранит: ненадёжна вся история до `end`. В новом места уже загружены
+    /// ([`Locks::load_lost`]).
     pub(super) fn note_lost_somewhere(&mut self, end: u64) {
+        if std::mem::take(&mut self.losses_loaded) {
+            return;
+        }
         self.losses.any.add(0, end);
         self.lost_since(0);
     }

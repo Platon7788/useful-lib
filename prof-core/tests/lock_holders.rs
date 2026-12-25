@@ -8,7 +8,8 @@
 
 use std::sync::Arc;
 
-use prof_core::format::{BlockWriter, LockOp, StreamInfo};
+use prof_core::export::{Compression, RecorderOptions};
+use prof_core::format::{BlockWriter, LockOp, StreamInfo, kind};
 use prof_core::{Capture, LocationId, Snapshot, WireBlock, export};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -643,6 +644,7 @@ fn holder_that_lost_events_is_unknown() {
     c.ingest(&s);
     let got: Vec<_> = waits(&c).iter().map(|w| (w.1.1, w.1.3)).collect();
     assert_eq!(got, [(600, None), (950, Some(3)), (200, Some(1))]);
+    assert_eq!(waits(&reloaded(&c)), waits(&c), "из файла — так же");
 }
 
 /// Запись началась посреди удержания: «отпущена» без захвата. Держатель
@@ -664,9 +666,38 @@ fn release_without_obtain_makes_the_holder_unknown() {
     }
 }
 
-/// Файл истории с потерями не хранит, где они были: догадок в нём нет.
+/// Запись `LockLosses` с одним промежутком — байт в байт.
+fn lost_record(stream: u8, from: u64, to: u64) -> Vec<u8> {
+    let mut out = vec![kind::LOCK_LOSSES, 17, stream];
+    out.extend(from.to_le_bytes());
+    out.extend(to.to_le_bytes());
+    out
+}
+
+/// Тот же файл глазами читателя, который записей `records` не знает (вид —
+/// незнакомый): так новый файл видит старая программа, а новая — старый
+/// файл, где их нет.
+fn without_records(c: &Capture, records: &[Vec<u8>]) -> Capture {
+    let mut file = Vec::new();
+    let options = RecorderOptions {
+        compression: Compression::None,
+        ..RecorderOptions::default()
+    };
+    export::save_capture_with(c, &mut file, options).unwrap();
+    for record in records {
+        let found = file.windows(record.len()).enumerate();
+        let at: Vec<_> = found.filter(|(_, w)| w == record).map(|x| x.0).collect();
+        assert_eq!(at.len(), 1, "запись {record:?} — ровно одна");
+        file[at[0]] = 0x6B;
+    }
+    export::load_capture(&file).unwrap()
+}
+
+/// Файл хранит места потерь: держатели вне их — как живьём. Без этих
+/// записей (старый файл) история с потерями не гадает вовсе; остальное
+/// читается одинаково.
 #[test]
-fn file_with_losses_does_not_guess_holders() {
+fn file_keeps_the_places_of_losses() {
     let mut lossy = BlockWriter::new();
     lossy.begin(Vec::new(), 1, 0, 3);
     lossy.lock(LockOp::Obtain { shared: false }, 100, LOCK, 2);
@@ -699,8 +730,130 @@ fn file_with_losses_does_not_guess_holders() {
     ];
     for (live, file) in holders_in_any_order(&blocks) {
         assert_eq!(live, [Some(3), Some(2)]);
-        assert_eq!(file, [None, Some(2)]);
+        assert_eq!(file, live);
     }
+    let mut c = Capture::new();
+    c.ingest(&flush(blocks.to_vec()));
+    let records = [lost_record(0, 0, 100), lost_record(1, 0, 100)];
+    let old = without_records(&c, &records);
+    let holders: Vec<_> = waits(&old).iter().map(|w| w.1.3).collect();
+    assert_eq!(holders, [None, Some(2)]);
+    let new = reloaded(&c);
+    assert_eq!(old.integrity(), new.integrity());
+    assert_eq!(
+        (old.start_ns(), old.end_ns()),
+        (new.start_ns(), new.end_ns())
+    );
+    let holds = |c: &Capture| {
+        let tracks = c.locks().iter();
+        let mut out: Vec<_> = tracks.map(|t| (t.key(), t.holds().to_vec())).collect();
+        out.sort_unstable_by_key(|t| t.0);
+        out
+    };
+    assert_eq!(holds(&old), holds(&new));
+    // Повторное сохранение мест не теряет, старый файл — не выдумывает.
+    assert_eq!(waits(&reloaded(&new)), waits(&c));
+    assert_eq!(waits(&reloaded(&old)), waits(&old));
+}
+
+/// Потери ушли за срез истории: файл не считает ненадёжной ни всю историю,
+/// ни время до первого сохранённого события потока, который терял.
+#[test]
+fn file_after_the_losses_are_cut_off_still_guesses() {
+    let mut lossy = BlockWriter::new();
+    lossy.begin(Vec::new(), 1, 1, 3);
+    lossy.lock(LockOp::Obtain { shared: false }, 500, LOCK, 2);
+    lossy.lock(LockOp::Release, 510, LOCK, 2);
+    let lossy = WireBlock {
+        stream_id: 1,
+        bytes: lossy.finish(),
+        ..WireBlock::default()
+    };
+    let mut c = Capture::new();
+    c.ingest(&flush(vec![
+        block(1, 0, &[(100, 2, O), (110, 2, E::Release)]),
+        lossy,
+    ]));
+    c.ingest(&flush(vec![
+        block(1, 2, &[(6_000, 2, O), (6_010, 2, E::Release)]),
+        block(2, 0, &[(1_000, 1, E::Wait), (1_100, 1, O)]),
+        block(3, 0, &[(1_055, 1, O), (1_090, 1, E::Release)]),
+    ]));
+    c.retain_since(900);
+    assert_eq!(c.integrity().dropped_events, 3);
+    assert_eq!(waits(&c)[0].1.3, Some(3));
+    assert_eq!(waits(&reloaded(&c)), waits(&c));
+}
+
+/// «Отпущена» без захвата после потери, ушедшей за срез: когда удержание
+/// началось, файл не знает, и держатель до неё — неизвестен, как живьём.
+#[test]
+fn hidden_hold_after_a_cut_off_loss_stays_unknown_in_the_file() {
+    let shared = E::Obtain { shared: true };
+    let mut lossy = BlockWriter::new();
+    lossy.begin(Vec::new(), 1, 1, 3);
+    lossy.lock(LockOp::Obtain { shared: false }, 500, LOCK, 2);
+    lossy.lock(LockOp::Release, 510, LOCK, 2);
+    let lossy = WireBlock {
+        stream_id: 1,
+        bytes: lossy.finish(),
+        ..WireBlock::default()
+    };
+    let mut c = Capture::new();
+    c.ingest(&flush(vec![
+        block(1, 0, &[(100, 2, O), (110, 2, E::Release)]),
+        lossy,
+    ]));
+    c.ingest(&flush(vec![
+        block(1, 2, &[(1_050, 1, E::Release)]),
+        block(2, 0, &[(1_000, 1, E::Wait), (1_040, 1, shared)]),
+        block(3, 0, &[(1_010, 1, shared), (1_030, 1, E::Release)]),
+    ]));
+    c.retain_since(900);
+    assert_eq!(waits(&c)[0].1.3, None);
+    assert_eq!(waits(&reloaded(&c)), waits(&c));
+}
+
+/// Промежутков больше, чем помещается в запись.
+#[test]
+fn many_losses_survive_the_file() {
+    let mut events = Vec::new();
+    let mut lossy = Vec::new();
+    for k in 0..1_000u64 {
+        let t = 10_000 + k * 1_000;
+        events.extend([
+            (t, 1, E::Wait),
+            (t + 100, 1, O),
+            (t + 110, 1, E::Release),
+            (t + 500, 1, E::Wait),
+            (t + 600, 1, O),
+            (t + 610, 1, E::Release),
+        ]);
+        lossy.push(block_after_gap(
+            3,
+            k,
+            (t + 20, t + 40),
+            &[
+                (t + 50, 1, O),
+                (t + 90, 1, E::Release),
+                (t + 550, 1, O),
+                (t + 590, 1, E::Release),
+            ],
+        ));
+    }
+    let mut blocks: Vec<_> = (0..)
+        .zip(events.chunks(600))
+        .map(|(seq, part)| block(2, seq, part))
+        .collect();
+    blocks.extend(lossy);
+    let mut c = Capture::new();
+    c.ingest(&flush(blocks));
+    let live = waits(&c);
+    assert_eq!(live.len(), 2_000);
+    for pair in live.chunks(2) {
+        assert_eq!((pair[0].1.3, pair[1].1.3), (None, Some(3)));
+    }
+    assert_eq!(waits(&reloaded(&c)), live);
 }
 
 /// Пауза закрывает удержание потока последним известным моментом: идущее

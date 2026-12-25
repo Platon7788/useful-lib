@@ -79,6 +79,7 @@ pub const FORMAT_MAJOR: u16 = 1;
 /// minor остаётся 2, старый читатель пропускает payload по длине. Он не
 /// умеет показать эти новые сохранённые итоги; предупреждение о полноте
 /// при перечитывании гарантируется только читателем с их поддержкой.
+/// Места потерь (`0x6C`) — такой же добавочный вид.
 pub const FORMAT_MINOR: u16 = 2;
 /// Потолок тела блока.
 pub const MAX_BLOCK_BYTES: usize = 60 * 1024;
@@ -199,6 +200,12 @@ pub mod kind {
     /// Итоги целостности сохранённого префикса: шесть varint без `dt`.
     /// Запись идёт после событий; старый читатель пропускает её по `len`.
     pub const CAPTURE_INTEGRITY: u8 = 0x6A;
+    /// `stream_id, (from u64 LE, to u64 LE)*` — промежутки (тики), за
+    /// которые события блокировок потока потеряны; `stream_id` 0 — чьи,
+    /// неизвестно. Пишет только сохранение истории, перед
+    /// [`CAPTURE_INTEGRITY`]; старый читатель пропускает её по `len`.
+    /// (`0x6B` — свободный: им тесты изображают незнакомый вид.)
+    pub const LOCK_LOSSES: u8 = 0x6C;
     /// `dt, ptr, size, align, pool, callstack, [weight], [space], [zone],
     /// [thread]` — выделение памяти (`prof-alloc`, [`crate::mem`]).
     /// `zone` / `thread` пишет только сохранение истории (живые до её
@@ -2170,6 +2177,17 @@ impl BlockWriter {
         self.emit(kind::CAPTURE_INTEGRITY);
     }
 
+    /// `LockLosses`: промежутки потерь потока, тики. Больше
+    /// [`LOST_SPANS_PER_RECORD`] — делить на записи.
+    pub fn lock_losses(&mut self, stream_id: u32, spans: impl IntoIterator<Item = (u64, u64)>) {
+        put_varint(&mut self.scratch, u64::from(stream_id));
+        for (from, to) in spans {
+            self.scratch.extend_from_slice(&from.to_le_bytes());
+            self.scratch.extend_from_slice(&to.to_le_bytes());
+        }
+        self.emit(kind::LOCK_LOSSES);
+    }
+
     /// `ClockCalib`: пара «тик часов — монотонное время ОС, нс от эпохи
     /// процесса».
     pub fn clock_calib(&mut self, tick: u64, os_ns: u64) {
@@ -2416,6 +2434,24 @@ impl TextStatus {
     }
 }
 
+/// Промежутков в одной записи [`Record::LockLosses`] (2 КиБ).
+pub const LOST_SPANS_PER_RECORD: usize = 128;
+
+/// Промежутки записи [`Record::LockLosses`], тики.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LostSpans<'a>(&'a [u8]);
+
+impl LostSpans<'_> {
+    /// `(от, до)` по порядку записи.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> {
+        let (spans, _) = self.0.as_chunks::<16>();
+        spans.iter().map(|b| {
+            let both = u128::from_le_bytes(*b);
+            (both as u64, (both >> 64) as u64)
+        })
+    }
+}
+
 /// Разобранная запись.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Record<'a> {
@@ -2608,6 +2644,13 @@ pub enum Record<'a> {
     CaptureIntegrity {
         /// Абсолютные значения; повторное применение не удваивает их.
         totals: SavedIntegrity,
+    },
+    /// Где потеряны события блокировок сохранённой истории (без времени).
+    LockLosses {
+        /// Поток; 0 — чьи, неизвестно.
+        stream_id: u32,
+        /// Промежутки.
+        spans: LostSpans<'a>,
     },
     /// Калибровочная пара часов.
     ClockCalib {
@@ -3085,6 +3128,17 @@ impl<'a> BlockReader<'a> {
                     text_storage_losses: c.opt_varint()?.unwrap_or(0),
                 },
             },
+            kind::LOCK_LOSSES => {
+                let stream_id = c.varint_u32()?;
+                let spans = c.bytes(c.bytes.len() - c.pos)?;
+                if !spans.len().is_multiple_of(16) {
+                    return Err(FormatError::Truncated);
+                }
+                Record::LockLosses {
+                    stream_id,
+                    spans: LostSpans(spans),
+                }
+            }
             kind::CLOCK_CALIB => Record::ClockCalib {
                 tick: c.u64_le()?,
                 os_ns: c.u64_le()?,
@@ -4197,6 +4251,10 @@ fn dump_record(out: &mut String, r: &Record<'_>) {
         ),
         Record::AppInfo { text } => write!(out, "app_info {text:?}"),
         Record::CaptureIntegrity { totals } => write!(out, "capture_integrity {totals:?}"),
+        Record::LockLosses { stream_id, spans } => {
+            let spans: Vec<_> = spans.iter().collect();
+            write!(out, "lock_losses stream={stream_id} spans={spans:?}")
+        }
         Record::ClockCalib { tick, os_ns } => write!(out, "clock_calib tick={tick} os_ns={os_ns}"),
         Record::Gap {
             stream_id,

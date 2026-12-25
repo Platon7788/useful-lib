@@ -115,6 +115,39 @@ fn truncated_integrity_payload_reports_malformed_instead_of_complete() {
     assert!(!capture.integrity().is_complete());
 }
 
+/// Места потерь блокировок (`0x6C`): без времени, оборванный промежуток —
+/// повреждение, пустая запись — «потери были, мест в истории нет».
+#[test]
+fn lock_losses_record_is_untimed_and_checked() {
+    use prof_core::format::{BlockReader, Record, kind};
+    let spans = [(5, 7), (u64::MAX - 1, u64::MAX)];
+    let mut writer = BlockWriter::new();
+    writer.begin(Vec::new(), 7, 0, 0);
+    writer.zone_begin(100, LocationId::from_raw(1));
+    writer.lock_losses(300, spans);
+    writer.lock_losses(0, []);
+    writer.zone_end(200, false);
+    let bytes = writer.finish();
+    let records: Vec<_> = BlockReader::new(&bytes)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let read = |r: &Record<'_>| match r {
+        Record::LockLosses { stream_id, spans } => (*stream_id, spans.iter().collect::<Vec<_>>()),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(read(&records[1]), (300, spans.to_vec()));
+    assert_eq!(read(&records[2]), (0, Vec::new()));
+    assert!(matches!(records[3], Record::ZoneEnd { tick: 200, .. }));
+    assert!(!kind::is_timed_core(kind::LOCK_LOSSES));
+    assert!(!kind::is_extension(kind::LOCK_LOSSES));
+
+    writer.begin(Vec::new(), 7, 1, 0);
+    writer.raw(kind::LOCK_LOSSES, &[1, 2, 3]);
+    let bytes = writer.finish();
+    assert!(BlockReader::new(&bytes).unwrap().next().unwrap().is_err());
+}
+
 #[test]
 fn untrusted_maximum_totals_saturate_when_more_losses_follow() {
     use prof_core::format::SavedIntegrity;

@@ -515,6 +515,12 @@ impl Capture {
         })
     }
 
+    /// Места потерь событий блокировок, нс — для сохранения
+    /// ([`locks::Locks::lost_spans`]).
+    pub(crate) fn lost_lock_spans(&self) -> Option<Vec<locks::ThreadLosses<'_>>> {
+        self.locks.lost_spans()
+    }
+
     #[inline]
     fn lane_mut(&mut self, lane: usize) -> &mut Lane {
         self.lanes[lane].get_mut()
@@ -1711,6 +1717,11 @@ impl Capture {
                     self.locks.note_lost_somewhere(self.end_ns);
                 }
                 self.integrity.merge_saved(totals);
+            }
+            Record::LockLosses { stream_id, spans } => {
+                let ns = |t| info.ticks_to_ns(t);
+                let spans = spans.iter().map(|(from, to)| (ns(from), ns(to)));
+                self.locks.load_lost(stream_id, spans);
             }
             Record::AppInfo { text } => {
                 if !self.app_info.iter().any(|t| t == text) {
