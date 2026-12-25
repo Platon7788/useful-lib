@@ -983,3 +983,38 @@ fn release_two_flushes_late_still_corrects_the_holder() {
     c.ingest(&late);
     assert_eq!(waits(&c)[0].1, (2, 1_000, 1_100, Some(3), 1));
 }
+
+/// Ожидание и удержание ещё идут: окна выводов кончаются концом истории, а
+/// не служебным «ещё не кончилось».
+#[test]
+fn insights_about_ongoing_locks_point_inside_the_history() {
+    use prof_core::insights::{self, Budgets, InsightKind};
+    const MS: u64 = 1_000_000;
+    let mut c = Capture::new();
+    c.ingest(&flush(vec![
+        block(2, 0, &[(MS / 2, 1, O)]),
+        block(1, 0, &[(MS, 1, E::Wait)]),
+        block(3, 0, &[(2 * MS, 2, O), (100 * MS, 2, E::Release)]),
+    ]));
+    let report = insights::run(&c, &Budgets::default(), None);
+    let ranges = |kind| {
+        let found = report.of_kind(kind).flat_map(|i| &i.evidence);
+        found.filter_map(|e| e.time_range()).collect::<Vec<_>>()
+    };
+    let range = prof_core::TimeRange::new;
+    assert_eq!(
+        ranges(InsightKind::LockHotspot),
+        [range(MS, 100 * MS)],
+        "ожидание"
+    );
+    assert_eq!(
+        ranges(InsightKind::LockLongHold),
+        [range(MS / 2, 100 * MS)],
+        "удержание"
+    );
+    for insight in &report.insights {
+        for r in insight.evidence.iter().filter_map(|e| e.time_range()) {
+            assert!(r.end_ns <= c.end_ns(), "{insight:?}");
+        }
+    }
+}

@@ -1061,8 +1061,12 @@ impl Rule for LockRule {
                     .subject(format!("lock:{}", s.key.lock.raw()))
                     .with(Evidence::callsite(capture, s.key.lock));
                     if let Some(w) = s.worst_wait {
-                        insight =
-                            insight.with(Evidence::range(TimeRange::new(w.start_ns, w.end_ns)));
+                        // У идущего ожидания конца нет: до конца истории,
+                        // как и в сводке.
+                        insight = insight.with(Evidence::range(TimeRange::new(
+                            w.start_ns,
+                            w.start_ns.saturating_add(s.wait_max_ns),
+                        )));
                     }
                     insight = insight.with(Evidence::Thread {
                         id: thread,
