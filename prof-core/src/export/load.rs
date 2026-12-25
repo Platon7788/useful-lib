@@ -127,8 +127,7 @@ pub fn load_capture_with(
         return Err(error);
     }
     match result {
-        Ok(_) => {}
-        Err(FormatError::Truncated) => capture.note_malformed_block(),
+        Ok(_) | Err(FormatError::Truncated) => {}
         Err(error) => return Err(LoadError::Format(error)),
     }
     progress.model_bytes = capture.memory().total();

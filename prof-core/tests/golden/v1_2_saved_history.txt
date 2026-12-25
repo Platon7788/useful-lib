@@ -1,0 +1,9 @@
+header v1.2 clock=tsc tps=2000000000 epoch=1000 invariant_tsc=true zone_pair_ns=12.5
+  pid=4242 cores=8 wall=1700000000000000000 app="golden" version="1.0.0" info="phase=1"
+  exe="golden.exe" cmdline="golden.exe --record" host="host" os="windows-x86_64" cpu="Test CPU"
+block @158 stream=0 seq=0 base=0 dropped_before=0 bytes=54
+  saved_history cut=true since=1500
+  lock_losses stream=0 spans=[(1000, 1100)]
+  lock_losses stream=3 spans=[(1000, 1100)]
+footer index@217 len=15 flags=0
+  idx block stream=0 @158 ticks=0..0 records=3

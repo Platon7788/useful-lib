@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use prof_core::export::{Compression, RecorderOptions};
-use prof_core::format::{BlockWriter, LockOp, StreamInfo, kind};
+use prof_core::format::{BlockWriter, LockOp, Record, StreamInfo, kind};
 use prof_core::{Capture, LocationId, Snapshot, WireBlock, export};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -721,6 +721,9 @@ fn file_keeps_the_places_of_losses() {
             3,
             0,
             &[
+                // Захват после потери: с него всё известно.
+                (950, 1, O),
+                (960, 1, E::Release),
                 (1_055, 1, O),
                 (1_090, 1, E::Release),
                 (1_110, 1, E::Wait),
@@ -738,6 +741,9 @@ fn file_keeps_the_places_of_losses() {
     let old = without_records(&c, &records);
     let holders: Vec<_> = waits(&old).iter().map(|w| w.1.3).collect();
     assert_eq!(holders, [None, Some(2)]);
+    // Места без отметки истории (файл прежнего вида) не читаются.
+    let unmarked = without_records(&c, &[vec![0x6D, 2, 0, 0]]);
+    assert_eq!(waits(&unmarked), waits(&old));
     let new = reloaded(&c);
     assert_eq!(old.integrity(), new.integrity());
     assert_eq!(
@@ -756,8 +762,8 @@ fn file_keeps_the_places_of_losses() {
     assert_eq!(waits(&reloaded(&old)), waits(&old));
 }
 
-/// Потери ушли за срез истории: файл не считает ненадёжной ни всю историю,
-/// ни время до первого сохранённого события потока, который терял.
+/// Потери ушли за срез истории, а после них виден исключительный захват:
+/// файл, как и живой приём, гадает.
 #[test]
 fn file_after_the_losses_are_cut_off_still_guesses() {
     let mut lossy = BlockWriter::new();
@@ -777,12 +783,39 @@ fn file_after_the_losses_are_cut_off_still_guesses() {
     c.ingest(&flush(vec![
         block(1, 2, &[(6_000, 2, O), (6_010, 2, E::Release)]),
         block(2, 0, &[(1_000, 1, E::Wait), (1_100, 1, O)]),
-        block(3, 0, &[(1_055, 1, O), (1_090, 1, E::Release)]),
+        block(
+            3,
+            0,
+            &[
+                (950, 1, O),
+                (960, 1, E::Release),
+                (1_055, 1, O),
+                (1_090, 1, E::Release),
+            ],
+        ),
     ]));
     c.retain_since(900);
     assert_eq!(c.integrity().dropped_events, 3);
     assert_eq!(waits(&c)[0].1.3, Some(3));
     assert_eq!(waits(&reloaded(&c)), waits(&c));
+}
+
+/// Транспорт выбросил блоки, но чьи и где — неизвестно: файл говорит то же,
+/// что живой приём, а не «ненадёжна вся история».
+#[test]
+fn file_of_transport_drops_names_the_same_holders() {
+    let shared = E::Obtain { shared: true };
+    let mut s = flush(vec![
+        block(2, 0, &[(1_000, 1, E::Wait), (1_100, 1, O)]),
+        block(3, 0, &[(1_055, 1, shared), (1_090, 1, E::Release)]),
+    ]);
+    s.transport_dropped_blocks = 4;
+    let mut c = Capture::new();
+    c.ingest(&s);
+    assert_eq!(waits(&c)[0].1.3, Some(3));
+    let file = reloaded(&c);
+    assert_eq!(file.integrity().transport_dropped_blocks, 4);
+    assert_eq!(waits(&file), waits(&c));
 }
 
 /// «Отпущена» без захвата после потери, ушедшей за срез: когда удержание
@@ -977,11 +1010,788 @@ fn release_two_flushes_late_still_corrects_the_holder() {
     ]));
     let other = |seq, t| flush(vec![block(3, seq, &[(t, 2, O), (t + 10, 2, E::Release)])]);
     c.ingest(&other(1, 2_000));
-    assert_eq!(waits(&c)[0].1.3, Some(1), "ещё числится держателем");
+    assert_eq!(waits(&c)[0].1.3, None, "«отпущена» потока 1 не пришла");
     let mut late = other(2, 3_000);
     late.blocks.push(block(1, 1, &[(150, 1, E::Release)]));
     c.ingest(&late);
     assert_eq!(waits(&c)[0].1, (2, 1_000, 1_100, Some(3), 1));
+}
+
+// ── оборванный файл ─────────────────────────────────────────────────────
+
+fn saved(c: &Capture, compression: Compression) -> Vec<u8> {
+    let mut file = Vec::new();
+    let options = RecorderOptions {
+        compression,
+        ..RecorderOptions::default()
+    };
+    export::save_capture_with(c, &mut file, options).unwrap();
+    file
+}
+
+/// Ожиданий с держателем в `c`; он обязан совпасть с полной историей
+/// `full`.
+fn known(c: &Capture, full: &[(u32, Wait)], what: &str) -> usize {
+    let mut n = 0;
+    for (instance, w) in waits(c) {
+        let Some(holder) = w.3 else { continue };
+        let same = |f: &&(u32, Wait)| f.0 == instance && (f.1.0, f.1.1, f.1.2) == (w.0, w.1, w.2);
+        let truth = full.iter().find(same).unwrap();
+        assert_eq!(Some(holder), truth.1.3, "{what}: ожидание {w:?}");
+        n += 1;
+    }
+    n
+}
+
+/// Сохранённая история идёт поток за потоком: в оборванном файле нет
+/// событий целых потоков. Где бы он ни кончился — и на границе кадров, —
+/// он неполон, а названный держатель верен. То же после повторного
+/// сохранения.
+#[test]
+fn cut_file_is_incomplete_and_names_no_wrong_holder() {
+    let mut named = 0;
+    for seed in 1..=4u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let log = schedule(&mut rng, 5, 600);
+        let full = expected(&log);
+        let c = deliver(&mut rng, &log, Delivery::Whole);
+        for compression in [Compression::None, RecorderOptions::default().compression] {
+            let file = saved(&c, compression);
+            let whole = export::load_capture(&file).unwrap();
+            assert!(whole.integrity().is_complete());
+            assert_eq!(waits(&whole), full);
+            let header = StreamInfo::decode(&file).unwrap().1;
+            // Обрыв сразу за заголовком от пустой записи не отличить.
+            for cut in (header + 1..file.len()).step_by(13) {
+                let what = format!("зерно {seed}, {compression:?}, {cut} из {}", file.len());
+                let part = export::load_capture(&file[..cut]).unwrap();
+                assert!(!part.integrity().is_complete(), "{what}");
+                named += known(&part, &full, &what);
+                let again = reloaded(&part);
+                assert!(!again.integrity().is_complete(), "{what}, повторно");
+                assert_eq!(waits(&again), waits(&part), "{what}, повторно");
+                for c in [&part, &again] {
+                    let mut ongoing = c.locks().iter().flat_map(|t| t.ongoing_waits());
+                    assert!(ongoing.all(|w| w.holder.is_none()), "{what}, идущие");
+                }
+            }
+        }
+    }
+    assert!(named > 1_000, "бесспорные держатели остались: {named}");
+}
+
+/// Обрыв на каждом байте файла с потерями, на обоих входах загрузки:
+/// видимый держатель, терявший события, и догадка — неизвестны.
+#[test]
+fn cut_file_with_losses_names_no_wrong_holder() {
+    let mut c = Capture::new();
+    c.ingest(&flush(vec![
+        // Поток 4 держал в начале ожидания, но мог и отпустить.
+        block_after_gap(4, 0, (850, 870), &[(880, 2, O), (890, 2, E::Release)]),
+        block(
+            2,
+            0,
+            &[(900, 1, E::Wait), (1_000, 1, O), (1_010, 1, E::Release)],
+        ),
+        block(3, 0, &[(920, 1, O), (930, 1, E::Release)]),
+        block(5, 0, &[(800, 3, O), (1_000, 3, E::Release)]),
+        block(6, 0, &[(900, 3, E::Wait), (1_005, 3, O)]),
+    ]));
+    let full = waits(&c);
+    let file = saved(&c, Compression::None);
+    let limits = export::LoadLimits::UNLIMITED;
+    let mut named = 0;
+    for cut in StreamInfo::decode(&file).unwrap().1 + 1..file.len() {
+        let part = export::load_capture(&file[..cut]).unwrap();
+        assert!(!part.integrity().is_complete(), "{cut}");
+        named += known(&part, &full, &format!("{cut} из {}", file.len()));
+        let limited = export::load_capture_with(&file[..cut], limits, |_| true).unwrap();
+        assert_eq!(limited.integrity(), part.integrity(), "{cut}");
+        assert_eq!(waits(&limited), waits(&part), "{cut}");
+    }
+    assert!(named > 0);
+}
+
+/// Чего обрыв не касается: файл без отметки (старый) и запись как есть
+/// читаются без футера как раньше. Остановка потребителем на сохранённой
+/// истории — тот же обрыв.
+#[test]
+fn only_a_saved_history_needs_the_footer() {
+    let c = {
+        let mut c = Capture::new();
+        c.ingest(&flush(vec![
+            block(2, 0, &[(1_000, 1, E::Wait), (1_100, 1, O)]),
+            block(3, 0, &[(1_055, 1, O), (1_090, 1, E::Release)]),
+        ]));
+        c
+    };
+    let mut file = saved(&c, Compression::None);
+    let end = prof_core::format::read_footer(&file).unwrap().index_offset;
+    let holder = |c: &Capture| (waits(c)[0].1.3, c.integrity().is_complete());
+    assert_eq!(
+        holder(&export::load_capture(&file).unwrap()),
+        (Some(3), true)
+    );
+    let cut = export::load_capture(&file[..end]).unwrap();
+    assert_eq!(holder(&cut), (None, false));
+
+    let mut stopped = Capture::new();
+    let mut blocks = 0;
+    let more = |_: &Capture| {
+        blocks += 1;
+        blocks < 2
+    };
+    // Футер цел — остановились сами.
+    assert_eq!(stopped.ingest_stream_while(&file, more), Ok(false));
+    assert_eq!(holder(&stopped), (None, false));
+
+    // Кадр индекса цел, испорчен или оборван только футер: события все.
+    for keep in [file.len() - 1, file.len() - 32] {
+        let no_footer = export::load_capture(&file[..keep]).unwrap();
+        assert_eq!(holder(&no_footer), (Some(3), false), "{keep}");
+        assert_eq!(holder(&reloaded(&no_footer)), (Some(3), false), "{keep}");
+    }
+
+    let mark = [0x6D, 2, 0, 0];
+    let at = file.windows(4).position(|w| w == mark).unwrap();
+    file[at] = 0x6B;
+    let old = export::load_capture(&file[..end]).unwrap();
+    assert_eq!(holder(&old), (Some(3), true));
+
+    let mut rec = export::StreamRecorder::in_memory(&info(), RecorderOptions::default());
+    rec.push(&flush(vec![
+        block(2, 0, &[(1_000, 1, E::Wait), (1_100, 1, O)]),
+        block(3, 0, &[(1_055, 1, O), (1_090, 1, E::Release)]),
+    ]));
+    rec.flush().unwrap();
+    let raw = export::load_capture(rec.bytes()).unwrap();
+    assert_eq!(holder(&raw), (Some(3), true));
+    // И после сохранённой истории в той же: отметка — о своём файле.
+    let mut both = Capture::new();
+    both.ingest_stream(&saved(&c, Compression::None)).unwrap();
+    both.ingest_stream(rec.bytes()).unwrap();
+    assert!(both.integrity().is_complete());
+    // Обрыв посреди кадра виден и у неё — на обоих входах загрузки.
+    let torn = &rec.bytes()[..rec.bytes().len() - 1];
+    let limits = export::LoadLimits::UNLIMITED;
+    assert!(
+        !export::load_capture(torn)
+            .unwrap()
+            .integrity()
+            .is_complete()
+    );
+    let torn = export::load_capture_with(torn, limits, |_| true).unwrap();
+    assert_eq!(torn.integrity().malformed_records, 1);
+}
+
+/// Записи блоков файла, какими их видит загрузка: до первой нечитаемой в
+/// блоке. Ключ — поток и запись со временем.
+fn readable(file: &[u8]) -> std::collections::HashSet<String> {
+    let from = StreamInfo::decode(file).unwrap().1;
+    let to = prof_core::format::read_footer(file).map_or(file.len(), |f| f.index_offset);
+    let (mut out, mut scratch) = (std::collections::HashSet::new(), Vec::new());
+    let _ = prof_core::format::scan_stream_while(&file[from..to], &mut scratch, |item| {
+        if let prof_core::format::StreamItem::Block { bytes, .. } = item
+            && let Ok(reader) = prof_core::format::BlockReader::new(bytes)
+        {
+            let header = reader.header();
+            out.insert(format!("{header:?}"));
+            for r in reader.map_while(Result::ok) {
+                out.insert(format!("{} {r:?}", header.stream_id));
+            }
+        }
+        true
+    });
+    out
+}
+
+/// Порча без обрыва: футер цел, а середина файла не читается. Каждый
+/// названный держатель верен, и файл неполон — в кадрах и сегментах.
+///
+/// Контрольной суммы у блоков нет, и порченый байт бывает правдоподобен:
+/// запись читается, но с другим временем или потоком. Это уже другая
+/// история, и её держатель верен для неё. Такие случаи отличает сверка
+/// самих записей: проверяются все файлы, где каждая прочитанная запись —
+/// из целого.
+#[test]
+fn damaged_file_with_a_footer_names_no_wrong_holder() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let log = schedule(&mut rng, 5, 600);
+    let full = expected(&log);
+    let c = deliver(&mut rng, &log, Delivery::Whole);
+    for compression in [Compression::None, RecorderOptions::default().compression] {
+        let mut file = saved(&c, compression);
+        let from = StreamInfo::decode(&file).unwrap().1;
+        let to = prof_core::format::read_footer(&file).unwrap().index_offset;
+        let whole = readable(&file);
+        let (mut damaged, mut forged, mut silent) = (0, 0, 0);
+        for at in (from..to).step_by(7) {
+            // Вид записи или длина — на такой, какого не бывает.
+            let old = std::mem::replace(&mut file[at], 0xFF);
+            let part = export::load_capture(&file).ok();
+            // Незнакомый вид записи пропускается по длине — так новый файл
+            // читают старые программы; контрольной суммы у блока нет, и
+            // такая порча не видна (SPEC, §3.5).
+            silent += usize::from(
+                part.as_ref()
+                    .is_some_and(|p| p.integrity().malformed_records == 0),
+            );
+            if let Some(part) = part
+                && part.integrity().malformed_records > 0
+            {
+                assert!(!reloaded(&part).integrity().is_complete());
+                if !readable(&file).is_subset(&whole) {
+                    forged += 1;
+                    file[at] = old;
+                    continue;
+                }
+                damaged += 1;
+                for (instance, w) in waits(&part) {
+                    let same = |f: &&(u32, Wait)| {
+                        f.0 == instance && (f.1.0, f.1.1, f.1.2) == (w.0, w.1, w.2)
+                    };
+                    let Some(holder) = w.3 else { continue };
+                    let truth = full.iter().find(same).unwrap();
+                    assert_eq!(Some(holder), truth.1.3, "{compression:?} {at}: {w:?}");
+                }
+            }
+            file[at] = old;
+        }
+        println!("{compression:?}: порчи {damaged}, подделок {forged}, незамечено {silent}");
+        assert!(
+            damaged > 10,
+            "{compression:?}: {damaged}, подделок {forged}"
+        );
+    }
+}
+
+/// Блок потока выпал из сохранённой истории целиком: о нём говорит только
+/// номер следующего, и места потерь, загруженные из файла, этого не
+/// скрывают.
+#[test]
+fn hole_in_a_saved_history_is_damage() {
+    let mut w = BlockWriter::new();
+    w.begin(Vec::new(), 0, 0, 0);
+    w.saved_history(false, 0);
+    w.lock_losses(7, [(1, 2)]);
+    let mut c = Capture::new();
+    let mut rec = export::StreamRecorder::in_memory(&info(), RecorderOptions::default());
+    rec.push(&flush(vec![
+        WireBlock {
+            stream_id: 0,
+            bytes: w.finish(),
+            ..WireBlock::default()
+        },
+        block(1, 0, &[(10, 2, O), (20, 2, E::Release)]),
+        block(1, 2, &[(5_000, 2, O)]),
+        block(2, 0, &[(1_000, 1, E::Wait), (1_100, 1, O)]),
+        block(3, 0, &[(1_055, 1, O), (1_090, 1, E::Release)]),
+    ]));
+    let file = rec.finish().unwrap();
+    // Футер записи в память читается: смещения — от начала файла.
+    assert!(prof_core::format::read_footer(&file).is_some());
+    assert_eq!(c.ingest_stream_while(&file, |_| true), Ok(true));
+    assert_eq!(waits(&c)[0].1.3, None);
+    assert!(c.integrity().malformed_records > 0);
+    assert!(reloaded(&c).integrity().malformed_records > 0);
+}
+
+/// Оборванная история остаётся такой и после пересохранения: держатель,
+/// чья «отпущена» не дошла, не назван и там, хотя обрыв его закрыл.
+#[test]
+fn damage_is_remembered_by_the_next_file() {
+    let mut c = Capture::new();
+    c.ingest(&flush(vec![
+        block(2, 0, &[(1_000, 1, E::Wait), (1_100, 1, O)]),
+        block(3, 0, &[(900, 1, O)]),
+        block(6, 0, &[(950, 2, O)]),
+        block(5, 0, &[(1_000, 2, E::Wait)]),
+    ]));
+    // Идущее: открытого держателя обрыв мог лишить «отпущена».
+    let ongoing = |c: &Capture| {
+        let mut all = c.locks().iter().flat_map(|t| t.ongoing_waits());
+        all.next().unwrap().holder
+    };
+    assert_eq!(ongoing(&c), Some(6));
+    let file = saved(&c, Compression::None);
+    let end = prof_core::format::read_footer(&file).unwrap().index_offset;
+    let part = export::load_capture(&file[..end]).unwrap();
+    assert_eq!(waits(&part)[0].1.3, None);
+    assert_eq!(waits(&reloaded(&part))[0].1.3, None);
+    assert_eq!(ongoing(&part), None);
+    assert_eq!(ongoing(&reloaded(&part)), None);
+}
+
+/// Пауза выбросила «отпущена» читателя, и больше его поток не писал —
+/// только его выброшенный блок и говорит, что держал он дольше видимого.
+/// Поток, появившийся и пропавший за время паузы, — тоже.
+#[test]
+fn paused_block_is_a_loss_even_if_it_is_the_last_one() {
+    let shared = E::Obtain { shared: true };
+    let exit = |stream, seq, events: &[(u64, bool)]| {
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), stream, seq, 0);
+        for &(t, obtain) in events {
+            let op = if obtain {
+                LockOp::Obtain { shared: true }
+            } else {
+                LockOp::Release
+            };
+            w.lock(op, t, LOCK, 1);
+        }
+        w.thread_exit(stream);
+        WireBlock {
+            stream_id: stream,
+            bytes: w.finish(),
+            ..WireBlock::default()
+        }
+    };
+    let mut c = Capture::new();
+    c.ingest(&flush(vec![
+        block(4, 0, &[(50, 1, shared)]),
+        block(3, 0, &[(80, 1, shared), (200, 1, E::Release)]),
+        block(2, 0, &[(100, 1, E::Wait)]),
+    ]));
+    c.ingest_paused(&flush(vec![exit(4, 1, &[(490, false)])]));
+    c.ingest(&flush(vec![block(2, 1, &[(500, 1, O)])]));
+    assert_eq!(waits(&c)[0].1.3, None);
+    assert_eq!(waits(&reloaded(&c))[0].1.3, None);
+
+    // Держал с до подключения: о захвате не говорит ничто, об «отпущена» —
+    // выброшенный блок. А взятое за паузу прежних ожиданий не касается.
+    for (paused, want) in [
+        (vec![(490, false)], None),
+        (vec![(700, true), (950, false)], Some(3)),
+    ] {
+        let mut c = Capture::new();
+        c.ingest(&flush(vec![
+            block(4, 0, &[(400, 2, O), (410, 2, E::Release)]),
+            block(3, 0, &[(80, 1, shared), (200, 1, E::Release)]),
+            block(
+                2,
+                0,
+                &[(100, 1, E::Wait), (500, 1, shared), (510, 1, E::Release)],
+            ),
+        ]));
+        c.ingest_paused(&flush(vec![exit(4, 1, &paused)]));
+        c.ingest(&flush(vec![block(3, 1, &[(2_000, 2, O)])]));
+        assert_eq!(waits(&c)[0].1.3, want);
+        assert_eq!(waits(&reloaded(&c))[0].1.3, want);
+    }
+
+    // За паузу взял ещё раз и отпустил дважды: вторая «отпущена» — о том,
+    // что держал с до подключения.
+    let mut c = Capture::new();
+    c.ingest(&flush(vec![
+        block(4, 0, &[(400, 2, O), (410, 2, E::Release)]),
+        block(3, 0, &[(80, 1, shared), (200, 1, E::Release)]),
+        block(2, 0, &[(100, 1, E::Wait)]),
+    ]));
+    let twice = [(700, true), (750, false), (950, false)];
+    c.ingest_paused(&flush(vec![exit(4, 1, &twice)]));
+    c.ingest(&flush(vec![block(2, 1, &[(1_000, 1, O)])]));
+    assert_eq!(waits(&c)[0].1.3, None);
+
+    // Поток появился за паузу и продолжил после неё: до паузы он ничего не
+    // терял.
+    let mut c = Capture::new();
+    let mut first = BlockWriter::new();
+    first.begin(Vec::new(), 4, 0, 0);
+    first.lock(LockOp::Obtain { shared: true }, 600, LOCK, 1);
+    c.ingest_paused(&flush(vec![WireBlock {
+        stream_id: 4,
+        bytes: first.finish(),
+        ..WireBlock::default()
+    }]));
+    c.ingest(&flush(vec![
+        block(3, 0, &[(300, 1, shared), (310, 1, E::Release)]),
+        block(
+            2,
+            0,
+            &[(200, 1, E::Wait), (500, 1, O), (510, 1, E::Release)],
+        ),
+        block(4, 1, &[(2_000, 2, O)]),
+    ]));
+    assert_eq!(waits(&c)[0].1.3, Some(3));
+
+    // Первые блоки потока потеряны, а принятый выброшен паузой.
+    for (seq, want) in [(0, Some(3)), (2, None)] {
+        let mut c = Capture::new();
+        c.ingest_paused(&flush(vec![exit(4, seq, &[(600, true)])]));
+        c.ingest(&flush(vec![
+            block(3, 0, &[(300, 1, shared), (310, 1, E::Release)]),
+            block(2, 0, &[(200, 1, E::Wait), (500, 1, O)]),
+        ]));
+        assert_eq!(waits(&c)[0].1.3, want);
+    }
+
+    // Два выброшенных блока: держал и между ними.
+    for blocks in [
+        vec![exit(4, 0, &[(90, true), (490, false)])],
+        vec![exit(4, 0, &[(90, true)]), exit(4, 1, &[(490, false)])],
+    ] {
+        let mut c = Capture::new();
+        c.ingest(&flush(vec![block(3, 0, &[(10, 2, O)])]));
+        c.ingest_paused(&flush(blocks));
+        c.ingest(&flush(vec![
+            block(3, 1, &[(300, 1, shared), (310, 1, E::Release)]),
+            block(2, 0, &[(200, 1, E::Wait), (500, 1, O)]),
+        ]));
+        assert_eq!(waits(&c)[0].1.3, None);
+    }
+}
+
+/// Случайный эталон через весь приём: подключение посреди удержаний, пауза
+/// в случайные сливы, два экземпляра, поток с сотнями коротких чтений, срез
+/// и файл — целый, оборванный и поверх него живой приём. Назван либо
+/// настоящий держатель, либо никто; идущие ожидания — тоже.
+#[test]
+fn pause_attach_and_file_name_no_wrong_holder() {
+    let rounds = std::env::var("PROF_HOLDER_ROUNDS").ok();
+    let rounds = rounds.and_then(|r| r.parse().ok()).unwrap_or(300u64);
+    // Режимы: [всё подряд, без пауз и подключений, ещё и без замолчавшего];
+    // [живьём, файл, обрыв]: ожиданий, без держателя.
+    let mut seen = [[[0u32; 2]; 3]; 3];
+    for seed in 1..=rounds {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let threads = 3 + rng.below(3) as usize;
+        let mode = (seed % 3) as usize;
+        let mut log = schedule(&mut rng, threads, 300);
+        // Время реже: между событиями помещаются короткие чтения.
+        log.iter_mut().flatten().for_each(|e| e.0 *= 1_000);
+        shorten_writers(&mut log);
+        if seed % 2 == 0 {
+            log.push(short_reads(&log));
+        }
+        let end = log.iter().flatten().map(|e| e.0).max().unwrap();
+        let begin = 1_000_000 + if mode == 0 { rng.below(end / 8) } else { 0 };
+        // Поток 1 рано замолкает; его последняя «отпущена» потеряна, и
+        // сказать о том некому.
+        let mut sent = log.clone();
+        let mute = mode < 2 && seed % 2 == 0 && matches!(sent[0].last(), Some((_, _, E::Release)));
+        if mute {
+            sent[0].pop();
+        }
+        let mut taken: Vec<_> = (sent.iter())
+            .map(|l| l.partition_point(|e| e.0 < begin))
+            .collect();
+        let mut c = Capture::new();
+        let mut seq = vec![0u64; log.len()];
+        let mut now = begin;
+        let mut paused = false;
+        let mut run = Run {
+            log: &log,
+            begin,
+            mute,
+            pauses: Vec::new(),
+        };
+        while now < end {
+            let before = now;
+            now += 1 + rng.below(end / 12);
+            paused = mode == 0 && now < end && rng.below(4) == 0;
+            let mut blocks = Vec::new();
+            for (i, events) in sent.iter().enumerate() {
+                let to = events.partition_point(|e| e.0 <= now);
+                if to > taken[i] {
+                    blocks.push(block(i as u32 + 1, seq[i], &events[taken[i]..to]));
+                    seq[i] += 1;
+                    taken[i] = to;
+                }
+            }
+            for i in (1..blocks.len()).rev() {
+                blocks.swap(i, rng.below(i as u64 + 1) as usize);
+            }
+            if paused {
+                run.pauses.push((before, now));
+                c.ingest_paused(&flush(blocks));
+            } else {
+                c.ingest(&flush(blocks));
+            }
+            if rng.below(4) == 0 {
+                c.retain_since(now.saturating_sub(rng.below(end / 4)));
+            }
+            run.check(&c, now, &format!("зерно {seed}, {now}"));
+        }
+        assert!(!paused);
+        for _ in 0..3 {
+            c.ingest(&flush(Vec::new()));
+        }
+        let file = saved(&c, Compression::None);
+        let from = StreamInfo::decode(&file).unwrap().1;
+        let to = prof_core::format::read_footer(&file).unwrap().index_offset;
+        let cut = from + rng.below((to - from) as u64) as usize;
+        let mut histories = vec![(0, c), (1, export::load_capture(&file).unwrap())];
+        if let Ok(part) = export::load_capture(&file[..cut]) {
+            histories.push((2, part));
+        }
+        for (kind, c) in &histories {
+            let what = format!("зерно {seed}, история {kind}");
+            let [all, unknown] = run.check(c, now, &what);
+            seen[mode][*kind][0] += all;
+            seen[mode][*kind][1] += unknown;
+        }
+    }
+    println!("[ожиданий, неизвестных] живьём, файл, обрыв: {seen:?}");
+    // Ничего не потеряно — известны все, кто не ушёл за срез.
+    assert_eq!(seen[2][0][1], 0, "{seen:?}");
+    let [live, file, _] = seen[0];
+    assert!(u64::from(live[0]) > rounds);
+    assert!(
+        live[1] * 4 < live[0] * 3 && file[1] * 4 < file[0] * 3,
+        "{seen:?}"
+    );
+}
+
+/// Расписание и то, что из него записано.
+struct Run<'a> {
+    log: &'a [Vec<(u64, u32, E)>],
+    /// Начало записи.
+    begin: u64,
+    /// Поток 1 замолчал: его последняя «отпущена» потеряна молча.
+    mute: bool,
+    /// Паузы: от (не включая) и до.
+    pauses: Vec<(u64, u64)>,
+}
+
+impl Run<'_> {
+    /// Сверить держателей истории, принятой до `until`: `[ожиданий, без
+    /// держателя]`.
+    fn check(&self, c: &Capture, until: u64, what: &str) -> [u32; 2] {
+        let mut seen = [0; 2];
+        for track in c.locks() {
+            let instance = track.key().instance;
+            let holds = holds_of(self.log, instance);
+            // Последнее удержание замолчавшего кончилось, но не на вид.
+            let last = self.log[0].last().map(|e| e.0);
+            let muted = |h: &(u32, u64, u64, bool)| {
+                self.mute && h.0 == 1 && Some(h.2) == last && h.2 <= until
+            };
+            // Захвачено до начала записи, а «отпущена» не было: не видно
+            // ничем, и верен ответ без такого удержания.
+            let visible: Vec<_> = (holds.iter())
+                .filter(|h| h.1 >= self.begin || h.2 <= until && !muted(h))
+                .copied()
+                .collect();
+            let received = |t: u64| {
+                t >= self.begin && t <= until && !self.pauses.iter().any(|p| p.0 < t && t <= p.1)
+            };
+            // Замолчавшего не сменил никто, о ком известно.
+            let still = holds.iter().find(|h| muted(h)).is_some_and(|m| {
+                let other = |h: &(u32, u64, u64, bool)| h.0 != 1 && !(h.3 && m.3) && h.1 > m.1;
+                !holds.iter().any(|h| other(h) && received(h.1))
+            });
+            for w in track.waits().iter().chain(track.ongoing_waits()) {
+                seen[0] += 1;
+                let Some(holder) = w.holder else {
+                    seen[1] += 1;
+                    continue;
+                };
+                let end = if w.is_ongoing() { until + 1 } else { w.end_ns };
+                let want = real_holders(&holds, w.thread_id, w.start_ns, end);
+                let shown = real_holders(&visible, w.thread_id, w.start_ns, end);
+                assert!(
+                    want.contains(&holder)
+                        || shown.contains(&holder)
+                        || w.is_ongoing() && holder == 1 && still,
+                    "{what}, {instance}: {w:?}, на деле {want:?}, видно {shown:?}"
+                );
+            }
+        }
+        seen
+    }
+}
+
+/// Исключительные удержания, за которыми никто не ждал, — короче 128 нс,
+/// как чтения: писатель оказывается за сотнями чтений своего класса.
+fn shorten_writers(log: &mut [Vec<(u64, u32, E)>]) {
+    let waits: Vec<_> = (log.iter().flatten())
+        .filter(|e| matches!(e.2, E::Wait))
+        .map(|e| (e.0, e.1))
+        .collect();
+    for events in log {
+        for i in 1..events.len() {
+            let (from, instance, e) = events[i - 1];
+            let to = events[i].0;
+            if matches!(e, E::Obtain { shared: false })
+                && !(waits.iter()).any(|w| w.1 == instance && w.0 >= from && w.0 <= to)
+            {
+                events[i].0 = from + 60;
+            }
+        }
+    }
+}
+
+/// Поток коротких чтений там, где экземпляр 1 читают или не держат, но не
+/// ждут исключительно: сотни на одно длинное чтение.
+fn short_reads(log: &[Vec<(u64, u32, E)>]) -> Vec<(u64, u32, E)> {
+    let mut all: Vec<_> = log.iter().flatten().filter(|e| e.1 == 1).copied().collect();
+    // Передача без паузы: сначала «отпущена», потом захват того же тика.
+    all.sort_by_key(|e| (e.0, !matches!(e.2, E::Release)));
+    let (mut readers, mut exclusive, mut waiting) = (0u32, false, 0u32);
+    let mut out = Vec::new();
+    for pair in all.windows(2) {
+        match pair[0].2 {
+            E::Wait => waiting += 1,
+            E::Obtain { shared } => {
+                exclusive = !shared;
+                readers += u32::from(shared);
+                waiting = waiting.saturating_sub(1);
+            }
+            E::Release if exclusive => exclusive = false,
+            E::Release => readers -= 1,
+        }
+        if exclusive || (readers == 0 && waiting > 0) {
+            continue;
+        }
+        let (from, to) = (pair[0].0 + 10, pair[1].0);
+        for t in (from..to.saturating_sub(40)).step_by(50) {
+            out.push((t, 1, E::Obtain { shared: true }));
+            out.push((t + 30, 1, E::Release));
+        }
+    }
+    out
+}
+
+/// Удержания `instance`: (поток, начало, конец, разделяемое).
+fn holds_of(log: &[Vec<(u64, u32, E)>], instance: u32) -> Vec<(u32, u64, u64, bool)> {
+    let mut holds = Vec::new();
+    for (i, events) in log.iter().enumerate() {
+        let mut open = None;
+        for &(t, _, e) in events.iter().filter(|e| e.1 == instance) {
+            match e {
+                E::Wait => {}
+                E::Obtain { shared } => open = Some((t, shared)),
+                E::Release => {
+                    let (from, shared) = open.take().unwrap();
+                    holds.push((i as u32 + 1, from, t, shared));
+                }
+            }
+        }
+    }
+    holds
+}
+
+/// Кто держал, пока поток ждал: исключительный держатель в начале;
+/// отпустившие последними читатели; первый захвативший после.
+fn real_holders(holds: &[(u32, u64, u64, bool)], waiter: u32, start: u64, end: u64) -> Vec<u32> {
+    let others = || holds.iter().filter(|h| h.0 != waiter);
+    let covering = || others().filter(|h| h.1 <= start && h.2 > start);
+    if let Some(h) = covering().find(|h| !h.3) {
+        return vec![h.0];
+    }
+    if let Some(last) = covering().map(|h| h.2.min(end)).max() {
+        let last = covering().filter(|h| h.2.min(end) == last);
+        return last.map(|h| h.0).collect();
+    }
+    let next = || others().filter(|h| h.1 > start && h.1 < end);
+    let first = next().map(|h| h.1).min();
+    next().filter(|h| Some(h.1) == first).map(|h| h.0).collect()
+}
+
+/// Служебные записи сохранения действуют только в системном потоке файла:
+/// в живом приёме и в чужом потоке они ничего не значат.
+#[test]
+fn saved_records_outside_a_file_are_ignored() {
+    for stream in [0, 9] {
+        let mut w = BlockWriter::new();
+        w.begin(Vec::new(), stream, 0, 0);
+        w.saved_history(true, 5_000);
+        w.lock_losses(3, [(0, 10_000)]);
+        let mark = WireBlock {
+            stream_id: stream,
+            bytes: w.finish(),
+            ..WireBlock::default()
+        };
+        let events = [
+            block(2, 0, &[(1_000, 1, E::Wait), (1_100, 1, O)]),
+            block(3, 0, &[(1_055, 1, O), (1_090, 1, E::Release)]),
+        ];
+        let mut blocks = vec![mark];
+        blocks.extend(events);
+        let mut live = Capture::new();
+        live.ingest(&flush(blocks.clone()));
+        assert_eq!(waits(&live)[0].1.3, Some(3), "живьём, поток {stream}");
+        assert!(live.integrity().is_complete());
+        if stream != 0 {
+            let options = RecorderOptions::default();
+            let mut rec = export::StreamRecorder::in_memory(&info(), options);
+            rec.push(&flush(blocks));
+            let raw = export::load_capture(&rec.finish().unwrap()).unwrap();
+            assert_eq!(waits(&raw)[0].1.3, Some(3), "из файла, поток {stream}");
+        }
+    }
+}
+
+/// Замолчавший поток, чья «отпущена» потеряна, не воскресает ни срезом, ни
+/// сохранением.
+#[test]
+fn file_of_a_cut_history_does_not_revive_a_replaced_hold() {
+    for shared in [false, true] {
+        let mut c = Capture::new();
+        c.ingest(&flush(vec![
+            block(4, 0, &[(10, 1, E::Obtain { shared })]),
+            block(3, 0, &[(50, 1, O), (60, 1, E::Release)]),
+            block(5, 0, &[(90, 1, O), (150, 1, E::Release)]),
+            block(1, 0, &[(80, 1, E::Wait)]),
+            block(2, 0, &[(120, 1, E::Wait)]),
+        ]));
+        c.retain_since(100);
+        c.ingest(&flush(vec![
+            block(1, 1, &[(200, 1, O), (210, 1, E::Release)]),
+            block(2, 1, &[(220, 1, O)]),
+        ]));
+        let holders = |c: &Capture| waits(c).iter().map(|w| w.1.3).collect::<Vec<_>>();
+        assert_eq!(holders(&c), [Some(5), Some(5)]);
+        assert_eq!(holders(&reloaded(&c)), [None, Some(5)]);
+    }
+}
+
+/// Держатель ушёл за срез: живой приём его помнит, а файл — нет, и не
+/// выдаёт за него первого захватившего после.
+#[test]
+fn file_of_a_cut_history_does_not_guess_across_the_cut() {
+    let mut c = Capture::new();
+    let shared = E::Obtain { shared: true };
+    c.ingest(&flush(vec![
+        block(4, 0, &[(900, 1, shared), (1_020, 1, E::Release)]),
+        block(2, 0, &[(1_000, 1, E::Wait), (1_100, 1, O)]),
+        block(3, 0, &[(1_055, 1, shared), (1_090, 1, E::Release)]),
+    ]));
+    for seq in 1..4 {
+        c.ingest(&flush(vec![block(3, seq, &[(2_000 * seq, 2, O)])]));
+    }
+    c.retain_since(1_050);
+    assert_eq!(waits(&c)[0].1.3, Some(4));
+    assert_eq!(waits(&reloaded(&c))[0].1.3, None);
+}
+
+/// Отметка истории и места потерь — в первом же блоке, до событий: обрыв
+/// файла их не отрежет.
+#[test]
+fn marks_of_a_saved_history_come_first() {
+    let mut c = Capture::new();
+    c.ingest(&flush(vec![block_after_gap(
+        4,
+        0,
+        (850, 870),
+        &[(880, 2, O), (890, 2, E::Release)],
+    )]));
+    let file = saved(&c, Compression::None);
+    let from = StreamInfo::decode(&file).unwrap().1;
+    let mut first = Vec::new();
+    let mut scratch = Vec::new();
+    prof_core::format::scan_stream_while(&file[from..], &mut scratch, |item| {
+        if let prof_core::format::StreamItem::Block { bytes, .. } = item {
+            first = bytes.to_vec();
+        }
+        false
+    })
+    .unwrap();
+    let reader = prof_core::format::BlockReader::new(&first).unwrap();
+    assert_eq!(reader.header().stream_id, 0);
+    let records: Vec<_> = reader.map(|r| r.unwrap()).collect();
+    assert!(matches!(records[0], Record::SavedHistory { .. }));
+    assert!(matches!(records[1], Record::LockLosses { .. }));
 }
 
 /// Ожидание и удержание ещё идут: окна выводов кончаются концом истории, а
@@ -1017,4 +1827,54 @@ fn insights_about_ongoing_locks_point_inside_the_history() {
             assert!(r.end_ns <= c.end_ns(), "{insight:?}");
         }
     }
+}
+
+/// Срезанная история сохраняется устойчиво: повторное сохранение — те же
+/// байты, а ожидание, начатое ровно на срезе, держателя не теряет. Тик —
+/// и наносекунда, и не целое их число.
+#[test]
+fn cut_of_a_saved_history_does_not_drift() {
+    let shared = E::Obtain { shared: true };
+    for ns_per_tick in [1.0, 0.3, 2.7] {
+        let mut s = flush(vec![
+            block(4, 0, &[(900, 1, shared), (1_060, 1, E::Release)]),
+            block(2, 0, &[(1_050, 1, E::Wait), (1_100, 1, O)]),
+        ]);
+        s.info = Arc::new(StreamInfo {
+            ns_per_tick,
+            ..(*info()).clone()
+        });
+        let mut c = Capture::new();
+        c.ingest(&s);
+        let start = c.locks()[0].waits()[0].start_ns;
+        c.retain_since(start);
+        assert_eq!(waits(&c)[0].1.3, Some(4), "живьём, тик {ns_per_tick}");
+        let first = saved(&c, Compression::None);
+        let mut file = first.clone();
+        for round in 0..3 {
+            let back = export::load_capture(&file).unwrap();
+            assert_eq!(waits(&back), waits(&c), "тик {ns_per_tick}, круг {round}");
+            file = saved(&back, Compression::None);
+            assert_eq!(file, first, "тик {ns_per_tick}, круг {round}");
+        }
+    }
+}
+
+/// Биты и поля, которых этот читатель не знает, записи не портят.
+#[test]
+fn unknown_flags_and_tail_of_the_mark_are_skipped() {
+    let mut w = BlockWriter::new();
+    w.begin(Vec::new(), 0, 0, 0);
+    // Флаги 0b110 (бит порчи снят), срез 1 050, лишние байты.
+    w.raw(kind::SAVED_HISTORY, &[6, 0x9A, 0x08, 0xFF, 0x01]);
+    let bytes = w.finish();
+    let mut reader = prof_core::format::BlockReader::new(&bytes).unwrap();
+    assert_eq!(
+        reader.next().unwrap().unwrap(),
+        Record::SavedHistory {
+            cut: false,
+            since_tick: 1_050
+        }
+    );
+    assert!(reader.next().is_none());
 }

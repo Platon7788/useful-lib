@@ -380,6 +380,16 @@ pub struct Capture {
     totals: Vec<CowCell<Acc>>,
     tree: HistoryTree,
     integrity: Integrity,
+    /// Идёт загрузка файла ([`Capture::ingest_stream_while`]): записи
+    /// сохранения действуют только в нём.
+    loading: bool,
+    /// В принимаемом файле — сохранённая история ([`Record::SavedHistory`]).
+    saved_history: bool,
+    /// Часть событий загружаемого файла не прочлась.
+    damaged: bool,
+    /// История загружена из оборванного или испорченного файла: событий, а
+    /// то и целых потоков, в ней не хватает. Сохраняется вместе с ней.
+    cut: bool,
     /// Начало хранимых событий.
     start_ns: u64,
     /// Конец последнего события.
@@ -471,6 +481,10 @@ impl Capture {
             totals: Vec::new(),
             tree: HistoryTree::default(),
             integrity: Integrity::default(),
+            loading: false,
+            saved_history: false,
+            damaged: false,
+            cut: false,
             start_ns: 0,
             end_ns: 0,
             annotations_start_ns: u64::MAX,
@@ -528,6 +542,16 @@ impl Capture {
     /// ([`locks::Locks::lost_spans`]).
     pub(crate) fn lost_lock_spans(&self) -> Option<Vec<locks::ThreadLosses<'_>>> {
         self.locks.lost_spans()
+    }
+
+    /// Слитые удержания без захвата ([`locks::Locks::joined_spans`]).
+    pub(crate) fn joined_lock_spans(&self) -> Vec<(u64, u64)> {
+        self.locks.joined_spans()
+    }
+
+    /// До какого момента блокировки срезаны, нс — для сохранения.
+    pub(crate) fn lock_cut_ns(&self) -> u64 {
+        self.locks.cut_ns()
     }
 
     #[inline]
@@ -672,10 +696,9 @@ impl Capture {
         self.integrity
     }
 
-    /// Повреждение внешнего контейнера, не доходившее до wire-декодера.
-    pub(crate) fn note_malformed_block(&mut self) {
-        self.integrity.malformed_records = self.integrity.malformed_records.saturating_add(1);
-        self.generation = self.generation.wrapping_add(1);
+    /// История загружена из оборванного файла.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.cut
     }
 
     /// Потери событий (записи `Gap`) по времени возобновления.
@@ -1090,6 +1113,21 @@ impl Capture {
         };
         let header = reader.header();
         let mut changed = false;
+        let info = self.info.as_deref().cloned().unwrap_or_default();
+        // Блок может быть у потока последним: о потере больше ничто не
+        // скажет. Поток без дорожки держал так же, как и остальные.
+        if header.stream_id != 0 {
+            let last = crate::format::BlockMeta::scan(block).last_tick;
+            let first = info.ticks_to_ns(header.base_tick);
+            let from = match self.lane_of.get(&header.stream_id) {
+                Some(&lane) => self.lanes[lane].last_ns,
+                None if header.seq == 0 => first,
+                // Держать мог и между выброшенными блоками.
+                None => self.locks.lost_until(header.stream_id).unwrap_or(0),
+            };
+            let to = info.ticks_to_ns(last.max(header.base_tick));
+            self.locks.note_lost(header.stream_id, from, to.max(from));
+        }
         if let Some(&lane) = self.lane_of.get(&header.stream_id) {
             // `seq` — вне дорожки: дорожка без открытых зон остаётся
             // общей со снимком.
@@ -1110,7 +1148,6 @@ impl Capture {
         // записи разбор блока прекращается. Выброшенные события памяти —
         // живое множество больше не точно: перезапуск учёта перед
         // следующей партией.
-        let info = self.info.as_deref().cloned().unwrap_or_default();
         for record in reader {
             let stream_id = match record {
                 Ok(Record::ThreadExit { stream_id }) => stream_id,
@@ -1121,6 +1158,25 @@ impl Capture {
                 ) => {
                     self.mem.note_skipped(info.ticks_to_ns(tick));
                     changed = true;
+                    continue;
+                }
+                Ok(
+                    ref record @ (Record::LockObtain {
+                        tick,
+                        lock,
+                        instance,
+                        ..
+                    }
+                    | Record::LockRelease {
+                        tick,
+                        lock,
+                        instance,
+                        ..
+                    }),
+                ) => {
+                    let released = matches!(record, Record::LockRelease { .. });
+                    let (key, t) = (LockKey { lock, instance }, info.ticks_to_ns(tick));
+                    self.locks.skip(header.stream_id, key, t, released);
                     continue;
                 }
                 Ok(_) => continue,
@@ -1180,7 +1236,8 @@ impl Capture {
     /// кадры без заголовка. Сегменты LZ4 распаковываются, индекс файла
     /// даёт пользовательские аннотации; файл без футера (крах записи)
     /// читается до последнего целого кадра, испорченный сегмент
-    /// пропускается ([`Integrity::malformed_records`]).
+    /// пропускается ([`Integrity::malformed_records`]). Туда же — обрыв:
+    /// посреди кадра или, у сохранённой истории, до футера.
     ///
     /// # Errors
     ///
@@ -1215,6 +1272,10 @@ impl Capture {
             end = f.index_offset;
         }
         let mut scratch = Vec::new();
+        self.loading = true;
+        self.saved_history = false;
+        self.damaged = false;
+        let mut index_seen = None;
         // Файл идёт поток за потоком: рубежа уточнения держателей нет —
         // один проход по полной истории в конце.
         self.locks.begin_bulk();
@@ -1226,25 +1287,49 @@ impl Capture {
                 self.ingest_block_inner(bytes);
                 keep_going(self)
             }
-            StreamItem::Index { .. } => true,
+            StreamItem::Index { bytes, .. } => {
+                index_seen = FileIndex::decode(bytes).ok();
+                true
+            }
             StreamItem::Corrupt { .. } => {
+                self.damaged = true;
                 self.integrity.malformed_records =
                     self.integrity.malformed_records.saturating_add(1);
                 keep_going(self)
             }
         });
+        self.loading = false;
+        // Сохранённая история идёт поток за потоком: обрыв и остановка
+        // потребителем оставляют её без целых потоков, хотя каждый
+        // принятый кадр цел. Событий за индексом нет — испорченный футер
+        // отнял не их.
+        let stopped = matches!(result, Ok(false));
+        let unfinished = self.saved_history && (stopped || footer.is_none());
+        self.damaged |= unfinished && (stopped || index_seen.is_none());
+        // Кадр не прочёлся, а файл закончен: за ним было ещё что-то. У
+        // записи как есть без футера это просто её конец.
+        self.damaged |= result.is_err() && footer.is_some();
+        self.cut |= self.damaged;
+        let torn = unfinished || result == Err(FormatError::Truncated);
+        // Отметка файла без счёта порчи (бит `SavedHistory`) — тоже порча.
+        if torn || self.cut && self.integrity.malformed_records == 0 {
+            self.integrity.malformed_records = self.integrity.malformed_records.saturating_add(1);
+        }
         self.sort_gaps();
-        self.locks.end_bulk();
+        self.locks.end_bulk(self.cut.then_some(self.end_ns));
         self.flush_mem(true);
         self.mem.set_bulk(false);
-        if !matches!(result, Ok(false))
-            && let Some(f) = footer
-        {
-            let at = f.index_offset + crate::format::FRAME_HEADER_BYTES;
-            if let Some(index) = bytes
-                .get(at..at + f.index_len)
-                .and_then(|b| FileIndex::decode(b).ok())
-            {
+        if !stopped {
+            let index = match footer {
+                Some(f) => {
+                    let at = f.index_offset + crate::format::FRAME_HEADER_BYTES;
+                    bytes
+                        .get(at..at + f.index_len)
+                        .and_then(|b| FileIndex::decode(b).ok())
+                }
+                None => index_seen,
+            };
+            if let Some(index) = index {
                 let info = self.info.as_deref().cloned().unwrap_or_default();
                 let annotations = Arc::make_mut(&mut self.annotations);
                 for a in index.annotations {
@@ -1435,12 +1520,30 @@ impl Capture {
     /// События блокировок потока дорожки между его последним моментом и
     /// `next` (начало нового блока) потеряны.
     fn note_locks_lost(&mut self, lane: usize, next: u64) {
-        let (thread, from) = (self.lanes[lane].thread_id, self.lanes[lane].last_ns);
+        let l = &self.lanes[lane];
+        let (thread, from) = (l.thread_id, l.last_ns);
+        // Дорожки не было, а о потере известно от паузы: прежнее уже учтено.
+        let known = if l.next_seq.is_none() {
+            self.locks.lost_until(thread)
+        } else {
+            None
+        };
+        let from = known.unwrap_or(from);
         self.locks.note_lost(thread, from, next.max(from));
+    }
+
+    /// Остаток блока потока не прочёлся: события до его следующего блока
+    /// потеряны, хотя номера блоков идут подряд.
+    fn note_torn_block(&mut self, lane: usize, header: &crate::format::BlockHeader) {
+        let (thread, t) = (self.lanes[lane].thread_id, self.lanes[lane].last_ns);
+        self.locks.on_loss(thread, t);
+        self.skipped_seq
+            .insert(header.stream_id, header.seq.saturating_add(1));
     }
 
     fn ingest_block_inner(&mut self, block: &[u8]) {
         let Ok(reader) = self.block_reader(block) else {
+            self.damaged = true;
             self.integrity.malformed_records = self.integrity.malformed_records.saturating_add(1);
             return;
         };
@@ -1456,7 +1559,13 @@ impl Capture {
             // Первый принятый блок потока — не первый у производителя: что было
             // раньше, неизвестно.
             let late = self.lanes[lane].next_seq.is_none() && header.seq > 0;
-            if late || skipped.is_some() || header.dropped_before > 0 {
+            let expected = skipped.or(self.lanes[lane].next_seq);
+            let hole = late || expected.is_some_and(|e| header.seq > e);
+            // Писатель истории нумерует блоки подряд.
+            self.damaged |= hole && self.saved_history;
+            // Потерянное до сохранения файл уже назвал — точнее.
+            let dropped = header.dropped_before > 0 && !self.locks.losses_loaded();
+            if hole || skipped.is_some() || dropped {
                 self.note_locks_lost(lane, info.ticks_to_ns(header.base_tick));
             }
             let l = self.lanes[lane].get_mut();
@@ -1499,6 +1608,10 @@ impl Capture {
                 Err(_) => {
                     self.integrity.malformed_records =
                         self.integrity.malformed_records.saturating_add(1);
+                    self.damaged = true;
+                    if let Some(lane) = lane {
+                        self.note_torn_block(lane, &header);
+                    }
                     break;
                 }
             };
@@ -1755,6 +1868,22 @@ impl Capture {
                 }
                 self.integrity.merge_saved(totals);
             }
+            // Записи сохранения: только в системном потоке файла. Живой поток
+            // их не пишет — там это порча, и верить ей нельзя.
+            Record::SavedHistory { .. } | Record::LockLosses { .. }
+                if !self.loading || lane.is_some() => {}
+            Record::SavedHistory { cut, since_tick } => {
+                self.saved_history = true;
+                self.cut |= cut;
+                let cut_ns = match since_tick {
+                    0 => 0,
+                    t => info.ticks_to_ns(t),
+                };
+                self.locks.load_saved(cut_ns);
+            }
+            // Без отметки истории места шли после событий и до конца файла
+            // могли не дойти: такой файл — как без них.
+            Record::LockLosses { .. } if !self.saved_history => {}
             Record::LockLosses { stream_id, spans } => {
                 let ns = |t| info.ticks_to_ns(t);
                 let spans = spans.iter().map(|(from, to)| (ns(from), ns(to)));
@@ -2763,6 +2892,14 @@ mod tests {
             one.ingest_block(bytes);
         }
         assert_eq!(got(&one), want);
+        // Из файла — так же.
+        let options = crate::export::RecorderOptions::default();
+        let mut rec = crate::export::StreamRecorder::in_memory(&snapshots[0].info, options);
+        for s in &snapshots {
+            rec.push(s);
+        }
+        let file = rec.finish().unwrap();
+        assert_eq!(got(&crate::export::load_capture(&file).unwrap()), want);
         one.retain_since(2_000);
         let kept: Vec<_> = want.iter().copied().filter(|w| w.0 >= 2_000).collect();
         assert_eq!(got(&one), kept);

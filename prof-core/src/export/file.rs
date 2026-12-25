@@ -521,8 +521,40 @@ pub fn save_capture_with(
     let mut rec = StreamRecorder::with_writer(w, &info, options)?;
     let mut writer = BlockWriter::new();
 
-    // Определения.
+    // Первым — что это сохранённая история: оборванная, она узнаётся по
+    // отсутствию футера. Места потерь — до событий, чтобы обрыв их не
+    // отрезал; без них загрузка сочла бы ненадёжной всю историю. Потери
+    // были, а где — неизвестно (выбросил транспорт) — пустая запись.
     let mut sys = Blocks::new(0);
+    // Наименьший тик не раньше среза: начатое на самом срезе остаётся после
+    // него, и повторное сохранение среза не сдвигает.
+    let since = match capture.lock_cut_ns() {
+        0 => 0,
+        t => info.ns_to_ticks(t),
+    };
+    sys.writer(&mut writer, &mut rec)
+        .saved_history(capture.is_cut(), since);
+    let integrity = capture.integrity();
+    let counted = [
+        integrity.dropped_events,
+        integrity.lost_blocks,
+        integrity.transport_dropped_blocks,
+    ] != [0; 3];
+    let lost = capture
+        .lost_lock_spans()
+        .or_else(|| counted.then(|| vec![(0, &[][..])]));
+    let joined = capture.joined_lock_spans();
+    let joined = (!joined.is_empty()).then_some((0, &joined[..]));
+    let ticks = |&(from, to): &(u64, u64)| (info.ns_to_ticks(from), info.ns_to_ticks(to));
+    for (thread, spans) in lost.into_iter().flatten().chain(joined) {
+        let empty = spans.is_empty().then_some(spans);
+        for part in spans.chunks(LOST_SPANS_PER_RECORD).chain(empty) {
+            sys.writer(&mut writer, &mut rec)
+                .lock_losses(thread, part.iter().map(ticks));
+        }
+    }
+
+    // Определения.
     for (i, loc) in capture.locations().iter().enumerate() {
         let id = LocationId::from_raw(u32::try_from(i + 1).unwrap_or(u32::MAX));
         sys.writer(&mut writer, &mut rec).def_callsite(id, loc);
@@ -695,25 +727,6 @@ pub fn save_capture_with(
     // Абсолютные итоги только ПОСЛЕ всех переупакованных событий: max
     // объединяет восстановленные dropped/orphan, не удваивая их. После
     // загрузки новые живые потери прибавляются к уже объединённым итогам.
-    let integrity = capture.integrity();
-    // Места потерь — до итогов: без них загрузка сочла бы ненадёжной всю
-    // историю. Потери были, а мест нет (ушли за срез) — пустая запись.
-    let counted = [
-        integrity.dropped_events,
-        integrity.lost_blocks,
-        integrity.transport_dropped_blocks,
-    ] != [0; 3];
-    let lost = capture
-        .lost_lock_spans()
-        .or_else(|| counted.then(|| vec![(0, &[][..])]));
-    let ticks = |&(from, to): &(u64, u64)| (info.ns_to_ticks(from), info.ns_to_ticks(to));
-    for (thread, spans) in lost.into_iter().flatten() {
-        let empty = spans.is_empty().then_some(spans);
-        for part in spans.chunks(LOST_SPANS_PER_RECORD).chain(empty) {
-            sys.writer(&mut writer, &mut rec)
-                .lock_losses(thread, part.iter().map(ticks));
-        }
-    }
     if integrity != crate::capture::Integrity::default() {
         sys.writer(&mut writer, &mut rec)
             .capture_integrity(crate::format::SavedIntegrity {
@@ -777,7 +790,7 @@ fn lock_events(capture: &Capture) -> HashMap<u32, Vec<(u64, Ev)>> {
         }
         // «Отпущена» без захвата: по ней загрузка, как и живой приём, не
         // станет угадывать держателя.
-        if let Some(h) = track.hidden() {
+        for h in track.hidden() {
             let list = out.entry(h.thread_id).or_default();
             list.push((h.end_ns, RELEASED, lock(LockOp::Release)));
         }
@@ -1146,7 +1159,9 @@ fn encode_lane<W: Write>(
 /// # Errors
 ///
 /// Не тот формат или испорченный заголовок. Испорченный хвост не
-/// ошибка: загружается всё до него.
+/// ошибка: загружается всё до него, а
+/// [`Integrity::is_complete`](crate::capture::Integrity::is_complete) —
+/// `false`.
 pub fn load_capture(bytes: &[u8]) -> Result<Capture, FormatError> {
     StreamInfo::decode(bytes)?;
     let mut capture = Capture::new();

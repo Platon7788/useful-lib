@@ -451,6 +451,7 @@ fn golden_samples_survive_bit_flips_without_panic() {
         "v1_1_lock_lost",
         "v1_2_memory",
         "v1_2_callstacks",
+        "v1_2_saved_history",
     ] {
         let bytes = std::fs::read(dir().join(format!("{name}.prof")))
             .unwrap_or_else(|e| panic!("образец {name}: {e}"));
@@ -1009,4 +1010,38 @@ fn pre_identity_reader_skips_the_module_tail() {
         assert_eq!(old, current);
         assert_eq!(old.len(), 4);
     }
+}
+
+/// Образец сохранённой истории: отметка `SavedHistory` (срез и загрузка из
+/// повреждённого файла) и места потерь — до событий.
+fn build_v1_2_saved_history() -> Vec<u8> {
+    let info = StreamInfo { minor: 2, ..info() };
+    let mut rec = StreamRecorder::with_writer(
+        Vec::new(),
+        &info,
+        RecorderOptions {
+            compression: Compression::None,
+            flush_interval: std::time::Duration::MAX,
+        },
+    )
+    .unwrap();
+    let mut w = BlockWriter::new();
+    w.begin(Vec::new(), 0, 0, 0);
+    w.saved_history(true, 1_500);
+    w.lock_losses(0, [(1_000, 1_100)]);
+    w.lock_losses(3, [(1_000, 1_100)]);
+    let bytes = w.finish();
+    rec.write_block(0, &bytes, format::BlockMeta::scan(&bytes));
+    rec.finish().unwrap()
+}
+
+#[test]
+fn golden_v1_2_saved_history() {
+    let fresh = build_v1_2_saved_history();
+    check("v1_2_saved_history", &fresh, true);
+    let dump = format::dump(&fresh);
+    assert!(dump.contains("saved_history cut=true since=1500"), "{dump}");
+    let c = load_capture(&fresh).unwrap();
+    // Файл цел, но история в нём — нет.
+    assert_eq!(c.integrity().malformed_records, 1);
 }

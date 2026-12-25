@@ -202,10 +202,15 @@ pub mod kind {
     pub const CAPTURE_INTEGRITY: u8 = 0x6A;
     /// `stream_id, (from u64 LE, to u64 LE)*` — промежутки (тики), за
     /// которые события блокировок потока потеряны; `stream_id` 0 — чьи,
-    /// неизвестно. Пишет только сохранение истории, перед
-    /// [`CAPTURE_INTEGRITY`]; старый читатель пропускает её по `len`.
+    /// неизвестно. Пишет только сохранение истории, до событий; старый
+    /// читатель пропускает её по `len`.
     /// (`0x6B` — свободный: им тесты изображают незнакомый вид.)
     pub const LOCK_LOSSES: u8 = 0x6C;
+    /// `flags varint` — первая запись сохранённой истории: события идут
+    /// поток за потоком, и файл без футера оборван. Бит 0 — оборван был и
+    /// файл, из которого история загружена. Старый читатель пропускает
+    /// запись по `len`.
+    pub const SAVED_HISTORY: u8 = 0x6D;
     /// `dt, ptr, size, align, pool, callstack, [weight], [space], [zone],
     /// [thread]` — выделение памяти (`prof-alloc`, [`crate::mem`]).
     /// `zone` / `thread` пишет только сохранение истории (живые до её
@@ -2177,6 +2182,15 @@ impl BlockWriter {
         self.emit(kind::CAPTURE_INTEGRITY);
     }
 
+    /// `SavedHistory`: начало сохранённой истории. `cut` — она сама
+    /// загружена из повреждённого файла; `since_tick` — кончившееся раньше
+    /// из неё удалено (0 — ничего).
+    pub fn saved_history(&mut self, cut: bool, since_tick: u64) {
+        put_varint(&mut self.scratch, u64::from(cut));
+        put_varint(&mut self.scratch, since_tick);
+        self.emit(kind::SAVED_HISTORY);
+    }
+
     /// `LockLosses`: промежутки потерь потока, тики. Больше
     /// [`LOST_SPANS_PER_RECORD`] — делить на записи.
     pub fn lock_losses(&mut self, stream_id: u32, spans: impl IntoIterator<Item = (u64, u64)>) {
@@ -2644,6 +2658,14 @@ pub enum Record<'a> {
     CaptureIntegrity {
         /// Абсолютные значения; повторное применение не удваивает их.
         totals: SavedIntegrity,
+    },
+    /// Дальше — сохранённая история, поток за потоком, до футера (без
+    /// времени).
+    SavedHistory {
+        /// История сама загружена из повреждённого файла.
+        cut: bool,
+        /// Кончившееся раньше этого тика из истории удалено (0 — ничего).
+        since_tick: u64,
     },
     /// Где потеряны события блокировок сохранённой истории (без времени).
     LockLosses {
@@ -3127,6 +3149,10 @@ impl<'a> BlockReader<'a> {
                     transport_dropped_blocks: c.varint()?,
                     text_storage_losses: c.opt_varint()?.unwrap_or(0),
                 },
+            },
+            kind::SAVED_HISTORY => Record::SavedHistory {
+                cut: c.varint()? & 1 != 0,
+                since_tick: c.varint()?,
             },
             kind::LOCK_LOSSES => {
                 let stream_id = c.varint_u32()?;
@@ -4251,6 +4277,9 @@ fn dump_record(out: &mut String, r: &Record<'_>) {
         ),
         Record::AppInfo { text } => write!(out, "app_info {text:?}"),
         Record::CaptureIntegrity { totals } => write!(out, "capture_integrity {totals:?}"),
+        Record::SavedHistory { cut, since_tick } => {
+            write!(out, "saved_history cut={cut} since={since_tick}")
+        }
         Record::LockLosses { stream_id, spans } => {
             let spans: Vec<_> = spans.iter().collect();
             write!(out, "lock_losses stream={stream_id} spans={spans:?}")
