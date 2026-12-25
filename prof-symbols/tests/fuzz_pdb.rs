@@ -23,16 +23,44 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use object::read::pe::{ImageNtHeaders, ImageOptionalHeader, PeFile64};
+use object::read::pe::{ImageNtHeaders, ImageOptionalHeader};
 use object::{Object, ObjectSection};
 use prof_symbols::{
     AddressKind, ErrorKind, Lookup, ModuleInfo, ModuleState, Priority, SymbolConfig, SymbolService,
-    Symbolizer,
+    SymbolSource, Symbolizer,
 };
-use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
+use stats_alloc::{INSTRUMENTED_SYSTEM, StatsAlloc};
 
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+
+/// Байт выделено с начала участка. Счётчик `stats_alloc` — `usize` и на
+/// 32-битной цели переполняется за прогон (его же `Region` на этом
+/// паникует); разность по модулю верна, пока участок меньше 4 ГиБ.
+struct Allocated(usize);
+
+impl Allocated {
+    fn start() -> Self {
+        Self(GLOBAL.stats().bytes_allocated)
+    }
+
+    fn bytes(&self) -> usize {
+        GLOBAL.stats().bytes_allocated.wrapping_sub(self.0)
+    }
+}
+
+/// Размер образа и `.text` в памяти: `(size_of_image, RVA, размер)`.
+fn image_layout(exe: &[u8]) -> (u64, u64, u64) {
+    let file = object::File::parse(exe).unwrap();
+    let size = match &file {
+        object::File::Pe32(pe) => pe.nt_headers().optional_header().size_of_image(),
+        object::File::Pe64(pe) => pe.nt_headers().optional_header().size_of_image(),
+        other => panic!("не PE: {:?}", other.format()),
+    };
+    let text = file.section_by_name(".text").unwrap();
+    let rva = text.address() - file.relative_address_base();
+    (u64::from(size), rva, text.size())
+}
 
 /// Итераций фаззинга.
 const ITERATIONS: u64 = 2000;
@@ -69,6 +97,26 @@ fn rustc() -> PathBuf {
     if near.is_file() { near } else { "rustc".into() }
 }
 
+fn fuzzee_source() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/fuzzee.rs")
+}
+
+fn compile(symbols: &[&str], exe: &Path) {
+    let out = std::process::Command::new(rustc())
+        .args(["--edition", "2021", "--crate-name", "fuzzee"])
+        .args(symbols)
+        .args(["-C", "opt-level=1", "-C", "codegen-units=4", "-o"])
+        .arg(exe)
+        .arg(fuzzee_source())
+        .output()
+        .expect("rustc");
+    assert!(
+        out.status.success(),
+        "сборка подопытного: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
@@ -93,7 +141,7 @@ fn fixture() -> &'static Fixture {
         }
         let dir = root.join(std::process::id().to_string());
         std::fs::create_dir_all(&dir).unwrap();
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/fuzzee.rs");
+        let src = fuzzee_source();
         let lock = std::fs::File::create(root.join("build.lock")).unwrap();
         lock.lock().unwrap();
         let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
@@ -102,28 +150,12 @@ fn fixture() -> &'static Fixture {
             _ => false,
         };
         if !fresh {
-            let out = std::process::Command::new(rustc())
-                .args(["--edition", "2021", "--crate-name", "fuzzee"])
-                .args(["-C", "debuginfo=2", "-C", "opt-level=1"])
-                .args(["-C", "codegen-units=4", "-o"])
-                .arg(build.join("fuzzee.exe"))
-                .arg(&src)
-                .output()
-                .expect("rustc");
-            assert!(
-                out.status.success(),
-                "сборка подопытного: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            compile(&["-C", "debuginfo=2"], &build.join("fuzzee.exe"));
         }
         let exe = std::fs::read(build.join("fuzzee.exe")).unwrap();
         let pdb = std::fs::read(build.join("fuzzee.pdb")).unwrap();
         drop(lock);
-        let pe = PeFile64::parse(&*exe).unwrap();
-        let image_size = u64::from(pe.nt_headers().optional_header().size_of_image());
-        let base = pe.relative_address_base();
-        let text = pe.section_by_name(".text").unwrap();
-        let (start, size) = (text.address() - base, text.size());
+        let (image_size, start, size) = image_layout(&exe);
         let probes = (0..512).map(|i| start + size * i / 512).collect();
         Fixture {
             dir,
@@ -313,7 +345,7 @@ fn mutated_pdbs_never_panic_hang_or_exhaust_memory() {
             &bytes,
         )
         .unwrap();
-        let region = Region::new(GLOBAL);
+        let region = Allocated::start();
         let m = module.clone();
         let p = probes.clone();
         let via_service = iter % 4 == 3;
@@ -341,7 +373,7 @@ fn mutated_pdbs_never_panic_hang_or_exhaust_memory() {
                 let state = sym.modules().pop().map(|s| s.state);
                 (resolved, state, sym.stats().panics)
             });
-        let alloc = region.change().bytes_allocated;
+        let alloc = region.bytes();
         out.max_alloc = out.max_alloc.max(alloc);
         if alloc > max_alloc {
             // Мутант — для разбора (тот же PDB подопытного воспроизводит).
@@ -539,10 +571,10 @@ fn huge_declared_msf_sizes_are_rejected_without_allocating() {
     cases.push(("TPI/IPI: 2^31 записей", v));
     for (what, bytes) in cases {
         let m = place("msf", &bytes);
-        let region = Region::new(GLOBAL);
+        let region = Allocated::start();
         let sym = Symbolizer::new(config());
         let r = sym.resolve(&m, BASE + f.probes[0]);
-        let alloc = region.change().bytes_allocated;
+        let alloc = region.bytes();
         assert!(r.is_err(), "{what}: {r:?}");
         if what.starts_with("TPI") {
             assert!(format!("{r:?}").contains("declares"), "{what}: {r:?}");
@@ -579,6 +611,44 @@ fn rebuilt_pdb_is_reloaded() {
     std::thread::sleep(Duration::from_millis(1100));
     assert!(sym.resolve(&m, BASE + f.probes[2]).is_ok());
     assert!(sym.stats().reloads >= 2);
+}
+
+/// PDB программы, собранной со `strip=symbols`: имён функций нет, строки
+/// есть только у `std`. Адрес без имени и без строки — «символа нет», а не
+/// кадр `<unknown>`; известная строка не теряется.
+#[test]
+fn pdb_without_names_gives_no_symbol_instead_of_a_placeholder() {
+    let _s = serial();
+    let dir = fixture().dir.join("nameless");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("fuzzee.exe");
+    compile(&["-C", "debuginfo=0", "-C", "strip=symbols"], &exe);
+    let (size, start, len) = image_layout(&std::fs::read(&exe).unwrap());
+    let m = ModuleInfo::new(exe.to_str().unwrap(), BASE, size);
+    let sym = Symbolizer::new(config());
+    let mut nameless = 0;
+    for i in 0..512 {
+        match sym.resolve(&m, BASE + start + len * i / 512) {
+            Ok(frame) => assert!(
+                &*frame.function != "<unknown>" || frame.file.is_some(),
+                "{frame:?}"
+            ),
+            Err(_) => nameless += 1,
+        }
+    }
+    assert!(nameless > 0, "в этом PDB есть адреса без имён");
+    // Иначе проверено не то: символов нет вместе с самим PDB.
+    let modules = sym.modules();
+    assert!(
+        modules.iter().any(|s| matches!(
+            s.state,
+            ModuleState::Loaded {
+                source: SymbolSource::Pdb(_),
+                ..
+            }
+        )),
+        "{modules:?}"
+    );
 }
 
 #[test]
@@ -663,13 +733,10 @@ fn dropping_the_service_during_a_cold_load_of_a_big_pdb_is_fast() {
     // пачка из 64 адресов по всему `.text`.
     let exe = std::env::current_exe().unwrap();
     let data = std::fs::read(&exe).unwrap();
-    let pe = PeFile64::parse(&*data).unwrap();
-    let size = u64::from(pe.nt_headers().optional_header().size_of_image());
-    let base = pe.relative_address_base();
-    let text = pe.section_by_name(".text").unwrap();
+    let (size, text, text_size) = image_layout(&data);
     let m = ModuleInfo::new(exe.to_str().unwrap(), BASE, size);
     let addrs: Vec<u64> = (0..4096)
-        .map(|i| BASE + text.address() - base + text.size() * i / 4096)
+        .map(|i| BASE + text + text_size * i / 4096)
         .collect();
     for _ in 0..5 {
         let sym = Arc::new(Symbolizer::new(config()));
@@ -708,7 +775,7 @@ fn replay() {
     };
     let f = fixture();
     let m = place("replay", &std::fs::read(path).unwrap());
-    let region = Region::new(GLOBAL);
+    let region = Allocated::start();
     let sym = Symbolizer::new(config());
     let ok = f
         .probes
@@ -718,7 +785,7 @@ fn replay() {
     eprintln!(
         "replay: {ok} из {}, выделено {} байт, {:?}",
         f.probes.len(),
-        region.change().bytes_allocated,
+        region.bytes(),
         sym.modules().pop().map(|s| s.state)
     );
 }

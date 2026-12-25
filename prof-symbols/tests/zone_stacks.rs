@@ -9,6 +9,8 @@
 
 #![cfg(all(windows, target_env = "msvc"))]
 
+mod common;
+
 use std::hint::black_box;
 
 use prof_core::analysis::{callstack_text_with, zone_stacks};
@@ -29,6 +31,13 @@ const LAST_LINE: u32 = line!();
 
 #[test]
 fn zone_and_message_stacks_are_symbolized_to_the_function_with_the_macro() {
+    if common::ran_with_pdb(
+        "prof-symbols",
+        "zone_stacks",
+        "zone_and_message_stacks_are_symbolized_to_the_function_with_the_macro",
+    ) {
+        return;
+    }
     let p = Profiler::builder()
         .enabled(true)
         .callstacks(CallstackConfig {
@@ -56,11 +65,21 @@ fn zone_and_message_stacks_are_symbolized_to_the_function_with_the_macro() {
         .map(|i| prof_core::LocationId::from_raw(u32::try_from(i + 1).unwrap()))
         .expect("колсайт");
     let hot = zone_stacks(&c, site, TimeRange::all());
-    assert_eq!((hot.total, hot.without_stack, hot.rows.len()), (3, 0, 1));
-    let zone_stack = hot.rows[0].stack;
-    let message_stack = c
+    let message_stacks: Vec<_> = c
         .lanes()
         .flat_map(|l| l.messages().iter().map(|m| m.callstack).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(message_stacks.len(), 3);
+    if !prof_alloc::callstacks_supported() {
+        // Цель без стеков (x86): зоны и сообщения целы, стеков нет.
+        assert_eq!((hot.total, hot.without_stack, hot.rows.len()), (3, 3, 0));
+        assert!(message_stacks.iter().all(|&s| s == CallstackId::NONE));
+        return;
+    }
+    assert_eq!((hot.total, hot.without_stack, hot.rows.len()), (3, 0, 1));
+    let zone_stack = hot.rows[0].stack;
+    let message_stack = message_stacks
+        .into_iter()
         .find(|&s| s != CallstackId::NONE)
         .expect("сообщение со стеком");
 

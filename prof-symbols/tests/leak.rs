@@ -9,6 +9,8 @@
 
 #![cfg(all(windows, target_env = "msvc"))]
 
+mod common;
+
 use std::alloc::System;
 use std::sync::Arc;
 
@@ -34,7 +36,8 @@ static ALLOC: ProfAlloc<System> = ProfAlloc::new(
 const LEAK_FIRST_LINE: u32 = line!() + 2;
 #[inline(never)]
 fn leak_here(n: usize) {
-    for _ in 0..n {
+    // Число итераций скрыто: развёрнутый цикл — разные места вызова.
+    for _ in 0..std::hint::black_box(n) {
         let block = Box::new([7u8; 4096]);
         std::hint::black_box(Box::leak(block));
     }
@@ -43,6 +46,13 @@ const LEAK_LAST_LINE: u32 = line!();
 
 #[test]
 fn leak_stack_is_symbolized_to_the_leaking_function() {
+    if common::ran_with_pdb(
+        "prof-symbols",
+        "leak",
+        "leak_stack_is_symbolized_to_the_leaking_function",
+    ) {
+        return;
+    }
     let p = Profiler::builder().enabled(true).build();
     let p = prof_core::install(p).expect("установка");
     let mut col = Collector::new(p.clone());
@@ -70,9 +80,16 @@ fn leak_stack_is_symbolized_to_the_leaking_function() {
         .iter()
         .find(|g| g.count == 25 && g.bytes == 25 * 4096)
         .expect("группа утечки");
+    let sym = Symbolizer::default();
+    if !prof_alloc::callstacks_supported() {
+        // Цель без стеков (x86): утечка найдена, символизировать нечего.
+        assert_eq!(group.stack, 0);
+        assert!(resolve_callstack(&c, &sym, group.stack).is_empty());
+        assert_eq!(preload_capture(&c, &sym, 4), 0);
+        return;
+    }
     assert_ne!(group.stack, 0, "у утечки есть стек");
 
-    let sym = Symbolizer::default();
     assert_eq!(
         preload_capture(&c, &sym, 4),
         sym.stats().modules_loaded.max(1)

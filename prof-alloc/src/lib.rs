@@ -185,10 +185,9 @@ impl<A> ProfAlloc<A> {
             let _ = stacks::calibrate_lazily();
         }
         let mut buf = [0u64; 64];
-        let n = prof_stack::capture(
-            stacks::skip(),
-            &mut buf[..depth.min(prof_stack::MAX_FRAMES)],
-        );
+        // Предел `MAX_FRAMES` ставит сам захват.
+        let depth = depth.min(buf.len());
+        let n = prof_stack::capture(stacks::skip(), &mut buf[..depth]);
         CallstackId(table.intern(&buf[..n]))
     }
 

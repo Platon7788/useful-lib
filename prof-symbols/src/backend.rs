@@ -279,6 +279,9 @@ impl Loaded {
             let Some((physical, inner)) = frames.frames.split_last() else {
                 return Ok(None);
             };
+            if says_nothing(physical) {
+                return Ok(None);
+            }
             let inlined = inner
                 .iter()
                 .map(|f| InlineFrame {
@@ -489,6 +492,14 @@ fn check_item_count(
     Ok(())
 }
 
+/// Кадр PDB без имён (символы вырезаны): ни функции, ни строки — это не
+/// символ, дальше — экспорт или «модуль+смещение». Строка без имени бывает
+/// (модуль с таблицей строк, но без процедур и публичного символа) и
+/// остаётся: файл и номер строки полезнее смещения.
+fn says_nothing(frame: &pdb_addr2line::Frame<'_>) -> bool {
+    frame.function.as_deref().is_none_or(str::is_empty) && frame.file.is_none()
+}
+
 /// Проверки потоков TPI и IPI до разбора `pdb-addr2line` (размер потока —
 /// по счётчику прочитанного, без обхода записей TPI):
 ///
@@ -602,4 +613,23 @@ fn open_other(
         source,
         note,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nameless_frame_is_a_symbol_only_with_a_line() {
+        let frame = |function: Option<&str>, file: Option<&'static str>| pdb_addr2line::Frame {
+            function: function.map(str::to_owned),
+            file: file.map(Into::into),
+            line: file.map(|_| 7),
+        };
+        assert!(says_nothing(&frame(None, None)));
+        assert!(says_nothing(&frame(Some(""), None)));
+        assert!(!says_nothing(&frame(None, Some("a.rs"))), "строка известна");
+        assert!(!says_nothing(&frame(Some(""), Some("a.rs"))));
+        assert!(!says_nothing(&frame(Some("f"), None)));
+    }
 }

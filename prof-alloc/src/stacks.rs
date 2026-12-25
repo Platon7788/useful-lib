@@ -133,7 +133,8 @@ fn calibration_alloc() -> u64 {
 #[inline(never)]
 pub(crate) fn capture_here(depth: usize) -> CallstackId {
     let mut buf = [0u64; 64];
-    let depth = depth.min(prof_stack::MAX_FRAMES).min(buf.len());
+    // Предел `MAX_FRAMES` ставит сам захват.
+    let depth = depth.min(buf.len());
     // Пропустить эту функцию и `callstack` (оба не встраиваются): первый
     // кадр — вызвавший `callstack`.
     let n = prof_stack::capture(2, &mut buf[..depth]);

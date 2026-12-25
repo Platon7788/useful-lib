@@ -10,11 +10,14 @@
 
 #![cfg(all(windows, target_env = "msvc"))]
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
 use object::Object;
+use object::read::pe::{ExportTarget, ImageNtHeaders, ImageOptionalHeader as _, PeFile};
 use prof_symbols::{
     AddressKind, ErrorKind, InlineLabel, LabelStyle, Lookup, ModuleInfo, ModuleState, Precision,
     Priority, SymbolConfig, SymbolError, SymbolService, SymbolSource, Symbolizer,
@@ -31,6 +34,8 @@ fn marker_function(x: u64) -> u64 {
 /// Адреса возврата кадров стека вызывающего.
 type Trace = Vec<u64>;
 
+/// Обход стека. Своего кадра в нём может не быть: на x86 стек обходит
+/// dbghelp, в оптимизированной сборке — начиная с вызывающего.
 #[inline(never)]
 fn leaf_capture() -> Trace {
     let mut v = Vec::new();
@@ -38,6 +43,13 @@ fn leaf_capture() -> Trace {
         v.push(f.ip() as u64);
         true
     });
+    std::hint::black_box(v)
+}
+
+/// Вызывающий без встроенных функций.
+#[inline(never)]
+fn plain_caller() -> Trace {
+    let v = leaf_capture();
     std::hint::black_box(v)
 }
 
@@ -71,28 +83,48 @@ fn exe() -> PathBuf {
     std::env::current_exe().expect("путь теста")
 }
 
-/// Модуль теста: база — из кадра, начало которого — эта функция.
-#[inline(never)]
+/// Модуль теста: база — у кадра, чей образ содержит эту функцию.
 fn this_module() -> ModuleInfo {
     let me = this_module as *const () as u64;
-    let mut base = 0u64;
+    let size = size_of_image(&exe());
+    let mut found = None;
     backtrace::trace(|f| {
-        let ip = f.ip() as u64;
-        if ip > me && ip - me < 0x400 {
-            base = f.module_base_address().map_or(0, |b| b as u64);
-            return false;
-        }
-        true
+        found = f
+            .module_base_address()
+            .map(|b| b as u64)
+            .filter(|b| (*b..b + size).contains(&me));
+        found.is_none()
     });
-    assert_ne!(base, 0, "база модуля теста");
-    ModuleInfo::new(exe().display().to_string(), base, size_of_image(&exe()))
+    let base = found.expect("база модуля теста");
+    ModuleInfo::new(exe().display().to_string(), base, size)
 }
 
 fn size_of_image(path: &Path) -> u64 {
     let data = std::fs::read(path).unwrap();
-    let pe = object::read::pe::PeFile64::parse(&*data).expect("PE64");
-    use object::read::pe::ImageOptionalHeader as _;
-    u64::from(pe.nt_headers().optional_header.size_of_image())
+    let size = match object::File::parse(&*data).expect("PE") {
+        object::File::Pe32(pe) => pe.nt_headers().optional_header().size_of_image(),
+        object::File::Pe64(pe) => pe.nt_headers().optional_header().size_of_image(),
+        other => panic!("не PE: {:?}", other.format()),
+    };
+    u64::from(size)
+}
+
+/// Экспорт с именами: `(RVA, имя)` по RVA.
+fn named_exports<Pe: ImageNtHeaders>(pe: &PeFile<'_, Pe>) -> Vec<(u32, String)> {
+    let table = pe.export_table().unwrap().expect("экспорт");
+    let mut named: Vec<_> = table
+        .exports()
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match (e.name, e.target) {
+            (Some(n), ExportTarget::Address(rva)) => {
+                Some((rva, String::from_utf8_lossy(n).into_owned()))
+            }
+            _ => None,
+        })
+        .collect();
+    named.sort();
+    named
 }
 
 /// PDB теста (путь из CodeView; rustc пишет только имя файла —
@@ -148,6 +180,13 @@ fn ends_with_fn(name: &str, f: &str) -> bool {
 
 #[test]
 fn function_address_resolves_to_name_file_and_line() {
+    if common::ran_with_pdb(
+        "prof-symbols",
+        "resolve",
+        "function_address_resolves_to_name_file_and_line",
+    ) {
+        return;
+    }
     let m = this_module();
     let sym = Symbolizer::default();
     let addr = marker_function as *const () as u64;
@@ -178,6 +217,13 @@ fn function_address_resolves_to_name_file_and_line() {
 
 #[test]
 fn return_address_in_outer_resolves_with_inline_chain() {
+    if common::ran_with_pdb(
+        "prof-symbols",
+        "resolve",
+        "return_address_in_outer_resolves_with_inline_chain",
+    ) {
+        return;
+    }
     let m = this_module();
     let sym = Symbolizer::default();
     let trace = outer_caller();
@@ -211,15 +257,22 @@ fn return_address_in_outer_resolves_with_inline_chain() {
         s.ends_with(&format!("outer_caller (resolve.rs:{OUTER_CALL_LINE})")),
         "{s}"
     );
-    // Кадр leaf_capture: адрес возврата внутри backtrace — функция не наша,
-    // но символ есть (std/backtrace из того же PDB).
-    let ret = frame_in(&trace, leaf_capture as *const () as u64);
-    let f = sym.resolve_return(&m, ret).expect("символ leaf");
-    assert!(ends_with_fn(&f.function, "leaf_capture"), "{f:?}");
+    // Кадр без встроенных вызовов.
+    let ret = frame_in(&plain_caller(), plain_caller as *const () as u64);
+    let f = sym.resolve_return(&m, ret).expect("символ plain_caller");
+    assert!(ends_with_fn(&f.function, "plain_caller"), "{f:?}");
+    assert!(f.inlined.is_empty(), "{f:?}");
 }
 
 #[test]
 fn mismatched_guid_is_reported_and_not_used() {
+    if common::ran_with_pdb(
+        "prof-symbols",
+        "resolve",
+        "mismatched_guid_is_reported_and_not_used",
+    ) {
+        return;
+    }
     let dir = scratch("mismatch");
     let copy = copy_exe(&dir);
     let mut bytes = std::fs::read(&copy).unwrap();
@@ -264,6 +317,13 @@ fn module_size_mismatch_is_reported() {
 
 #[test]
 fn symbol_store_layout_is_searched_and_pdb_path_can_be_disabled() {
+    if common::ran_with_pdb(
+        "prof-symbols",
+        "resolve",
+        "symbol_store_layout_is_searched_and_pdb_path_can_be_disabled",
+    ) {
+        return;
+    }
     let (pdb, key) = codeview(&exe());
     let bin = scratch("store-bin");
     let copy = copy_exe(&bin);
@@ -302,15 +362,11 @@ fn system_dll_without_pdb_falls_back_to_exports() {
         .join("System32")
         .join("kernel32.dll");
     let data = std::fs::read(&dll).unwrap();
-    let pe = object::read::pe::PeFile64::parse(&*data).unwrap();
-    let table = pe.export_table().unwrap().expect("экспорт");
-    let mut named: Vec<(u32, String)> = Vec::new();
-    for e in table.exports().unwrap() {
-        if let (Some(n), object::read::pe::ExportTarget::Address(rva)) = (e.name, e.target) {
-            named.push((rva, String::from_utf8_lossy(n).into_owned()));
-        }
-    }
-    named.sort();
+    let named = match object::File::parse(&*data).unwrap() {
+        object::File::Pe32(pe) => named_exports(&pe),
+        object::File::Pe64(pe) => named_exports(&pe),
+        other => panic!("не PE: {:?}", other.format()),
+    };
     // Экспорт, за которым следующий — не ближе 2 байт.
     let (rva, name) = named
         .windows(2)
@@ -355,10 +411,20 @@ fn system_dll_without_pdb_falls_back_to_exports() {
 
 #[test]
 fn cache_and_parallel_requests_agree() {
+    if common::ran_with_pdb(
+        "prof-symbols",
+        "resolve",
+        "cache_and_parallel_requests_agree",
+    ) {
+        return;
+    }
     let m = this_module();
     let sym = Arc::new(Symbolizer::default());
     let trace = outer_caller();
-    let addrs: Vec<u64> = trace.iter().copied().filter(|a| m.contains(*a)).collect();
+    let mut addrs: Vec<u64> = trace.iter().copied().filter(|a| m.contains(*a)).collect();
+    // На x86 у встроенных кадров тот же адрес, а промах кэша — один.
+    addrs.sort_unstable();
+    addrs.dedup();
     assert!(addrs.len() >= 3);
     let reference: Vec<_> = addrs.iter().map(|&a| sym.resolve_return(&m, a)).collect();
     std::thread::scope(|s| {
@@ -389,6 +455,13 @@ fn cache_and_parallel_requests_agree() {
 
 #[test]
 fn service_resolves_in_background_and_signals_readiness() {
+    if common::ran_with_pdb(
+        "prof-symbols",
+        "resolve",
+        "service_resolves_in_background_and_signals_readiness",
+    ) {
+        return;
+    }
     let m = this_module();
     let sym = Arc::new(Symbolizer::default());
     let (tx, rx) = mpsc::channel();
@@ -477,6 +550,13 @@ fn identity(path: &Path) -> prof_core::ModuleIdentity {
 
 #[test]
 fn known_identity_is_checked_against_the_found_image() {
+    if common::ran_with_pdb(
+        "prof-symbols",
+        "resolve",
+        "known_identity_is_checked_against_the_found_image",
+    ) {
+        return;
+    }
     let off = marker_function as *const () as u64 - this_module().base;
     // Та же сборка — символы как обычно.
     let m = ModuleInfo::new(exe().display().to_string(), 0x1_4000_0000, 0)
@@ -501,6 +581,13 @@ fn known_identity_is_checked_against_the_found_image() {
 
 #[test]
 fn pdb_is_found_by_identity_without_the_image() {
+    if common::ran_with_pdb(
+        "prof-symbols",
+        "resolve",
+        "pdb_is_found_by_identity_without_the_image",
+    ) {
+        return;
+    }
     let (pdb, key) = codeview(&exe());
     let off = marker_function as *const () as u64 - this_module().base;
     // Запись с другой машины: образа по записанному пути нет, PDB — в
@@ -534,4 +621,24 @@ fn pdb_is_found_by_identity_without_the_image() {
         .resolve(&ModuleInfo::new(path, 0x1_4000_0000, 0), m.base + off)
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::ModuleNotFound);
+}
+
+#[test]
+fn release_run_is_recognized_by_its_directory() {
+    let of = |exe: &str| common::release_layout(std::path::Path::new(exe));
+    let dir = |d: &str| std::path::PathBuf::from(d);
+    let x86 = "i686-pc-windows-msvc";
+    assert_eq!(
+        of(r"D:\t\i686-pc-windows-msvc\release\deps\a.exe"),
+        Some((dir(r"D:\t"), Some(x86.into())))
+    );
+    assert_eq!(
+        of(r"D:\release\t\release\deps\a.exe"),
+        Some((dir(r"D:\release\t"), None))
+    );
+    assert_eq!(
+        of(r"D:\t\i686-pc-windows-msvc\release\build\p\0\out\a.exe"),
+        Some((dir(r"D:\t"), Some(x86.into())))
+    );
+    assert_eq!(of(r"D:\release\t\release-pdb\deps\a.exe"), None);
 }

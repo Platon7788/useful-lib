@@ -28,7 +28,7 @@ mod imp {
     /// старая ОС). Без выделений и без `std::thread::current` — для пути
     /// хука аллокатора (`prof_core::mem::set_thread_name_source`).
     pub(crate) fn thread_name(out: &mut [u8]) -> usize {
-        // `UNICODE_STRING` (16 байт) и символы за ним — до 255 символов.
+        // `UNICODE_STRING` и символы за ним — до 255 символов.
         let mut buf = [0u64; 66];
         let mut ret = 0u32;
         // SAFETY: `buf` — записываемый буфер своей длины (выровнен на 8,
@@ -47,16 +47,19 @@ mod imp {
         if status < 0 {
             return 0;
         }
-        // Первые 16 байт — `Length u16, MaximumLength u16, pad, Buffer`;
-        // символы ОС кладёт в этот же буфер (`Buffer` указывает внутрь
-        // него — проверяется; иначе имени нет).
+        // `Length u16, MaximumLength u16`, затем `Buffer` по своему
+        // выравниванию: смещение 8 (заголовок 16 байт) на 64-битной цели,
+        // 4 (8 байт) — на 32-битной. Символы ОС кладёт в этот же буфер
+        // (`Buffer` указывает внутрь него — проверяется; иначе имени нет).
+        const POINTER: usize = size_of::<usize>();
         let len_bytes = usize::from(buf[0] as u16);
-        let start = buf.as_ptr() as u64;
-        let Some(off) = buf[1].checked_sub(start) else {
+        let start = buf.as_ptr() as usize;
+        let buffer = (buf[POINTER / 8] >> ((POINTER % 8) * 8)) as usize;
+        let Some(off) = buffer.checked_sub(start) else {
             return 0;
         };
-        let (off, total) = (off as usize, buf.len() * 8);
-        if off < 16 || off % 2 != 0 || off.saturating_add(len_bytes) > total {
+        let total = buf.len() * 8;
+        if off < 2 * POINTER || off % 2 != 0 || off.saturating_add(len_bytes) > total {
             return 0;
         }
         let unit = |i: usize| {

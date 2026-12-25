@@ -1,7 +1,8 @@
 //! Приёмка фазы 6 (SPEC §12): синтетическая утечка найдена с правильным
 //! стеком — адреса стека указывают в функцию утечки (граница функции по
 //! таблицам раскрутки и «модуль + смещение»), приписка к зоне, пулы,
-//! перевыделение со стеком, отчёт и правило `alloc.leak`.
+//! перевыделение со стеком, отчёт и правило `alloc.leak`. На цели без
+//! стеков (x86) — та же полнота учёта, и стека нет нигде.
 //!
 //! Свой процесс: глобальный аллокатор и установленный профайлер — одни на
 //! процесс; тесты файла идут по одному.
@@ -59,7 +60,8 @@ fn drain(col: &mut Collector) {
 /// стек этой функции (первый кадр — адрес внутри неё).
 #[inline(never)]
 fn leak_here(n: usize) -> prof_core::mem::CallstackId {
-    for _ in 0..n {
+    // Число итераций скрыто: развёрнутый цикл — разные места вызова.
+    for _ in 0..std::hint::black_box(n) {
         let block = Box::new([7u8; 4096]);
         std::hint::black_box(Box::leak(block));
     }
@@ -82,9 +84,14 @@ fn grow_here() -> prof_core::mem::CallstackId {
 #[test]
 fn synthetic_leak_is_found_with_a_stack_pointing_into_the_leaking_function() {
     let _s = serial();
-    assert!(
-        prof_alloc::callstacks_supported(),
-        "Windows x86-64: стеки есть"
+    let stacks = prof_alloc::callstacks_supported();
+    assert_eq!(
+        stacks,
+        cfg!(all(
+            windows,
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )),
+        "стеки — на Windows x86-64 и AArch64"
     );
     let p = profiler();
     let mut col = collector();
@@ -96,21 +103,28 @@ fn synthetic_leak_is_found_with_a_stack_pointing_into_the_leaking_function() {
     drain(&mut col);
     let c = col.capture();
     let m = c.mem();
-    let marker = m.callstack(here.raw()).expect("стек-маркер функции утечки")[0];
-    let leak_fn = prof_alloc::function_start(marker).expect("функция по таблицам раскрутки");
-
     let r = memory_report(c, &MemoryQuery::new(TimeRange::all()));
     let group = r
         .leaks
         .iter()
         .find(|g| g.count == 25 && g.bytes == 25 * 4096)
         .unwrap_or_else(|| panic!("группа утечки: {:#?}", &r.leaks[..r.leaks.len().min(8)]));
-    assert_ne!(group.stack, 0, "у утечки есть стек");
     assert_eq!(
         c.location(group.callsite).map(|l| l.name.to_string()),
         Some("leak.zone".into()),
         "приписка к открытой зоне"
     );
+    if !stacks {
+        assert_eq!((group.stack, here.raw()), (0, 0), "стеков нет");
+        assert_eq!(
+            prof_alloc::function_start(leak_here as *const () as u64),
+            None
+        );
+        return;
+    }
+    assert_ne!(group.stack, 0, "у утечки есть стек");
+    let marker = m.callstack(here.raw()).expect("стек-маркер функции утечки")[0];
+    let leak_fn = prof_alloc::function_start(marker).expect("функция по таблицам раскрутки");
     let frames = m.callstack(group.stack).unwrap();
     // Первый кадр стека — функция утечки (машинерия аллокатора —
     // `__rust_alloc`, `GlobalAlloc`, хук — пропущена калибровкой) или
@@ -154,6 +168,24 @@ fn reallocation_carries_the_growing_function_stack() {
     drain(&mut col);
     let c = col.capture();
     let m = c.mem();
+    if !prof_alloc::callstacks_supported() {
+        // Стеков нет — рост вектора виден по его последнему блоку: от 4 до
+        // 16 384 элементов, каждое перевыделение — вдвое.
+        let sizes: Vec<_> = m
+            .events()
+            .iter()
+            .filter(|e| e.kind == prof_core::MemEventKind::ReallocAlloc)
+            .map(|e| {
+                assert_eq!(e.stack, 0, "стеков нет");
+                e.size
+            })
+            .collect();
+        for elements in (3..=14).map(|k| 1u64 << k) {
+            assert!(sizes.contains(&(elements * 8)), "{elements}: {sizes:?}");
+        }
+        assert_eq!(here.raw(), 0);
+        return;
+    }
     let marker = m.callstack(here.raw()).expect("стек-маркер")[0];
     let grow_fn = prof_alloc::function_start(marker).unwrap();
     let reallocs: Vec<_> = m
@@ -231,14 +263,15 @@ fn leak_rule_reports_growth_with_the_stack() {
         .find(|i| i.key().subject == "growth")
         .unwrap_or_else(|| panic!("alloc.leak[growth]: {:#?}", report.insights));
     assert_eq!(growth.severity, prof_core::insights::Severity::Error);
-    let stack = growth
-        .evidence
-        .iter()
-        .find_map(|e| match e {
-            prof_core::insights::Evidence::Callstack { id, .. } => Some(*id),
-            _ => None,
-        })
-        .expect("доказательство — стек");
+    let stack = growth.evidence.iter().find_map(|e| match e {
+        prof_core::insights::Evidence::Callstack { id, .. } => Some(*id),
+        _ => None,
+    });
+    if !prof_alloc::callstacks_supported() {
+        assert!(stack.is_none(), "стека нет: {:?}", growth.evidence);
+        return;
+    }
+    let stack = stack.expect("доказательство — стек");
     let leak_fn = {
         let here = leak_here(0);
         drain(&mut col);

@@ -221,6 +221,16 @@ pub fn preload_capture(capture: &Capture, symbolizer: &Symbolizer, threads: usiz
         .filter(|(_, u)| **u)
         .map(|(x, _)| ModuleInfo::from(x))
         .collect();
+    preload_modules(&list, symbolizer, threads);
+    list.len()
+}
+
+fn preload_modules(list: &[ModuleInfo], symbolizer: &Symbolizer, threads: usize) {
+    // Порядок `Symbolizer::modules` — по первому обращению: без этого его
+    // решала бы гонка потоков.
+    for module in list {
+        symbolizer.register(module);
+    }
     let threads = threads.clamp(1, list.len().max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
@@ -234,5 +244,23 @@ pub fn preload_capture(capture: &Capture, symbolizer: &Symbolizer, threads: usiz
             });
         }
     });
-    list.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preloaded_modules_keep_the_order_of_the_capture() {
+        let list: Vec<ModuleInfo> = (0..16u64)
+            .map(|i| ModuleInfo::new(format!("нет-{i}.exe"), 0x1_0000 * (i + 1), 0x1000))
+            .collect();
+        for _ in 0..200 {
+            let sym = Symbolizer::default();
+            preload_modules(&list, &sym, 8);
+            let got: Vec<u64> = sym.modules().iter().map(|m| m.module.base).collect();
+            let want: Vec<u64> = list.iter().map(|m| m.base).collect();
+            assert_eq!(got, want);
+        }
+    }
 }

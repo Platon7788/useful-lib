@@ -351,6 +351,11 @@ impl Symbolizer {
         self.slot(module).id.load(Relaxed)
     }
 
+    /// Занять модулю место в [`Symbolizer::modules`] без загрузки.
+    pub(crate) fn register(&self, module: &ModuleInfo) {
+        self.slot(module);
+    }
+
     fn slot(&self, module: &ModuleInfo) -> Arc<Slot> {
         let key = ModuleKey::of(module);
         let found = self

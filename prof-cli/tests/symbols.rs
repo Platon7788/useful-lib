@@ -5,6 +5,9 @@
 
 #![cfg(all(windows, target_env = "msvc"))]
 
+#[path = "../../prof-symbols/tests/common/mod.rs"]
+mod common;
+
 use std::alloc::System;
 use std::path::PathBuf;
 use std::process::Command;
@@ -24,7 +27,9 @@ static ALLOC: ProfAlloc<System> = ProfAlloc::new(
 
 #[inline(never)]
 fn leak_for_cli(n: usize) {
-    for _ in 0..n {
+    // Число итераций скрыто: развёрнутый цикл — разные места вызова, и
+    // утечка распадается на группы по одному блоку.
+    for _ in 0..std::hint::black_box(n) {
         std::hint::black_box(Box::leak(Box::new([3u8; 8192])));
     }
 }
@@ -70,6 +75,13 @@ fn prof(args: &[&str]) -> String {
 
 #[test]
 fn leak_stack_is_symbolized_in_info_and_stats() {
+    if common::ran_with_pdb(
+        "prof-cli",
+        "symbols",
+        "leak_stack_is_symbolized_in_info_and_stats",
+    ) {
+        return;
+    }
     let file = capture_file();
     let file = file.to_str().unwrap();
 
@@ -81,6 +93,22 @@ fn leak_stack_is_symbolized_in_info_and_stats() {
     assert!(!plain.contains("\nsymbols "));
 
     let info = prof(&["info", file, "--symbols"]);
+    if !prof_alloc::callstacks_supported() {
+        // Цель без стеков (x86): утечка видна целиком, символов нет.
+        let row = info
+            .lines()
+            .find(|l| l.contains("cli.leak") && l.contains("96.0 KiB"))
+            .unwrap_or_else(|| panic!("строки утечки нет:\n{info}"));
+        assert!(row.contains("12") && !row.contains(" ← "), "{row}");
+        assert!(!info.contains("leak_for_cli"), "{info}");
+        let v: Value = serde_json::from_str(&prof(&["info", file, "--json", "--symbols"])).unwrap();
+        let leaks = v["memory"]["leaks"].as_array().unwrap();
+        let leak = leaks.iter().find(|g| g["blocks"] == 12);
+        let leak = leak.expect("группа утечки");
+        let frames = leak["symbolized"].as_array().map_or(0, Vec::len);
+        assert_eq!(frames, 0, "{leak}");
+        return;
+    }
     let row = info
         .lines()
         .find(|l| l.contains("cli.leak") && l.contains(" ← "))

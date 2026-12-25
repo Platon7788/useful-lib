@@ -99,8 +99,9 @@ fn eight_pool_threads_with_stacks_lose_nothing_by_default() {
         .map(|(_, m)| m)
         .expect("выделения внутри зоны");
     assert!(work.allocs >= (THREADS * ALLOCS) as u64, "{work:?}");
-    assert!(
+    assert_eq!(
         c.mem().events().iter().any(|e| e.stack != 0),
-        "выделения со стеками"
+        prof_alloc::callstacks_supported(),
+        "выделения со стеками — где они поддержаны"
     );
 }
