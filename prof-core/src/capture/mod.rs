@@ -368,6 +368,12 @@ pub struct Capture {
     app_info: Arc<Vec<String>>,
     clock_calib: Arc<Vec<(u64, u64)>>,
     gaps: Arc<Vec<GapEvent>>,
+    /// Сколько первых `gaps` стоят по порядку; остальные приняты только что
+    /// ([`Capture::sort_gaps`]).
+    gaps_sorted: usize,
+    /// Переставлено потерь (тест линейности).
+    #[cfg(test)]
+    gap_moves: usize,
     control: control::ControlState,
     locks: locks::Locks,
     mem: memory::MemTrack,
@@ -456,6 +462,9 @@ impl Capture {
             app_info: Arc::default(),
             clock_calib: Arc::default(),
             gaps: Arc::default(),
+            gaps_sorted: 0,
+            #[cfg(test)]
+            gap_moves: 0,
             control: control::ControlState::default(),
             locks: locks::Locks::default(),
             mem: memory::MemTrack::default(),
@@ -933,6 +942,7 @@ impl Capture {
         for block in &snapshot.blocks[start..end] {
             self.ingest_block_inner(&block.bytes);
         }
+        self.sort_gaps();
         // Память — партией: события всех потоков порции по времени; конец
         // целого слива — граница целых сливов.
         let whole = end == snapshot.blocks.len() && snapshot.whole_flush;
@@ -995,6 +1005,30 @@ impl Capture {
             self.generation += 1;
         }
         changed
+    }
+
+    /// Поставить принятые потери на место — по времени возобновления, равные
+    /// в порядке приёма. Один раз на порцию: блоки идут поток за потоком, и
+    /// вставка каждой сдвигала бы все потери следующих потоков (квадрат).
+    fn sort_gaps(&mut self) {
+        let Some(new) = self.gaps.get(self.gaps_sorted..) else {
+            return;
+        };
+        let Some(first) = new.iter().map(|g| g.to_ns).min() else {
+            return;
+        };
+        let sorted = self.gaps_sorted;
+        self.gaps_sorted = self.gaps.len();
+        let at = self.gaps[..sorted].partition_point(|g| g.to_ns <= first);
+        if self.gaps[at..].is_sorted_by_key(|g| g.to_ns) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.gap_moves += self.gaps.len() - at;
+        }
+        // Сортировка устойчивая и сливает готовые отрезки.
+        Arc::make_mut(&mut self.gaps)[at..].sort_by_key(|g| g.to_ns);
     }
 
     /// Системный блок на паузе: всё, кроме событий во времени (они
@@ -1157,6 +1191,7 @@ impl Capture {
     }
 
     /// Принимать файл, пока callback после каждого блока возвращает true.
+    /// [`Capture::gaps`] до конца приёма — в порядке блоков, не времени.
     /// Bulk-учёт всегда завершается, даже при остановке или битом хвосте.
     /// `false` — остановка потребителем; частичная модель остаётся в self.
     ///
@@ -1198,6 +1233,7 @@ impl Capture {
                 keep_going(self)
             }
         });
+        self.sort_gaps();
         self.locks.end_bulk();
         self.flush_mem(true);
         self.mem.set_bulk(false);
@@ -1237,6 +1273,7 @@ impl Capture {
     pub fn ingest_block(&mut self, block: &[u8]) {
         self.locks.begin_part();
         self.ingest_block_inner(block);
+        self.sort_gaps();
         self.flush_mem(false);
         self.locks
             .end_part(self.lock_frontier(), locks::AfterPart::Unknown);
@@ -1749,8 +1786,8 @@ impl Capture {
                     to_ns: t,
                     events,
                 };
-                let at = self.gaps.partition_point(|g| g.to_ns <= t);
-                Arc::make_mut(&mut self.gaps).insert(at, gap);
+                // По порядку — в конце приёма ([`Capture::sort_gaps`]).
+                Arc::make_mut(&mut self.gaps).push(gap);
                 // «Отпущена» могла потеряться: открытые удержания потока —
                 // до начала потери (пришедшее потом «отпущена» продлит).
                 self.locks.on_loss(gap.thread_id, gap.from_ns);
@@ -2247,6 +2284,7 @@ impl Capture {
         let k = self.gaps.partition_point(|g| g.to_ns < cut_ns);
         if k > 0 {
             Arc::make_mut(&mut self.gaps).drain(..k);
+            self.gaps_sorted = self.gaps.len();
         }
         self.control.retain_since(cut_ns);
         self.locks.retain_since(cut_ns);
@@ -2661,6 +2699,78 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Потери многих потоков одним сливом: блоки идут поток за потоком, а
+    /// времена перемежаются. Порядок — как при вставке по одной, а
+    /// переставляются они один раз, а не на каждую.
+    #[test]
+    fn many_gaps_are_ordered_in_one_pass() {
+        let gap = |thread: u32, seq: u64, times: &[u64]| {
+            let mut w = crate::format::BlockWriter::new();
+            w.begin(Vec::new(), thread, seq, 0);
+            for &t in times {
+                w.gap(thread, t - 1, t, 1, 0);
+            }
+            w.finish()
+        };
+        let (threads, rounds) = (50u32, 40u64);
+        let mut blocks = Vec::new();
+        for th in 1..=threads {
+            // Соседние потоки теряют в один момент: важен порядок приёма.
+            let times: Vec<_> = (0..rounds)
+                .map(|k| 100 + k * 100 + u64::from(th / 2))
+                .collect();
+            blocks.push((th, gap(th, 0, &times)));
+        }
+        let late = [(3, gap(3, 1, &[9_000])), (2, gap(2, 1, &[8_000]))];
+        let mut want: Vec<(u64, u32)> = Vec::new();
+        for (th, bytes) in blocks.iter().chain(&late) {
+            for r in crate::format::BlockReader::new(bytes).unwrap() {
+                if let Record::Gap { to_tick, .. } = r.unwrap() {
+                    let at = want.partition_point(|w| w.0 <= to_tick);
+                    want.insert(at, (to_tick, *th));
+                }
+            }
+        }
+        let mut snapshots = [Snapshot::new(), Snapshot::new()];
+        for (s, blocks) in snapshots.iter_mut().zip([&blocks[..], &late[..]]) {
+            s.info = Arc::new(StreamInfo::default());
+            s.blocks = blocks
+                .iter()
+                .map(|(th, bytes)| crate::WireBlock {
+                    stream_id: *th,
+                    bytes: bytes.clone(),
+                    ..crate::WireBlock::default()
+                })
+                .collect();
+        }
+        let mut c = Capture::new();
+        for s in &snapshots {
+            c.ingest(s);
+        }
+        let got =
+            |c: &Capture| -> Vec<_> { c.gaps().iter().map(|g| (g.to_ns, g.thread_id)).collect() };
+        assert_eq!(got(&c), want);
+        assert!(
+            c.gap_moves <= 2 * want.len(),
+            "переставлено {}",
+            c.gap_moves
+        );
+        // По блоку — то же, и срез истории видит их по порядку.
+        let mut one = Capture::new();
+        one.set_info(&snapshots[0].info);
+        for (_, bytes) in blocks.iter().chain(&late) {
+            one.ingest_block(bytes);
+        }
+        assert_eq!(got(&one), want);
+        one.retain_since(2_000);
+        let kept: Vec<_> = want.iter().copied().filter(|w| w.0 >= 2_000).collect();
+        assert_eq!(got(&one), kept);
+        c.retain_since(2_000);
+        assert_eq!(got(&c), kept);
+        c.ingest_block(&gap(4, 1, &[8_500]));
+        assert!(c.gaps().is_sorted_by_key(|g| g.to_ns));
+    }
 
     #[test]
     fn retention_bounds_zone_extras() {
