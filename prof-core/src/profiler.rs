@@ -1950,7 +1950,9 @@ impl Profiler {
     }
 
     /// Программная аннотация интервала `[from_ticks, to_ticks]` (тики —
-    /// [`Profiler::now_ticks`]) с цветом и текстом.
+    /// [`Profiler::now_ticks`]) с цветом и текстом. Интервал может быть и в
+    /// прошлом, и в будущем: он входит в диапазон истории, но время
+    /// остальных событий не меняет.
     pub fn annotate(&self, from_ticks: u64, to_ticks: u64, color: Option<u32>, text: impl Display) {
         if !self.is_enabled() {
             return;

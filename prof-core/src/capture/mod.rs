@@ -374,8 +374,16 @@ pub struct Capture {
     totals: Vec<CowCell<Acc>>,
     tree: HistoryTree,
     integrity: Integrity,
+    /// Начало хранимых событий.
     start_ns: u64,
+    /// Конец последнего события.
     end_ns: u64,
+    /// Начало самой ранней аннотации программы (`u64::MAX` — нет): входит
+    /// в видимый диапазон ([`Capture::start_ns`]), но не в возраст истории.
+    annotations_start_ns: u64,
+    /// Конец последней аннотации программы: входит в видимый диапазон
+    /// ([`Capture::end_ns`]), но не в возраст истории и рубежи приёма.
+    annotations_end_ns: u64,
     zone_count: usize,
     generation: u64,
     max_depth: usize,
@@ -456,6 +464,8 @@ impl Capture {
             integrity: Integrity::default(),
             start_ns: 0,
             end_ns: 0,
+            annotations_start_ns: u64::MAX,
+            annotations_end_ns: 0,
             zone_count: 0,
             generation: 0,
             max_depth: 0,
@@ -781,25 +791,38 @@ impl Capture {
         self.locks.thread_waits(thread_id)
     }
 
-    /// Самый ранний хранимый момент.
+    /// Самый ранний хранимый момент — событий и аннотаций программы.
     #[inline]
     #[must_use]
     pub fn start_ns(&self) -> u64 {
-        self.start_ns
+        match self.annotations_start_ns {
+            u64::MAX => self.start_ns,
+            annotated if self.has_time => self.start_ns.min(annotated),
+            annotated => annotated,
+        }
     }
 
-    /// Самый поздний известный момент.
+    /// Конец последнего события — «сейчас» для открытого (зоны,
+    /// удержания, ожидания тянутся до него). [`Capture::end_ns`] для этого
+    /// не годится: аннотация программы может кончаться в будущем.
+    #[inline]
+    #[must_use]
+    pub fn last_event_ns(&self) -> u64 {
+        self.end_ns
+    }
+
+    /// Самый поздний известный момент — событий и аннотаций программы.
     #[inline]
     #[must_use]
     pub fn end_ns(&self) -> u64 {
-        self.end_ns
+        self.end_ns.max(self.annotations_end_ns)
     }
 
     /// Хранимая история целиком.
     #[inline]
     #[must_use]
     pub fn time_range(&self) -> TimeRange {
-        TimeRange::new(self.start_ns, self.end_ns)
+        TimeRange::new(self.start_ns(), self.end_ns())
     }
 
     /// Зон сейчас.
@@ -1609,9 +1632,15 @@ impl Capture {
                 color,
                 text,
             } => {
-                let start = self.stamp_opt(lane, info.ticks_to_ns(tick));
+                // Интервал задал вызвавший — это не момент записи: он может
+                // быть в прошлом и в будущем. Время дорожки, рубежи приёма
+                // и возраст истории не двигает, а видимый диапазон — да.
+                let start = info.ticks_to_ns(tick);
                 let end = info.ticks_to_ns(end_tick).max(start);
-                self.note_time(end);
+                if !self.has_time || end >= self.start_ns {
+                    self.annotations_start_ns = self.annotations_start_ns.min(start);
+                }
+                self.annotations_end_ns = self.annotations_end_ns.max(end);
                 self.add_annotation(Annotation {
                     start_ns: start,
                     end_ns: end,
@@ -2221,7 +2250,10 @@ impl Capture {
                 Arc::make_mut(&mut self.clock_calib).drain(..k - 1);
             }
         }
-        self.start_ns = cut_ns.min(self.end_ns);
+        self.start_ns = cut_ns.min(self.end_ns());
+        if self.annotations_start_ns != u64::MAX {
+            self.annotations_start_ns = self.annotations_start_ns.max(self.start_ns);
+        }
         self.generation += 1;
     }
 

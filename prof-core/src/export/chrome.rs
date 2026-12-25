@@ -40,7 +40,7 @@ fn micros(out: &mut Vec<u8>, ns: u64) {
 /// Ошибка записи `w`.
 pub fn write_chrome_trace(capture: &Capture, w: &mut impl Write) -> io::Result<()> {
     let pid = capture.info().map_or(1, |i| i.pid.max(1));
-    let now = capture.end_ns();
+    let now = capture.last_event_ns();
     let mut out: Vec<u8> = Vec::with_capacity(1 << 16);
     out.extend_from_slice(b"{\"displayTimeUnit\":\"ns\",\"traceEvents\":[\n");
     let mut first = true;

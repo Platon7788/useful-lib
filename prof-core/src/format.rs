@@ -1258,7 +1258,17 @@ impl StreamInfo {
             if self.ns_per_tick == 1.0 || self.ns_per_tick.is_nan() || self.ns_per_tick <= 0.0 {
                 ns
             } else {
-                (ns as f64 / self.ns_per_tick).round() as u64
+                // Наименьший тик не раньше `ns`: обратное к отбрасыванию
+                // дроби в `span_to_ns` (округление сдвигало сохранённое
+                // время на 1 нс). Соседи — на погрешность `f64`.
+                let tick = (ns as f64 / self.ns_per_tick).ceil() as u64;
+                if tick > 0 && self.span_to_ns(tick - 1) >= ns {
+                    tick - 1
+                } else if self.span_to_ns(tick) < ns {
+                    tick.saturating_add(1)
+                } else {
+                    tick
+                }
             };
         self.epoch_ticks.saturating_add(delta)
     }
@@ -4325,6 +4335,48 @@ mod tests {
         }
         for v in [0i64, -1, 1, i64::MIN, i64::MAX, -300] {
             assert_eq!(unzigzag(zigzag(v)), v);
+        }
+    }
+
+    #[test]
+    fn time_in_ns_survives_the_trip_through_ticks() {
+        // Точность `f64`: до 2^53 тиков и нс (24 дня при 4,3 ГГц).
+        const EXACT: u64 = 1 << 53;
+        // Герцы: QPC 10 МГц, TSC, 1 ГГц ровно и почти, Apple, 32 кГц.
+        for hz in [
+            32_768.0,
+            10_000_000.0,
+            24_000_000.0,
+            999_990_000.0,
+            1e9,
+            1_000_010_000.0,
+            2_995_200_000.0,
+            3_579_545_454.0,
+            4_291_866_000.0,
+            6_000_000_123.0,
+        ] {
+            for epoch_ticks in [0, 77, 1 << 60] {
+                let info = StreamInfo {
+                    ns_per_tick: 1e9 / hz,
+                    epoch_ticks,
+                    ..StreamInfo::default()
+                };
+                let last = EXACT.min((EXACT as f64 / info.ns_per_tick) as u64);
+                let ticks = (0..5_000)
+                    .chain(last / 2 - 5_000..last / 2 + 5_000)
+                    .chain(last - 5_000..=last)
+                    .chain((0..last).step_by(usize::try_from(last / 9_973).unwrap_or(usize::MAX)));
+                for k in ticks {
+                    let ns = info.ticks_to_ns(epoch_ticks + k);
+                    let back = info.ns_to_ticks(ns);
+                    assert_eq!(info.ticks_to_ns(back), ns, "{hz} Гц: тик {k}");
+                    assert!(back <= epoch_ticks + k, "наименьший тик этого момента");
+                }
+                // Дальше — без паники и не раньше последнего точного.
+                for ns in [EXACT * 3, u64::MAX / 2, u64::MAX] {
+                    assert!(info.ns_to_ticks(ns) >= info.ns_to_ticks(EXACT));
+                }
+            }
         }
     }
 

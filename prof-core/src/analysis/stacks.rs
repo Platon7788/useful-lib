@@ -118,7 +118,7 @@ impl Acc {
 #[must_use]
 pub fn zone_stacks(capture: &Capture, callsite: LocationId, range: TimeRange) -> HotStacks {
     let mut acc = Acc::default();
-    let now = capture.end_ns();
+    let now = capture.last_event_ns();
     for lane in capture.lanes() {
         for depth in 0..lane.depth_count() {
             let zones = lane.zones_in(depth, range);
@@ -161,7 +161,7 @@ pub fn message_stacks(
 #[must_use]
 pub fn lock_wait_stacks(capture: &Capture, lock: Option<LockKey>, range: TimeRange) -> HotStacks {
     let mut acc = Acc::default();
-    let now = capture.end_ns();
+    let now = capture.last_event_ns();
     for track in capture.locks() {
         if lock.is_some_and(|k| k != track.key()) {
             continue;

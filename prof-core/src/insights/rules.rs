@@ -995,7 +995,7 @@ impl Rule for LockRule {
         } else {
             std::collections::HashMap::new()
         };
-        let now = capture.end_ns();
+        let now = capture.last_event_ns();
         for s in report {
             let name = name_of(capture, s.key.lock);
             let budget = ctx.budgets.lock.get(&name);
@@ -1490,7 +1490,7 @@ impl AllocRule {
                 }
                 insight = insight.with(Evidence::range(TimeRange::new(
                     top.oldest_ns,
-                    capture.end_ns(),
+                    capture.last_event_ns(),
                 )));
             }
             out.push(insight);

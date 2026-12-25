@@ -481,8 +481,10 @@ fn waits_of_one_tick_do_not_share_a_holder_slot() {
         .push(block(2, 0, &[(100, 1, O), (170, 1, E::Release)]));
     let mut c = Capture::new();
     c.ingest(&s);
-    let got: Vec<_> = waits(&c).iter().map(|w| (w.1.2, w.1.3)).collect();
-    assert_eq!(got, [(100, Some(2)), (170, Some(2))]);
+    for c in [&c, &reloaded(&c)] {
+        let got: Vec<_> = waits(c).iter().map(|w| (w.1.2, w.1.3)).collect();
+        assert_eq!(got, [(100, Some(2)), (170, Some(2))]);
+    }
 }
 
 /// Срез истории посреди слива: держатель идущего ожидания уже принят.

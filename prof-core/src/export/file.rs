@@ -7,14 +7,16 @@
 //! (крах записи: до последнего целого кадра); [`file_index`] отдаёт
 //! индекс из футера или восстанавливает его сканированием.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::capture::{Capture, Lane, MemEvent, MemEventKind, SeriesKind, Zone, mem_flags};
+use crate::capture::{
+    Capture, Lane, LockWaitSpan, MemEvent, MemEventKind, SeriesKind, Zone, mem_flags,
+};
 use crate::control::{CallsiteState, ControlRecord, StateReason};
 use crate::format::{
     AllocRecord, BlockMeta, BlockWriter, FOOTER_COMPRESSED, FileIndex, FormatError, FrameEvent,
@@ -600,40 +602,8 @@ pub fn save_capture_with(
             events.entry(thread).or_default().push((t, Ev::Plot(s, i)));
         }
     }
-    // Блокировки: ожидание (с местом) — раньше захвата того же момента.
-    for track in capture.locks() {
-        let key = track.key();
-        let lock = |op| Ev::Lock(op, key.lock, key.instance);
-        // Идущие ожидания — «ждёт» без «захвачена»: перечитанная история
-        // покажет их идущими.
-        for wspan in track.waits().iter().chain(track.ongoing_waits()) {
-            let list = events.entry(wspan.thread_id).or_default();
-            list.push((
-                wspan.start_ns,
-                Ev::LockWait(key.lock, key.instance, wspan.callstack.raw()),
-            ));
-            if let Some(site) = wspan.site {
-                list.push((wspan.start_ns, lock(LockOp::Mark { site })));
-            }
-        }
-        // «Отпущена» без захвата: по ней загрузка, как и живой приём, не
-        // станет угадывать держателя.
-        if let Some(h) = track.hidden() {
-            let list = events.entry(h.thread_id).or_default();
-            list.push((h.end_ns, lock(LockOp::Release)));
-        }
-        for h in track.holds() {
-            let list = events.entry(h.thread_id).or_default();
-            list.push((h.start_ns, lock(LockOp::Obtain { shared: h.shared })));
-            if h.end_ns != crate::capture::OPEN {
-                let release = if h.lost_end {
-                    Ev::LockLost(key.lock, key.instance)
-                } else {
-                    lock(LockOp::Release)
-                };
-                list.push((h.end_ns, release));
-            }
-        }
+    for (thread, list) in lock_events(capture) {
+        events.entry(thread).or_default().extend(list);
     }
     // События памяти — в потоке своего потока ОС. Прежний блок
     // перевыделения пишется вместе с новым (`MemRealloc`); освобождения,
@@ -742,6 +712,87 @@ pub fn save_capture_with(
         return Err(err);
     }
     Ok(())
+}
+
+/// Записи блокировок по потокам, по времени. Записей одного момента может
+/// быть несколько (шаг часов, передача без паузы), и порядок решает, что
+/// прочтёт загрузка. Внутри момента поток сначала получает то, чего ждал
+/// раньше, потом отпускает взятое раньше, потом идут захваты без ожидания
+/// (с нулевым ожиданием перед своим захватом и нулевым удержанием —
+/// вместе с «отпущена»), последним — начало долгого ожидания.
+fn lock_events(capture: &Capture) -> HashMap<u32, Vec<(u64, Ev)>> {
+    const AWAITED: u8 = 0;
+    const RELEASED: u8 = 1;
+    const TAKEN: u8 = 2;
+    const WAITING: u8 = 3;
+    let mut out: HashMap<u32, Vec<(u64, u8, Ev)>> = HashMap::new();
+    for track in capture.locks() {
+        let key = track.key();
+        let lock = |op| Ev::Lock(op, key.lock, key.instance);
+        // «Ждёт» и место захвата ожидания.
+        let wait_records = |w: &LockWaitSpan, rank: u8| {
+            let wait = Ev::LockWait(key.lock, key.instance, w.callstack.raw());
+            let mark = w.site.map(|site| lock(LockOp::Mark { site }));
+            let start = w.start_ns;
+            std::iter::once(wait)
+                .chain(mark)
+                .map(move |ev| (start, rank, ev))
+        };
+        // Нулевые ожидания — перед своим захватом того же момента (без него
+        // не пишутся: «ждёт» без «захвачена» прочлось бы как идущее).
+        let mut instant: HashMap<(u32, u64), VecDeque<&LockWaitSpan>> = HashMap::new();
+        // Идущие ожидания — «ждёт» без «захвачена»: перечитанная история
+        // покажет их идущими.
+        for w in track.waits().iter().chain(track.ongoing_waits()) {
+            if w.start_ns == w.end_ns {
+                instant
+                    .entry((w.thread_id, w.start_ns))
+                    .or_default()
+                    .push_back(w);
+            } else {
+                out.entry(w.thread_id)
+                    .or_default()
+                    .extend(wait_records(w, WAITING));
+            }
+        }
+        // «Отпущена» без захвата: по ней загрузка, как и живой приём, не
+        // станет угадывать держателя.
+        if let Some(h) = track.hidden() {
+            let list = out.entry(h.thread_id).or_default();
+            list.push((h.end_ns, RELEASED, lock(LockOp::Release)));
+        }
+        for h in track.holds() {
+            let list = out.entry(h.thread_id).or_default();
+            let taken = if h.waited_ns > 0 { AWAITED } else { TAKEN };
+            if taken == TAKEN
+                && let Some(waits) = instant.get_mut(&(h.thread_id, h.start_ns))
+                && let Some(w) = waits.pop_front()
+            {
+                list.extend(wait_records(w, TAKEN));
+            }
+            list.push((h.start_ns, taken, lock(LockOp::Obtain { shared: h.shared })));
+            if h.end_ns != crate::capture::OPEN {
+                let release = if h.lost_end {
+                    Ev::LockLost(key.lock, key.instance)
+                } else {
+                    lock(LockOp::Release)
+                };
+                let rank = if h.end_ns == h.start_ns {
+                    taken
+                } else {
+                    RELEASED
+                };
+                list.push((h.end_ns, rank, release));
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(thread, mut list)| {
+            list.sort_by_key(|e| (e.0, e.1));
+            let list = list.into_iter().map(|(t, _, ev)| (t, ev)).collect();
+            (thread, list)
+        })
+        .collect()
 }
 
 /// Служебные записи §4.6 истории: настройки записи, состояние колсайтов

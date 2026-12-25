@@ -272,7 +272,7 @@ impl FindResult {
 fn parent_of(capture: &Capture, hit: &ZoneHit) -> Option<LocationId> {
     let depth = usize::from(hit.zone.depth).checked_sub(1)?;
     let lane = capture.lane(hit.zone.thread_id)?;
-    lane.zone_at(depth, hit.zone.start_ns, capture.end_ns())
+    lane.zone_at(depth, hit.zone.start_ns, capture.last_event_ns())
         .map(|(_, z)| z.location)
 }
 

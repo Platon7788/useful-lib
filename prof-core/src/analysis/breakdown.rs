@@ -45,7 +45,7 @@ impl ThreadUsage {
 
 /// Время под зонами глубины 0 потока внутри окна, нс.
 pub(crate) fn busy_in(capture: &Capture, lane: &crate::Lane, range: TimeRange) -> u64 {
-    let now = capture.end_ns();
+    let now = capture.last_event_ns();
     let zones = lane.zones(0);
     let r = lane.zone_range(0, range);
     if r.is_empty() {

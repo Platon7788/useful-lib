@@ -122,7 +122,7 @@ fn hold_end(h: &LockHold, now: u64) -> u64 {
 /// колсайта. `O(удержания и ожидания в окне × log n)`.
 #[must_use]
 pub fn lock_report(capture: &Capture, range: TimeRange, by_name: bool) -> Vec<LockSummary> {
-    let now = capture.end_ns();
+    let now = capture.last_event_ns();
     let mut out: Vec<LockSummary> = Vec::new();
     let mut slot: HashMap<LockKey, usize> = HashMap::new();
     for track in capture.locks() {
@@ -308,7 +308,7 @@ pub fn thread_lifetimes(capture: &Capture) -> HashMap<u32, TimeRange> {
         .map(|(thread, start)| {
             let end = match capture.lane(thread) {
                 Some(l) if l.is_exited() => l.last_ns(),
-                _ => capture.end_ns(),
+                _ => capture.last_event_ns(),
             };
             (thread, TimeRange::new(start, end.max(start)))
         })

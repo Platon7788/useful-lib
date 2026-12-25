@@ -163,7 +163,7 @@ impl Resync {
             .map(|l| empty_block(l.thread_id, l.next_seq.unwrap_or(1).saturating_sub(1)))
             .collect();
         let changed = !blocks.is_empty() && capture.ingest_paused(&crafted(Arc::new(info), blocks));
-        self.detached_at = Some(capture.end_ns());
+        self.detached_at = Some(capture.last_event_ns());
         changed
     }
 
