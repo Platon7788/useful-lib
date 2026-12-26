@@ -67,10 +67,11 @@ pub(crate) fn busy_in(capture: &Capture, lane: &crate::Lane, range: TimeRange) -
 /// Загрузка всех потоков в окне (в порядке [`Capture::lanes`]).
 #[must_use]
 pub fn thread_usage(capture: &Capture, range: TimeRange) -> Vec<ThreadUsage> {
-    let whole = capture.time_range();
+    // Не `time_range()`: здесь меряется время, и лишняя наносекунда за
+    // последним событием была бы простоем.
     let window = TimeRange::new(
-        range.start_ns.max(whole.start_ns),
-        range.end_ns.min(whole.end_ns),
+        range.start_ns.max(capture.start_ns()),
+        range.end_ns.min(capture.end_ns()),
     );
     capture
         .lanes()

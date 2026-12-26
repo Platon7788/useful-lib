@@ -856,11 +856,17 @@ impl Capture {
         self.end_ns.max(self.annotations_end_ns)
     }
 
-    /// Хранимая история целиком.
+    /// Хранимая история целиком, вместе с событиями в момент
+    /// [`Capture::end_ns`]: окно полуоткрыто, поэтому его конец — на 1 нс
+    /// позже. Длительность истории — `end_ns() − start_ns()`. Нет ни
+    /// событий, ни аннотаций — окно пустое.
     #[inline]
     #[must_use]
     pub fn time_range(&self) -> TimeRange {
-        TimeRange::new(self.start_ns(), self.end_ns())
+        if !self.has_time && self.annotations_start_ns == u64::MAX {
+            return TimeRange::default();
+        }
+        TimeRange::new(self.start_ns(), self.end_ns().saturating_add(1))
     }
 
     /// Зон сейчас.

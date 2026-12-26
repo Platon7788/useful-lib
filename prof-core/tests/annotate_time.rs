@@ -81,7 +81,7 @@ fn annotation_at_the_edge_of_the_history_is_fully_visible() {
     for c in [&c, &export::load_capture(&file).unwrap()] {
         assert_eq!(annotations(c), [(900, 1_500, "вся")]);
         assert_eq!((c.start_ns(), c.end_ns()), (900, 1_500));
-        assert_eq!(c.time_range(), TimeRange::new(900, 1_500));
+        assert_eq!(c.time_range(), TimeRange::new(900, 1_501), "конец входит");
         let mut json = Vec::new();
         export::write_chrome_trace(c, &mut json).unwrap();
         let json = String::from_utf8(json).unwrap();

@@ -145,7 +145,10 @@ pub fn overhead(capture: &Capture, options: &OverheadOptions) -> OverheadReport 
     }
     let whole = capture.time_range();
     let busy: u64 = capture.lanes().map(|l| busy_in(capture, l, whole)).sum();
-    let wall = whole.len().saturating_mul(capture.lanes().len() as u64);
+    let wall = capture
+        .end_ns()
+        .saturating_sub(capture.start_ns())
+        .saturating_mul(capture.lanes().len() as u64);
     let ratio = |a: f64, b: f64| if b > 0.0 { a / b } else { 0.0 };
     let mut callsites = Vec::new();
     let mut estimated_total = 0.0;
