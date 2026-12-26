@@ -234,7 +234,7 @@ fn series_envelope_2_5m(b: Bencher) {
         cap
     });
     let s = &cap.series()[0];
-    let r = TimeRange::new(cap.start_ns(), cap.end_ns());
+    let r = cap.time_range();
     let mut out = Vec::new();
     b.bench_local(|| {
         s.envelope_into(black_box(r), 1908, &mut out);

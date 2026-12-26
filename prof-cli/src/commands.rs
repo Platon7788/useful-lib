@@ -543,7 +543,7 @@ pub(crate) fn info(path: &Path, as_json: bool, symbols: &SymbolArgs) -> Result<O
         .collect();
     let callsites = c.history_stats(StatsOrder::Location).len();
     let messages: usize = c.lanes().map(|l| l.messages().len()).sum();
-    let span = c.time_range();
+    let span_ns = c.end_ns().saturating_sub(c.start_ns());
     let locks = lock_overview(&c, TimeRange::all());
     let memory = memory_overview(&c, TimeRange::all());
     if as_json {
@@ -564,7 +564,7 @@ pub(crate) fn info(path: &Path, as_json: bool, symbols: &SymbolArgs) -> Result<O
                 "ns_per_tick": header.ns_per_tick, "invariant_tsc": header.invariant_tsc,
                 "calibration_points": c.clock_calibration().len(),
             },
-            "span_ns": span.len(),
+            "span_ns": span_ns,
             "zones": c.zone_count(),
             "callsites": callsites,
             "max_depth": c.max_depth(),
@@ -687,7 +687,7 @@ pub(crate) fn info(path: &Path, as_json: bool, symbols: &SymbolArgs) -> Result<O
         ),
     };
     kv(&mut out, "overhead", oh_line);
-    kv(&mut out, "span", fmt_ns(span.len() as f64));
+    kv(&mut out, "span", fmt_ns(span_ns as f64));
     kv(
         &mut out,
         "zones",

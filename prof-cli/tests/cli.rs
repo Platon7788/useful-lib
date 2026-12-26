@@ -102,6 +102,21 @@ fn restricted_capture() -> Vec<u8> {
     bytes
 }
 
+/// Вся история — один момент: зона нулевой длины.
+fn moment_capture() -> Vec<u8> {
+    use prof_core::{Capture, Location, LocationSlot, Profiler};
+    let p = Profiler::manual();
+    p.set_enabled(true);
+    p.advance(1_000);
+    let zone = LocationSlot::new();
+    drop(p.zone(&zone, Location::new("cli.moment", file!(), line!(), "cli")));
+    let mut c = Capture::new();
+    c.ingest(&p.sync());
+    let mut bytes = Vec::new();
+    prof_core::export::save_capture(&c, &mut bytes).unwrap();
+    bytes
+}
+
 /// Захват с блокировками `prof_core::sync` (SPEC §5.5), тики = нс:
 /// `assets` — одно ожидание 1,6 мкс на месте `load_site`; `cache` — два
 /// экземпляра, разделяемый захват и удержание, которое поток не отпустил
@@ -193,6 +208,7 @@ fn fixtures() -> &'static Path {
         write("junk.prof", b"definitely not a capture");
         write("restricted.prof", &restricted_capture());
         write("locks.prof", &locks_capture());
+        write("moment.prof", &moment_capture());
         write(
             "memory.prof",
             &synth_stream(&SynthConfig {
@@ -272,6 +288,21 @@ fn info_text() {
     assert_eq!(v["recording"]["min_zone_ns"], 100);
     assert_eq!(v["recording"]["filtered_zones"]["count"], 3);
     assert_eq!(v["recording"]["restricted"][0]["state"], "off");
+}
+
+/// Длительность записи — между её краями, без наносекунды, на которую
+/// `time_range` длиннее.
+#[test]
+fn span_is_the_time_between_the_first_and_the_last_event() {
+    for (file, zones) in [("base.prof", None), ("moment.prof", Some(1))] {
+        let c = prof_core::export::load_capture(&std::fs::read(fixtures().join(file)).unwrap());
+        let c = c.unwrap();
+        let v: Value = serde_json::from_str(&ok(&["info", file, "--json"])).unwrap();
+        assert_eq!(v["span_ns"], c.end_ns() - c.start_ns(), "{file}");
+        if let Some(zones) = zones {
+            assert_eq!((&v["span_ns"], &v["zones"]), (&0.into(), &zones.into()));
+        }
+    }
 }
 
 #[test]
