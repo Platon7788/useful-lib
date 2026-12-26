@@ -132,6 +132,8 @@ fn zone_and_message_stacks_reach_a_late_viewer() {
             site,
             prof_core::CallsiteStack::Depth(3),
         ))
+        .unwrap()
+        .wait(xshm::Wait::Infinite)
         .unwrap();
     until(
         "стек колсайта задан вьюером",
@@ -142,6 +144,8 @@ fn zone_and_message_stacks_reach_a_late_viewer() {
             prof_core::LocationId::from_raw(4_000_000),
             prof_core::CallsiteStack::Default,
         ))
+        .unwrap()
+        .wait(xshm::Wait::Infinite)
         .unwrap();
     until(
         "неизвестный колсайт отвергнут",

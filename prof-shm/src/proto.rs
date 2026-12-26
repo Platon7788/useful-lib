@@ -36,8 +36,8 @@
 //! колсайта вне таблицы продюсера отвергается), [`BYE`] с причиной: штатный
 //! выход вьюера ([`ByeReason::Normal`]) или отказ — несовместимая ревизия
 //! протокола, сессию закрыли во вьюере, ошибка вьюера, нарушение протокола.
-//! После отказа продюсер не переподключается к тому же вьюеру: ждёт конца
-//! его поколения ([`generation_name`]) или смерти его процесса.
+//! После отказа продюсер не переподключается к тому же запуску вьюера: ждёт
+//! его конца (`xshm::ServerWatch::wait_gone`).
 //!
 //! Пульса нет: смерть пира xshm замечает сам (удерживаемый handle
 //! процесса, 1–4 мс) — никаких периодических сообщений в простое.
@@ -208,54 +208,35 @@ impl ByeReason {
         }
     }
 
-    /// Отказ: продюсер не переподключается к этому поколению вьюера.
+    /// Отказ: продюсер не переподключается к этому запуску вьюера.
     #[must_use]
     pub const fn is_rejection(self) -> bool {
         !matches!(self, Self::Normal)
     }
 }
 
-/// Payload [`BYE`]: `reason u8` · `[generation u64 LE]` (поколение вьюера —
-/// только от вьюера).
+/// Payload [`BYE`]: `reason u8`. Прежние вьюеры дописывали за причиной 8 байт
+/// номера своего запуска.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Bye {
     /// Причина.
     pub reason: ByeReason,
-    /// Поколение вьюера (см. [`generation_name`]).
-    pub generation: Option<u64>,
 }
 
 impl Bye {
     /// Payload.
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.push(self.reason.code());
-        if let Some(g) = self.generation {
-            out.extend_from_slice(&g.to_le_bytes());
-        }
     }
 
-    /// Разобрать payload (пустой — `Normal` без поколения, как у продюсера
-    /// первой версии).
+    /// Разобрать payload: пустой — `Normal`, лишние байты не читаются.
     #[must_use]
     pub fn decode(p: &[u8]) -> Self {
         let reason = p
             .first()
             .map_or(ByeReason::Normal, |&c| ByeReason::from_code(c));
-        let generation = p
-            .get(1..9)
-            .and_then(|b| b.try_into().ok())
-            .map(u64::from_le_bytes);
-        Self { reason, generation }
+        Self { reason }
     }
-}
-
-/// Имя маяка «поколение вьюера закончилось» (`xshm::Beacon`): вьюер
-/// создаёт его при старте и взводит при остановке. Продюсер, получивший
-/// отказ, ждёт его (и смерть процесса вьюера) — без опроса и без повторных
-/// подключений к тому же вьюеру.
-#[must_use]
-pub fn generation_name(lobby: &str, generation: u64) -> String {
-    format!("{lobby}.gen.{generation:016x}")
 }
 
 /// Команда вьюера продюсеру.
@@ -398,32 +379,21 @@ mod tests {
     }
 
     #[test]
-    fn bye_roundtrip_and_legacy_empty_payload() {
-        for bye in [
-            Bye {
-                reason: ByeReason::Normal,
-                generation: None,
-            },
-            Bye {
-                reason: ByeReason::Closed,
-                generation: Some(0x0123_4567_89AB_CDEF),
-            },
-            Bye {
-                reason: ByeReason::Other(200),
-                generation: Some(1),
-            },
-        ] {
+    fn bye_roundtrip_and_other_lengths() {
+        for reason in [ByeReason::Normal, ByeReason::Closed, ByeReason::Other(200)] {
+            let bye = Bye { reason };
             let mut p = Vec::new();
             bye.encode(&mut p);
+            assert_eq!(p, [reason.code()]);
+            assert_eq!(Bye::decode(&p), bye);
+            // Кадр прежней длины: за причиной — 8 байт номера запуска.
+            p.extend_from_slice(&0x0123_4567_89AB_CDEF_u64.to_le_bytes());
             assert_eq!(Bye::decode(&p), bye);
         }
         assert_eq!(
-            Bye::decode(&[]),
-            Bye {
-                reason: ByeReason::Normal,
-                generation: None
-            },
-            "пустой BYE — штатный"
+            Bye::decode(&[]).reason,
+            ByeReason::Normal,
+            "пустой — штатный"
         );
         assert!(!ByeReason::Normal.is_rejection());
         for r in [
@@ -436,9 +406,5 @@ mod tests {
             assert!(r.is_rejection());
             assert_eq!(ByeReason::from_code(r.code()), r);
         }
-        assert_eq!(
-            generation_name("Global\\prof.lobby", 0xAB),
-            "Global\\prof.lobby.gen.00000000000000ab"
-        );
     }
 }

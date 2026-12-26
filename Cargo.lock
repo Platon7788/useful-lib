@@ -1654,11 +1654,11 @@ dependencies = [
 
 [[package]]
 name = "xipc-sys"
-version = "2.0.2"
+version = "3.0.0"
 
 [[package]]
 name = "xshm"
-version = "1.2.2"
+version = "2.0.0"
 dependencies = [
  "thiserror",
  "xipc-sys",

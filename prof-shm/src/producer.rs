@@ -9,29 +9,25 @@
 //! пришлось — перед следующими данными заново уходят все определения).
 //!
 //! Поток `prof-shm` — только по событиям:
-//! - нет вьюера — спит на маяке лобби (`xshm::Beacon`) и своём безымянном
-//!   сигнале остановки: ни одного пробуждения, ни одной попытки
-//!   подключения;
-//! - вьюер появился — подключается, шлёт `HELLO` (заголовок потока),
-//!   `DEFS` (все определения — из таблиц последнего слива, блоками
-//!   ≤ 60 КиБ), историю (`DATA` с
+//! - нет вьюера — спит в наблюдателе (`xshm::ServerWatch`) до его появления или
+//!   остановки: без попыток подключения, с одной страховочной проверкой в 10 с;
+//! - вьюер появился — подключается (если у вьюера нет мест, спит до
+//!   свободного), шлёт `HELLO` (заголовок потока), `DEFS` (все определения — из
+//!   таблиц последнего слива, блоками ≤ 60 КиБ), историю (`DATA` с
 //!   [`FLAG_BACKLOG`](crate::proto::FLAG_BACKLOG)), `BACKLOG_END`, дальше —
 //!   живые блоки: спит на условной переменной, будит слив профайлера;
 //! - отправка — только `try_send` (без перезаписи непрочитанного); очередь
 //!   xshm полна — сон до события «вьюер освободил место»
 //!   (`ClientEvent::QueueAvailable`), без опроса;
-//! - вьюер ушёл или умер (C-ядро замечает смерть по сигналу процесса) — снова сон на
-//!   маяке, история продолжает копиться. Вьюер упал, не сбросив маяк, —
-//!   лобби нет: продюсер сбрасывает маяк за него (`Beacon::clear_if_stale`
-//!   — только если процесса вьюера, взводившего маяк, больше нет),
-//!   перепроверяет лобби и спит до нового взвода; вьюер жив, а лобби нет —
-//!   отступ;
+//! - вьюер ушёл или умер — отступ и снова сон до следующего вьюера, история
+//!   продолжает копиться;
 //! - вьюер отказал (`BYE` с причиной: чужая ревизия протокола, сессию
-//!   закрыли во вьюере, ошибка) — сон до конца поколения этого вьюера (его
-//!   маяк поколения или смерть процесса; процесс не наблюдается — не
-//!   дольше [`BACKOFF_MAX`]), к нему же не переподключается;
+//!   закрыли во вьюере, ошибка) — сон до конца того запуска вьюера, который
+//!   принял подключение (остановка, смерть процесса или смена другим); к нему
+//!   же не переподключается;
 //! - любая другая ошибка — экспоненциальный отступ (100 мс … 30 с),
-//!   прерываемый остановкой; мгновенных переподключений нет.
+//!   прерываемый остановкой; у нового запуска вьюера он начинается заново, но
+//!   наименьшая пауза есть всегда: мгновенных переподключений нет.
 //!
 //! Команды вьюера ([`Control`](crate::proto::Control)) применяются к
 //! профайлеру сразу, в потоке xshm; id колсайта проверяется по таблице
@@ -53,11 +49,10 @@ use std::time::{Duration, Instant};
 use prof_core::format::{BlockWriter, MAX_BLOCK_BYTES, MAX_BUILD_ID_BYTES, PlotDef};
 use prof_core::mem::{Definition, MAX_CALLSTACK_FRAMES};
 use prof_core::{Location, LocationId, Profiler, Sink, SinkId, Snapshot, ThreadDef};
-use std::os::windows::io::AsHandle;
 use xshm::{
-    Beacon, CancellationToken, Client, ClientEvent, ClientSender, ClientWorker,
-    DispatchClientOptions, Error as ShmError, ProcessExit, QueueLimits, Security as ObjectSecurity,
-    Wait, lobby_exists, wait_any,
+    CancellationToken, Client, ClientEvent, ClientSender, ClientWorker, ConnectBudget,
+    DispatchClientOptions, Error as ShmError, QueueLimits, ServerInstance, ServerTrust,
+    ServerWatch, Wait, WatchOptions, WhenFull, wait_any,
 };
 
 use crate::proto::{self, Bye, ByeReason, Control, Header};
@@ -90,17 +85,17 @@ pub struct ShmConfig {
     /// `Profiler::set_on_demand(true)` приложение без вьюера платит только
     /// выключенный путь. История при этом не ведётся.
     pub on_demand: bool,
-    /// Политика безопасности объектов, которые продюсер создаёт сам через C-ядро:
-    /// маяк лобби и маяк поколения, если продюсер открыл их раньше
-    /// вьюера, и мьютекс лобби, если вьюера ещё нет. Объекты, уже
-    /// созданные вьюером, открываются по его DACL. По умолчанию —
-    /// [`ObjectSecurity::CurrentUser`] (пользователь процесса + SYSTEM).
-    /// Продюсеру другого пользователя (служба SYSTEM в `Global\`), который
-    /// может стартовать раньше вьюера, нужна та же политика, что у вьюера
-    /// ([`ShmServer::start_with`](crate::ShmServer::start_with)), например
-    /// [`ObjectSecurity::Everyone`]: иначе вьюер получит `AccessDenied` на
-    /// маяке, созданном продюсером.
-    pub security: ObjectSecurity,
+    /// Какому вьюеру верить. По умолчанию — [`ServerTrust::SameUser`]: вьюеру
+    /// того же пользователя, SYSTEM или администраторов. Продюсеру другого
+    /// пользователя, в том числе службе SYSTEM при вьюере обычного
+    /// пользователя, нужен [`ServerTrust::AnyUser`]; иначе —
+    /// [`ShmError::Untrusted`] в [`ShmProducer::last_error`]. Доступ к лобби
+    /// задаёт вьюер ([`ShmServer::start_with`](crate::ShmServer::start_with)).
+    ///
+    /// Пока вьюера нет, ждущий продюсер держит одно именованное событие,
+    /// `<лобби>.up`: им новый вьюер будит ждущих. Кто может его открыть, решает
+    /// тоже это поле — те, кому продюсер верит.
+    pub trust: ServerTrust,
 }
 
 impl Default for ShmConfig {
@@ -112,7 +107,7 @@ impl Default for ShmConfig {
             history_bytes: 32 << 20,
             backlog_bytes: 32 << 20,
             on_demand: false,
-            security: ObjectSecurity::default(),
+            trust: ServerTrust::default(),
         }
     }
 }
@@ -139,12 +134,16 @@ pub struct ShmStats {
     pub controls: u64,
     /// Команд вьюера отвергнуто (неизвестный колсайт, битый payload).
     pub rejected_controls: u64,
-    /// Неудачных попыток (подключение, канал, ошибка передачи) — после
-    /// каждой отступ; последняя ошибка — [`ShmProducer::last_error`].
+    /// Неудачных попыток (поиск вьюера, подключение, канал, ошибка передачи) —
+    /// после каждой отступ; последняя ошибка — [`ShmProducer::last_error`].
+    /// Сессия с отказавшим каналом — одна неудача. Ожидание места у полного
+    /// вьюера — не неудача.
     pub failures: u64,
-    /// Отказов вьюера (`BYE` с причиной) — после каждого сон до конца
-    /// поколения этого вьюера.
+    /// Отказов вьюера — после каждого сон до конца этого запуска вьюера.
     pub rejections: u64,
+    /// Причина последнего отказа. `None` — отказов не было либо последний раз
+    /// вьюер не принял саму регистрацию и причины не назвал.
+    pub last_rejection: Option<ByeReason>,
     /// Поток передачи остановлен ошибкой ожидания ОС (см.
     /// [`ShmProducer::last_error`]); передачи больше не будет.
     pub halted: bool,
@@ -231,13 +230,20 @@ struct State {
     config: ShmConfig,
     queue: Mutex<Queue>,
     cv: Condvar,
-    /// Безымянный сигнал остановки (рядом с маяком лобби в `wait_any`).
-    stop_beacon: CancellationToken,
+    /// Безымянный сигнал остановки: прерывает ожидания xshm и отступ.
+    stop: CancellationToken,
     stats: Mutex<ShmStats>,
     last_error: Mutex<Option<Arc<ShmError>>>,
     /// Номер следующего сообщения в подключении. Только поток `run`
     /// формирует сообщения: `stream` / `send`, затем `send_bye`.
     seq: AtomicU32,
+    /// Вызывается один раз между «вьюер найден» и подключением: иначе смену
+    /// вьюера в этот миг не воспроизвести.
+    #[cfg(test)]
+    before_connect: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Сколько раз [`wait_viewer`] обращалась к наблюдателю.
+    #[cfg(test)]
+    looks: AtomicU32,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -245,6 +251,30 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl State {
+    fn new(config: ShmConfig) -> Result<Self, ShmError> {
+        Ok(Self {
+            config,
+            queue: Mutex::new(Queue::default()),
+            cv: Condvar::new(),
+            stop: CancellationToken::new()?,
+            stats: Mutex::new(ShmStats::default()),
+            last_error: Mutex::new(None),
+            seq: AtomicU32::new(0),
+            #[cfg(test)]
+            before_connect: Mutex::new(None),
+            #[cfg(test)]
+            looks: AtomicU32::new(0),
+        })
+    }
+
+    /// Остановить поток передачи. Флаг — под мьютексом очереди: поток
+    /// проверяет его и засыпает под тем же мьютексом, пробуждение не теряется.
+    fn request_stop(&self) {
+        lock(&self.queue).stop = true;
+        self.cv.notify_all();
+        let _ = self.stop.cancel();
+    }
+
     fn wait<'a>(&self, q: MutexGuard<'a, Queue>) -> MutexGuard<'a, Queue> {
         self.cv.wait(q).unwrap_or_else(PoisonError::into_inner)
     }
@@ -257,6 +287,13 @@ impl State {
     fn record_failure(&self, err: ShmError) {
         lock(&self.stats).failures += 1;
         *lock(&self.last_error) = Some(Arc::new(err));
+    }
+
+    /// Отказ вьюера и его причина, если он её назвал.
+    fn record_rejection(&self, reason: Option<ByeReason>) {
+        let mut st = lock(&self.stats);
+        st.rejections += 1;
+        st.last_rejection = reason;
     }
 
     /// Ожидание ОС невозможно — поток передачи останавливается (без
@@ -373,6 +410,17 @@ impl Handler {
 }
 
 impl Handler {
+    fn on_event(&self, event: ClientEvent<'_>) {
+        match event {
+            ClientEvent::Message { data } => self.on_message(data),
+            ClientEvent::QueueAvailable | ClientEvent::Writable { .. } => self.on_space_available(),
+            // Причину отказа вернёт `ClientWorker::stop`, там он и попадёт в
+            // счёт: см. `settle`.
+            ClientEvent::Disconnected { .. } | ClientEvent::Failed { .. } => self.on_disconnect(),
+            _ => {}
+        }
+    }
+
     fn on_disconnect(&self) {
         self.update(|q| q.disconnected = true);
     }
@@ -426,27 +474,27 @@ impl std::fmt::Debug for ShmProducer {
     }
 }
 
+/// Запустить коллектор, если его нет. Звать после синка: слив без синков
+/// выбросил бы записанное до [`ShmProducer::start`].
+fn ensure_collector(profiler: &Profiler) {
+    if !profiler.collector_running() {
+        #[cfg(test)]
+        tests::SINKS_AT_COLLECTOR.set(Some(profiler.sink_count()));
+        let _ = profiler.start_collector(Duration::from_millis(1));
+    }
+}
+
 impl ShmProducer {
     /// Запустить продюсер. Если у профайлера нет фонового коллектора, он
     /// запускается (1 мс): слив будит передачу.
     ///
     /// # Errors
     ///
-    /// Маяк лобби или сигнал остановки не открылись, поток не создан.
+    /// Имя лобби недопустимо, наблюдатель за вьюером или сигнал остановки не
+    /// создались, поток не создан.
     pub fn start(profiler: &Profiler, config: ShmConfig) -> Result<Self, ShmError> {
-        if !profiler.collector_running() {
-            let _ = profiler.start_collector(Duration::from_millis(1));
-        }
-        let state = Arc::new(State {
-            config,
-            queue: Mutex::new(Queue::default()),
-            cv: Condvar::new(),
-            stop_beacon: CancellationToken::new()?,
-            stats: Mutex::new(ShmStats::default()),
-            last_error: Mutex::new(None),
-            seq: AtomicU32::new(0),
-        });
-        let lobby = Beacon::open_with(&state.config.lobby, state.config.security.clone(), None)?;
+        let state = Arc::new(State::new(config)?);
+        let watch = open_watch(&state.config)?;
         let sink = Arc::new(Mutex::new(None));
         if !state.config.on_demand {
             *lock(&sink) = Some(profiler.add_sink(Box::new(ShmSink(Arc::clone(&state)))));
@@ -457,7 +505,7 @@ impl ShmProducer {
             // «тихий» с первой строки (`prof_core::mem::spawn_internal`).
             prof_core::mem::spawn_internal(
                 std::thread::Builder::new().name("prof-shm".into()),
-                move || run(&state, &profiler, &sink, &lobby),
+                move || run(&state, &profiler, &sink, watch),
             )
         };
         let thread = match spawned {
@@ -470,6 +518,7 @@ impl ShmProducer {
                 return Err(ShmError::Os(e));
             }
         };
+        ensure_collector(profiler);
         Ok(Self {
             state,
             profiler: profiler.clone(),
@@ -503,11 +552,7 @@ impl ShmProducer {
     }
 
     fn shutdown(&mut self) {
-        // Флаг — под мьютексом очереди: поток передачи проверяет его и
-        // засыпает под тем же мьютексом, пробуждение не теряется.
-        lock(&self.state.queue).stop = true;
-        self.state.cv.notify_all();
-        let _ = self.state.stop_beacon.cancel();
+        self.state.request_stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -524,34 +569,77 @@ impl Drop for ShmProducer {
 }
 
 /// Экспоненциальный отступ с разбросом ±25 % (продюсеры, разбуженные
-/// одним событием, не бьются в лобби строем).
+/// одним событием, не бьются в лобби строем). Растёт от неудач с одним
+/// запуском вьюера: следующий запуск за них не отвечает.
 struct Backoff {
     next: Duration,
+    /// Последний увиденный запуск вьюера.
+    server: Option<ServerInstance>,
 }
 
 impl Backoff {
     const fn new() -> Self {
-        Self { next: BACKOFF_MIN }
+        Self {
+            next: BACKOFF_MIN,
+            server: None,
+        }
     }
 
     const fn reset(&mut self) {
         self.next = BACKOFF_MIN;
     }
 
+    /// Найден вьюер; другой запуск — отсчёт заново.
+    fn meet(&mut self, server: ServerInstance) {
+        if self.server.replace(server) != Some(server) {
+            self.reset();
+        }
+    }
+
     /// Выждать очередной отступ (прерывается остановкой). `false` — стоп.
-    fn wait(&mut self, state: &State) -> bool {
+    ///
+    /// Конец запуска `server` кончает отступ раньше, но не раньше
+    /// [`BACKOFF_MIN`] с разбросом: иначе вьюер, который падает сразу после
+    /// старта и запускается снова, крутил бы цикл без пауз.
+    fn wait(
+        &mut self,
+        state: &State,
+        watch: &mut ServerWatch,
+        server: Option<ServerInstance>,
+    ) -> bool {
         let base = self.next;
         self.next = (self.next * 2).min(BACKOFF_MAX);
         let spread = base.as_millis().max(4) as u64 / 2;
         let jitter = random_u64() % spread;
         let delay = base - Duration::from_millis(spread / 2) + Duration::from_millis(jitter);
-        match wait_any(&[&state.stop_beacon], Wait::For(delay)) {
-            Ok(_) => false,
-            Err(ShmError::Timeout) => !state.stopped(),
-            Err(err) => {
-                state.halt(err);
-                false
-            }
+        let Some(server) = server else {
+            return pause(state, delay);
+        };
+        let least = delay.min(BACKOFF_MIN);
+        if !pause(state, least) {
+            return false;
+        }
+        let rest = delay - least;
+        if rest.is_zero() {
+            return true;
+        }
+        match watch.wait_gone(server, Wait::For(rest), Some(&state.stop)) {
+            Ok(()) | Err(ShmError::Timeout) => !state.stopped(),
+            Err(ShmError::Cancelled) => false,
+            // О конце запуска не узнать: отступ выдерживается целиком.
+            Err(_) => pause(state, rest),
+        }
+    }
+}
+
+/// Сон, прерываемый остановкой. `false` — стоп.
+fn pause(state: &State, delay: Duration) -> bool {
+    match wait_any(&[&state.stop], Wait::For(delay)) {
+        Ok(_) => false,
+        Err(ShmError::Timeout) => !state.stopped(),
+        Err(err) => {
+            state.halt(err);
+            false
         }
     }
 }
@@ -567,8 +655,6 @@ fn random_u64() -> u64 {
 enum Outcome {
     /// Остановка продюсера.
     Stopped,
-    /// Маяк взведён, а лобби нет (вьюер упал, не сбросив маяк).
-    NoLobby,
     /// Канал закрыт без отказа (вьюер ушёл, умер, разрыв).
     Ended {
         /// Сессия была устойчивой: история отправлена, прошло не меньше
@@ -576,13 +662,60 @@ enum Outcome {
         stable: bool,
     },
     /// Ошибка — отступ.
-    Failed(ShmError),
-    /// Вьюер отказал — ждать конца его поколения.
-    Rejected { bye: Bye, server_pid: Option<u32> },
+    Failed {
+        error: ShmError,
+        /// То же, что в `Ended`: отказ не отменяет сброса отступа.
+        stable: bool,
+    },
+    /// Вьюер не принял регистрацию: подключения не было.
+    NotAdmitted,
+    /// Вьюер принял подключение и отказал через `BYE`.
+    Refused {
+        reason: ByeReason,
+        /// Запуск вьюера, принявший это подключение.
+        server: ServerInstance,
+    },
 }
 
-/// Цикл потока `prof-shm`.
-fn run(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>, lobby: &Beacon) {
+impl Outcome {
+    /// Отступ после этой сессии, если до неё он был `next`: устойчивая
+    /// начинает отсчёт заново, чем бы она ни кончилась.
+    const fn next_backoff(&self, next: Duration) -> Duration {
+        match self {
+            Self::Ended { stable: true } | Self::Failed { stable: true, .. } => BACKOFF_MIN,
+            _ => next,
+        }
+    }
+}
+
+/// Наблюдатель за вьюером лобби.
+fn open_watch(config: &ShmConfig) -> Result<ServerWatch, ShmError> {
+    let options = WatchOptions {
+        trust: config.trust,
+        ..WatchOptions::default()
+    };
+    ServerWatch::open(&config.lobby, options)
+}
+
+/// Ждать вьюера, но не дольше `wait`.
+fn wait_viewer(
+    state: &State,
+    watch: &mut ServerWatch,
+    wait: Wait,
+) -> Result<xshm::ServerInfo, ShmError> {
+    #[cfg(test)]
+    state.looks.fetch_add(1, Ordering::Relaxed);
+    watch.wait_present(wait, Some(&state.stop))
+}
+
+/// Цикл потока `prof-shm`. Каждый его проход кончается отступом, хотя бы
+/// наименьшим.
+fn run(
+    state: &Arc<State>,
+    profiler: &Profiler,
+    sink: &Mutex<Option<SinkId>>,
+    mut watch: ServerWatch,
+) {
     // Поток транспорта — внутренний: его выделения (сообщения, история)
     // не память программы, их учёт порождал бы новые события на каждой
     // отправке (`prof_core::mem`). Рабочие потоки xshm, которые создаст
@@ -590,125 +723,59 @@ fn run(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>, lo
     prof_core::mem::quiet_thread();
     xshm::set_thread_start_hook(Some(prof_core::mem::quiet_thread));
     let mut backoff = Backoff::new();
-    let mut skip_wait = false;
     loop {
-        if !skip_wait {
-            // Ждать вьюер или остановку — без опроса и без таймаута.
-            match wait_any(&[&state.stop_beacon, lobby], Wait::Infinite) {
-                Ok(1) => {}
-                Ok(_) => return,
-                Err(err) => return state.halt(err),
-            }
-        }
-        skip_wait = false;
-        if state.stopped() {
-            return;
-        }
-        match session(state, profiler, sink) {
-            Outcome::Stopped => return,
-            Outcome::NoLobby => match lobby.clear_if_stale() {
-                // Маяк взвёл упавший вьюер — сброшен. Взвод нового вьюера
-                // между проверкой и сбросом xshm возвращает сам (поколение
-                // маяка). `lower`/`raise` — только вьюеру: `lower` продюсера
-                // гасил бы маяк нового вьюера, `raise` публиковал бы PID
-                // продюсера как вьюера. Лобби уже есть — подключаться сразу,
-                // иначе ждать нового взвода.
-                Ok(true) => skip_wait = lobby_exists(&state.config.lobby, None).unwrap_or(false),
-                // Вьюер жив (или его не проверить — нет прав), а лобби нет:
-                // он уходит или маяк чужой. Маяк остаётся взведённым — без
-                // отступа это был бы холостой цикл.
-                Ok(false) => {
-                    if !lobby_exists(&state.config.lobby, None).unwrap_or(false)
-                        && !backoff.wait(state)
-                    {
-                        return;
+        // Вьюер, с которым связан отступ этого прохода.
+        let mut seen = None;
+        let refused_by = match wait_viewer(state, &mut watch, Wait::Infinite) {
+            Ok(viewer) => {
+                backoff.meet(viewer.instance);
+                seen = Some(viewer.instance);
+                #[cfg(test)]
+                if let Some(hook) = lock(&state.before_connect).take() {
+                    hook();
+                }
+                let outcome = session(state, profiler, sink);
+                backoff.next = outcome.next_backoff(backoff.next);
+                match outcome {
+                    Outcome::Stopped => return,
+                    Outcome::Ended { .. } => None,
+                    Outcome::Failed { error, .. } => {
+                        state.record_failure(error);
+                        None
+                    }
+                    // Кто отказал, неизвестно: подключения не было. Если вьюер
+                    // успел смениться, ожидание кончится сразу и к отказавшему
+                    // будет ещё одна попытка, не больше.
+                    Outcome::NotAdmitted => {
+                        state.record_rejection(None);
+                        Some(viewer.instance)
+                    }
+                    // Именно принявший запуск: `viewer` мог смениться до
+                    // подключения.
+                    Outcome::Refused { reason, server } => {
+                        state.record_rejection(Some(reason));
+                        Some(server)
                     }
                 }
-                Err(err) => {
-                    state.record_failure(err);
-                    if !backoff.wait(state) {
-                        return;
-                    }
-                }
-            },
-            Outcome::Ended { stable } => {
-                if stable {
-                    backoff.reset();
-                }
-                // Вьюер ушёл штатно или умер — лобби нет, ждём маяк. Лобби
-                // есть, а канал закрыт без отказа — не переподключаться
-                // мгновенно.
-                if lobby_exists(&state.config.lobby, None).unwrap_or(false) && !backoff.wait(state)
-                {
-                    return;
-                }
             }
-            Outcome::Failed(err) => {
+            Err(ShmError::Cancelled) => return,
+            // Вьюер есть, но не наш: другая версия, нет прав, чужой.
+            Err(err) => {
                 state.record_failure(err);
-                if !backoff.wait(state) {
-                    return;
-                }
+                None
             }
-            Outcome::Rejected { bye, server_pid } => {
-                lock(&state.stats).rejections += 1;
-                if !wait_generation_end(state, bye, server_pid, &mut backoff) {
-                    return;
-                }
+        };
+        if let Some(instance) = refused_by {
+            seen = None;
+            // К отказавшему вьюеру не возвращаться: ждать его конца.
+            match watch.wait_gone(instance, Wait::Infinite, Some(&state.stop)) {
+                Ok(()) => backoff.reset(),
+                Err(ShmError::Cancelled) => return,
+                Err(err) => state.record_failure(err),
             }
         }
-    }
-}
-
-/// Вьюер отказал: спать до конца его поколения (маяк поколения из `BYE`)
-/// или смерти его процесса — без повторных подключений к нему. `false` —
-/// остановка.
-///
-/// Без наблюдаемого процесса вьюера (PID не пришёл, `ProcessExit` не
-/// открылся — нет прав, другая сессия) маяк поколения — единственный
-/// сигнал, а упавший вьюер его уже не взведёт. Тогда ожидание конечное:
-/// не дольше [`BACKOFF_MAX`], после чего — снова к маяку лобби (лобби нет —
-/// там работает алгоритм «упавшего вьюера»; есть — новая попытка, которую
-/// отказавший вьюер отклонит так же). Раньше продюсер в этом случае спал
-/// до `stop()`.
-fn wait_generation_end(
-    state: &State,
-    bye: Bye,
-    server_pid: Option<u32>,
-    backoff: &mut Backoff,
-) -> bool {
-    let end = bye.generation.and_then(|g| {
-        let name = proto::generation_name(&state.config.lobby, g);
-        Beacon::open_with(&name, state.config.security.clone(), None).ok()
-    });
-    let exit = server_pid.and_then(|pid| ProcessExit::open(pid).ok());
-    if end.is_none() && exit.is_none() {
-        // Следить не за чем (вьюер старой версии, нет прав) — отступ.
-        return backoff.wait(state);
-    }
-    // Вьюер уже остановился, пока мы открывали маяк поколения.
-    if !lobby_exists(&state.config.lobby, None).unwrap_or(false) {
-        return !state.stopped();
-    }
-    let mut objects: Vec<&dyn AsHandle> = vec![&state.stop_beacon];
-    if let Some(end) = &end {
-        objects.push(end);
-    }
-    if let Some(exit) = &exit {
-        objects.push(exit);
-    }
-    // Выход процесса гарантированно сигналится ядром; один маяк поколения —
-    // нет (вьюер мог упасть), поэтому без `exit` — дедлайн.
-    let limit = if exit.is_some() {
-        Wait::Infinite
-    } else {
-        Wait::For(BACKOFF_MAX)
-    };
-    match wait_any(&objects, limit) {
-        Ok(0) => false,
-        Ok(_) | Err(ShmError::Timeout) => !state.stopped(),
-        Err(err) => {
-            state.halt(err);
-            false
+        if !backoff.wait(state, &mut watch, seen) {
+            return;
         }
     }
 }
@@ -739,52 +806,46 @@ fn session(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>
         state: Arc::clone(state),
         profiler: profiler.clone(),
     };
+    // Срок бесконечный, место ждать: при полном вьюере поток спит, а не
+    // повторяет попытки. Остальные ошибки приходят сразу.
     let options = DispatchClientOptions {
-        lobby_timeout: Wait::For(Duration::from_millis(200)),
-        response_timeout: Wait::For(Duration::from_secs(1)),
-        channel_timeout: Wait::For(Duration::from_secs(2)),
-        security: state.config.security.clone(),
+        when_full: WhenFull::Wait,
+        trust: state.config.trust,
         ..DispatchClientOptions::default()
     };
-    let (mut connection, _) = match Client::connect_dispatch(
+    let (connection, info) = match Client::connect_dispatch(
         &state.config.lobby,
         proto::PROTO_REV,
         &app_name(state, profiler),
         options,
-        Some(&state.stop_beacon),
+        ConnectBudget::Infinite,
+        Some(&state.stop),
     ) {
         Ok(result) => result,
         Err(_) if state.stopped() => return Outcome::Stopped,
-        Err(err) => {
-            return if lobby_exists(&state.config.lobby, None).unwrap_or(false) {
-                Outcome::Failed(err)
-            } else {
-                Outcome::NoLobby
+        Err(ShmError::Rejected) => return Outcome::NotAdmitted,
+        Err(error) => {
+            return Outcome::Failed {
+                error,
+                stable: false,
             };
         }
     };
-    let server_pid = connection.peer_pid();
     let mut worker = match ClientWorker::spawn(
         connection,
         QueueLimits {
             commands: MAX_SEND_QUEUE,
             bytes: MAX_SEND_QUEUE * proto::MAX_MESSAGE_SIZE,
         },
-        move |_, event| match event {
-            ClientEvent::Message { data } => handler.on_message(data),
-            ClientEvent::QueueAvailable | ClientEvent::Writable { .. } => {
-                handler.on_space_available()
-            }
-            ClientEvent::Disconnected { .. } => handler.on_disconnect(),
-            ClientEvent::Failed { error } => {
-                handler.state.record_failure(ShmError::WorkerFailed(error));
-                handler.on_disconnect();
-            }
-            _ => {}
-        },
+        move |_, event| handler.on_event(event),
     ) {
         Ok(worker) => worker,
-        Err(error) => return Outcome::Failed(error),
+        Err(refused) => {
+            return Outcome::Failed {
+                error: refused.into(),
+                stable: false,
+            };
+        }
     };
     let client = worker.sender();
     state.seq.store(0, Ordering::Relaxed);
@@ -803,6 +864,7 @@ fn session(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>
     let began = Instant::now();
     let mut streamed = false;
     let end = stream(state, profiler, &client, start, &mut streamed);
+    let stable = streamed && began.elapsed() >= STABLE_SESSION;
     {
         let mut q = lock(&state.queue);
         q.streaming = false;
@@ -822,17 +884,31 @@ fn session(state: &Arc<State>, profiler: &Profiler, sink: &Mutex<Option<SinkId>>
             Outcome::Stopped
         }
         Err(Interrupt::Disconnected) => match lock(&state.queue).bye.take() {
-            Some(bye) if bye.reason.is_rejection() => Outcome::Rejected { bye, server_pid },
-            _ => Outcome::Ended {
-                stable: streamed && began.elapsed() >= STABLE_SESSION,
+            Some(bye) if bye.reason.is_rejection() => Outcome::Refused {
+                reason: bye.reason,
+                server: info.server,
             },
+            _ => Outcome::Ended { stable },
         },
-        Err(Interrupt::Failed(err)) => Outcome::Failed(err),
+        Err(Interrupt::Failed(error)) => Outcome::Failed { error, stable },
     };
-    if let Err(error) = worker.stop() {
-        state.record_failure(error);
+    settle(state, worker.stop().err(), outcome)
+}
+
+/// Итог сессии с учётом отказа канала. Отказ — причина и её разрыва, и ошибок
+/// отправки, поэтому неудача одна, и считает её `run`.
+fn settle(state: &State, failure: Option<ShmError>, outcome: Outcome) -> Outcome {
+    match (failure, outcome) {
+        (None, outcome) => outcome,
+        (Some(error), Outcome::Ended { stable } | Outcome::Failed { stable, .. }) => {
+            Outcome::Failed { error, stable }
+        }
+        // Остановка и отказ вьюера остаются собой.
+        (Some(error), outcome) => {
+            state.record_failure(error);
+            outcome
+        }
     }
-    outcome
 }
 
 /// Начало передачи: что из истории и какие определения отправить.
@@ -1267,10 +1343,10 @@ fn send(
                     q = state.wait(q);
                 }
             }
-            // Канал закрыт прокси xshm (разрыв) — `BYE` вьюера, если был,
-            // уже принят.
+            // Сессия кончилась: worker закрывает очередь, лишь дочитав
+            // сообщения вьюера, поэтому его `BYE`, если был, уже принят.
             Err(xshm::OwnedSendError {
-                error: ShmError::NotReady | ShmError::WorkerStopped | ShmError::Disconnected(_),
+                error: ShmError::WorkerStopped | ShmError::SendClosed | ShmError::Disconnected(_),
                 ..
             }) => return Err(Interrupt::Disconnected),
             Err(error) => return Err(Interrupt::Failed(error.error)),
@@ -1285,12 +1361,14 @@ fn send_bye(state: &State, client: &ClientSender) {
     let mut payload = Vec::new();
     Bye {
         reason: ByeReason::Normal,
-        generation: None,
     }
     .encode(&mut payload);
     if let Ok(completion) = client.submit_try_send_owned(message(state, proto::BYE, 0, &payload)) {
         state.seq.fetch_add(1, Ordering::Relaxed);
-        if completion.wait_timeout(Duration::from_millis(100)).is_ok() {
+        if completion
+            .wait(Wait::For(Duration::from_millis(100)))
+            .is_ok()
+        {
             lock(&state.stats).sent_messages += 1;
         }
     }
@@ -1300,6 +1378,43 @@ fn send_bye(state: &State, client: &ClientSender) {
 mod tests {
     use super::*;
     use prof_core::format::BlockReader;
+
+    thread_local! {
+        /// Сколько синков было, когда этот поток запускал коллектор.
+        pub(super) static SINKS_AT_COLLECTOR: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn the_collector_starts_after_the_sink() {
+        let p = Profiler::builder().enabled(true).build();
+        let config = ShmConfig {
+            lobby: format!("prof.shm.collector.{}", std::process::id()),
+            ..ShmConfig::default()
+        };
+        ShmProducer::start(&p, config).unwrap().stop();
+        assert_eq!(SINKS_AT_COLLECTOR.get(), Some(1));
+    }
+
+    /// Без вьюера продюсер спит, а не опрашивает: одно обращение, сколько бы ни
+    /// прошло времени.
+    #[test]
+    fn a_producer_without_a_viewer_does_not_poll() {
+        let p = Profiler::builder().enabled(true).build();
+        let config = ShmConfig {
+            lobby: format!("prof.shm.looks.{}", std::process::id()),
+            ..ShmConfig::default()
+        };
+        let producer = ShmProducer::start(&p, config).unwrap();
+        let looks = || producer.state.looks.load(Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while looks() == 0 {
+            assert!(Instant::now() < deadline, "поток не дошёл до ожидания");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(looks(), 1);
+    }
 
     /// Stopping between two stream messages must not manufacture a transport gap:
     /// an interrupted DATA was never submitted, so BYE must reuse its sequence.
@@ -1324,6 +1439,7 @@ mod tests {
             proto::PROTO_REV,
             "interrupted-send",
             DispatchClientOptions::default(),
+            ConnectBudget::Attempt,
             None,
         )
         .unwrap();
@@ -1337,15 +1453,7 @@ mod tests {
         )
         .unwrap();
         let client = worker.sender();
-        let state = State {
-            config: ShmConfig::default(),
-            queue: Mutex::new(Queue::default()),
-            cv: Condvar::new(),
-            stop_beacon: CancellationToken::new().unwrap(),
-            stats: Mutex::new(ShmStats::default()),
-            last_error: Mutex::new(None),
-            seq: AtomicU32::new(0),
-        };
+        let state = State::new(ShmConfig::default()).unwrap();
         assert!(send(&state, &client, proto::BACKLOG_END, 0, &[]).is_ok());
         if backpressure {
             std::thread::scope(|scope| {
@@ -1382,6 +1490,179 @@ mod tests {
         assert_eq!(session.stats().messages, 2);
         assert_eq!(session.stats().lost_messages, 0);
         worker.stop().unwrap();
+    }
+
+    /// Вьюер сменился между «найден» и подключением, и отказал новый. Ждать
+    /// надо конца нового: прежний уже кончился, и ожидание его конца
+    /// вернулось бы сразу, а отказавший получал бы подключение за подключением.
+    #[test]
+    fn a_refusal_is_waited_out_at_the_run_that_has_accepted() {
+        use std::sync::mpsc;
+        use xshm::{DispatchOptions, DispatchWorker, DispatchWorkerEvent};
+
+        let limit = Duration::from_secs(10);
+        let lobby = format!("prof.shm.changed-viewer.{}", std::process::id());
+        let start = {
+            let lobby = lobby.clone();
+            move |accepted: Arc<AtomicU32>| {
+                DispatchWorker::start(
+                    &lobby,
+                    DispatchOptions::default(),
+                    QueueLimits::default(),
+                    move |sender, event| {
+                        if let DispatchWorkerEvent::Connected { peer, .. } = event {
+                            accepted.fetch_add(1, Ordering::AcqRel);
+                            let mut msg = Vec::new();
+                            Header {
+                                ty: proto::BYE,
+                                flags: 0,
+                                seq: 0,
+                            }
+                            .write(&mut msg);
+                            Bye {
+                                reason: ByeReason::Closed,
+                            }
+                            .encode(&mut msg);
+                            let _ = sender.submit_try_send_owned(&peer, msg);
+                            let _ = sender.submit_disconnect(&peer);
+                        }
+                    },
+                )
+                .unwrap()
+            }
+        };
+        let (first_seen, second_seen) = (Arc::default(), Arc::default());
+        let mut first = start(Arc::clone(&first_seen));
+        let state = Arc::new(
+            State::new(ShmConfig {
+                lobby,
+                ..ShmConfig::default()
+            })
+            .unwrap(),
+        );
+        let (changed, second) = mpsc::channel();
+        let seen = Arc::clone(&second_seen);
+        *lock(&state.before_connect) = Some(Box::new(move || {
+            first.stop().unwrap();
+            changed.send(start(seen)).unwrap();
+        }));
+        let watch = open_watch(&state.config).unwrap();
+        let thread = {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || run(&state, &Profiler::new(), &Mutex::new(None), watch))
+        };
+        let mut second = second.recv_timeout(limit).unwrap();
+        let deadline = Instant::now() + limit;
+        while lock(&state.stats).rejections == 0 {
+            assert!(Instant::now() < deadline, "отказ не принят");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(first_seen.load(Ordering::Acquire), 0);
+        assert_eq!(second_seen.load(Ordering::Acquire), 1);
+        let st = *lock(&state.stats);
+        assert_eq!((st.rejections, st.connects, st.failures), (1, 1, 0));
+        assert_eq!(st.last_rejection, Some(ByeReason::Closed));
+        state.request_stop();
+        thread.join().unwrap();
+        second.stop().unwrap();
+    }
+
+    /// Отказ канала посреди сессии — одна неудача, сколько бы мест его ни
+    /// заметило: событие канала, прерванная отправка, остановка worker. Была ли
+    /// сессия устойчивой, отказ не меняет: по этому сбрасывается отступ.
+    #[test]
+    fn a_failed_channel_is_counted_once() {
+        let state = Arc::new(State::new(ShmConfig::default()).unwrap());
+        let handler = Handler {
+            state: Arc::clone(&state),
+            profiler: Profiler::new(),
+        };
+        let cause = Arc::new(ShmError::KernelCall { status: 1 });
+        handler.on_event(ClientEvent::Failed {
+            error: Arc::clone(&cause),
+        });
+        assert!(lock(&state.queue).disconnected);
+        let stopped = || Some(ShmError::WorkerFailed(Arc::clone(&cause)));
+        for was in [false, true] {
+            let interrupted = Outcome::Failed {
+                error: ShmError::WorkerStopped,
+                stable: was,
+            };
+            for outcome in [Outcome::Ended { stable: was }, interrupted] {
+                let outcome = settle(&state, stopped(), outcome);
+                let Outcome::Failed {
+                    error: ShmError::WorkerFailed(error),
+                    stable,
+                } = outcome
+                else {
+                    panic!("отказ потерян");
+                };
+                assert!(Arc::ptr_eq(&error, &cause));
+                assert_eq!(stable, was);
+            }
+        }
+        // Эти неудачи посчитал бы `run`.
+        assert_eq!(lock(&state.stats).failures, 0);
+        assert!(matches!(
+            settle(&state, stopped(), Outcome::Stopped),
+            Outcome::Stopped
+        ));
+        assert_eq!(lock(&state.stats).failures, 1);
+    }
+
+    /// Отступ сбрасывает только устойчивая сессия, в том числе когда её кончил
+    /// отказ канала.
+    #[test]
+    fn a_stable_session_resets_the_backoff_even_after_a_failure() {
+        let failed = |stable| Outcome::Failed {
+            error: ShmError::WorkerStopped,
+            stable,
+        };
+        for (outcome, next) in [
+            (Outcome::Ended { stable: true }, BACKOFF_MIN),
+            (failed(true), BACKOFF_MIN),
+            (Outcome::Ended { stable: false }, BACKOFF_MAX),
+            (failed(false), BACKOFF_MAX),
+            (Outcome::NotAdmitted, BACKOFF_MAX),
+        ] {
+            assert_eq!(outcome.next_backoff(BACKOFF_MAX), next);
+        }
+    }
+
+    /// Отказ самого поиска вьюера виден и не останавливает продюсер. Отказ
+    /// даёт приватное пространство, которое вьюер описал иначе: другого способа
+    /// без чужих объектов нет.
+    #[test]
+    fn a_failed_search_is_reported_and_repeated() {
+        use xshm::{ChannelConfig, PrivateNamespace, Server};
+
+        let boundary = format!("prof.shm.search.{}", std::process::id());
+        let config = ChannelConfig {
+            namespace: Some(PrivateNamespace::open(&boundary).unwrap()),
+            ..ChannelConfig::default()
+        };
+        let _viewer = Server::bind("viewer", config).unwrap();
+        let options = WatchOptions {
+            namespace: Some(PrivateNamespace::open_allow_low(&boundary).unwrap()),
+            ..WatchOptions::default()
+        };
+        let watch = ServerWatch::open("viewer", options).unwrap();
+        let state = Arc::new(State::new(ShmConfig::default()).unwrap());
+        let thread = {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || run(&state, &Profiler::new(), &Mutex::new(None), watch))
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while lock(&state.stats).failures < 2 {
+            assert!(Instant::now() < deadline, "отказ не виден");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let error = lock(&state.last_error).clone().unwrap();
+        assert!(matches!(*error, ShmError::SecurityMismatch), "{error}");
+        assert!(!lock(&state.stats).halted);
+        state.request_stop();
+        thread.join().unwrap();
     }
 
     fn block(id: u64, system: bool, len: usize) -> Block {

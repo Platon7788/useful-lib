@@ -1,6 +1,6 @@
 //! Продюсер и сервер в одном процессе (xshm это позволяет): обнаружение
-//! по маяку, история, живые данные, команды, завершение, переподключение,
-//! отказы вьюера и их поколения, маяк упавшего вьюера, границы протокола.
+//! вьюера, история, живые данные, команды, завершение, переподключение,
+//! отказы вьюера, вьюер без мест, отступ после ошибок, границы протокола.
 
 #![cfg(windows)]
 
@@ -12,10 +12,11 @@ use prof_core::{
     CallsiteState, ClockSource, Location, LocationId, LocationSlot, Profiler, callsite_state,
 };
 use prof_shm::proto::{self, Bye, ByeReason, Header};
-use prof_shm::{Control, SessionStatus, ShmConfig, ShmProducer, ShmServer};
+use prof_shm::{Control, ServerTrust, SessionStatus, ShmConfig, ShmError, ShmProducer, ShmServer};
 use xshm::{
-    Beacon, Client, ClientEvent, ClientSender, ClientWorker, DispatchClientOptions, DispatchEvent,
-    DispatchOptions, DispatchPeer, DispatchSender, DispatchWorker, QueueLimits,
+    ChannelConfig, Client, ClientEvent, ClientSender, ClientWorker, ConnectBudget,
+    DispatchClientOptions, DispatchOptions, DispatchPeer, DispatchSender, DispatchWorker,
+    DispatchWorkerEvent, QueueLimits, Server, ServerWatch, Wait, WatchOptions,
 };
 
 fn lobby() -> String {
@@ -41,8 +42,32 @@ fn record(p: &Profiler, slot: &LocationSlot, name: &'static str, n: usize) {
     }
 }
 
-fn until(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+fn until(what: &str, cond: impl FnMut() -> bool) {
+    until_in(Duration::from_secs(10), what, cond);
+}
+
+/// То же о том, что происходит по сигналу вьюера: появился, кончился, дал
+/// место. Срок меньше 10 с, через которые ядро перепроверяет само: иначе тест
+/// не заметил бы потерянного сигнала. Отсчёт — когда старт вьюера вернулся.
+fn signalled(what: &str, cond: impl FnMut() -> bool) {
+    until_in(Duration::from_secs(5), what, cond);
+}
+
+/// Вьюер готов. Старту — свои 10 с (ядро ждёт прежнего сервера до 6,3 с), в
+/// срок [`signalled`] он не входит.
+fn started<T>(start: impl FnOnce() -> T) -> T {
+    let t = Instant::now();
+    let viewer = start();
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    viewer
+}
+
+fn viewer(lobby: &str) -> ShmServer {
+    started(|| ShmServer::start(lobby).unwrap())
+}
+
+fn until_in(limit: Duration, what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
     while !cond() {
         assert!(Instant::now() < deadline, "не дождались: {what}");
         std::thread::sleep(Duration::from_millis(2));
@@ -67,7 +92,7 @@ fn config(lobby: &str) -> ShmConfig {
 }
 
 fn first_session(server: &ShmServer) -> Arc<prof_shm::Session> {
-    until("сессия", || !server.sessions().is_empty());
+    signalled("сессия", || !server.sessions().is_empty());
     server.sessions()[0].clone()
 }
 
@@ -85,8 +110,8 @@ fn producer_waits_for_the_viewer_then_streams_history_and_live_data() {
     );
     assert_eq!(producer.stats().connects, 0);
 
-    // Вьюер появился — продюсер просыпается по маяку.
-    let server = ShmServer::start(&lobby).unwrap();
+    // Вьюер появился — продюсер просыпается.
+    let server = viewer(&lobby);
     let session = first_session(&server);
     assert_eq!(session.name(), "shm-test");
     assert_eq!(session.pid(), std::process::id());
@@ -110,13 +135,18 @@ fn producer_waits_for_the_viewer_then_streams_history_and_live_data() {
 
     // Команда из вьюера — в таблицу колсайтов приложения.
     let id = slot.get().unwrap();
-    session
+    let sent = session
         .send_control(Control::CallsiteState(id, CallsiteState::Off))
-        .unwrap();
+        .unwrap()
+        .wait(Wait::For(Duration::from_secs(5)));
+    assert_eq!(sent.unwrap().overwritten, 0);
     until("команда применена", || {
         callsite_state(id) == CallsiteState::Off
     });
-    assert_eq!(producer.stats().controls, 1);
+    // Считается после применения.
+    until("команда учтена", || {
+        producer.stats().controls == 1
+    });
     prof_core::set_callsite_state(id, CallsiteState::On);
 
     // Штатная остановка приложения.
@@ -134,8 +164,8 @@ fn producer_reconnects_to_a_new_viewer_with_history() {
     let slot = LocationSlot::new();
     let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
     {
-        let server = ShmServer::start(&lobby).unwrap();
-        until("первое подключение", || {
+        let server = viewer(&lobby);
+        signalled("первое подключение", || {
             producer.is_connected()
         });
         record(&p, &slot, "shm.first", 10);
@@ -143,19 +173,19 @@ fn producer_reconnects_to_a_new_viewer_with_history() {
         until("первые данные", || {
             s.live().read().zone_count() >= 10
         });
-    } // вьюер закрыт — маяк сброшен
-    until("отключение", || !producer.is_connected());
+    } // вьюер закрыт
+    signalled("отключение", || !producer.is_connected());
     record(&p, &slot, "shm.offline", 10);
 
-    let server = ShmServer::start(&lobby).unwrap();
-    until("второе подключение", || {
+    let server = viewer(&lobby);
+    signalled("второе подключение", || {
         producer.stats().connects == 2
     });
     let s = first_session(&server);
     until("история с обоих периодов", || {
         s.live().read().zone_count() >= 20
     });
-    assert_eq!(producer.stats().failures, 0, "без ошибок и отступов");
+    assert_eq!(producer.stats().failures, 0, "без ошибок");
 }
 
 /// Учёт памяти (фаза 6) идёт по транспорту обычными блоками: выделения,
@@ -216,7 +246,7 @@ fn memory_records_reach_the_viewer_with_stacks_and_modules() {
     // выделений (под нагрузкой — так и бывает), история тогда приходит
     // несколькими блоками, и промежуточное состояние «60 выделений, ни
     // одного освобождения» тоже даёт 60 живых.
-    let server = ShmServer::start(&lobby).unwrap();
+    let server = viewer(&lobby);
     let session = first_session(&server);
     until("память в истории вьюера", || {
         let totals = session.live().read().mem().totals();
@@ -265,7 +295,7 @@ fn thousands_of_callsites_fit_the_transport() {
         record(&p, slot, name, 1);
     }
     let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
-    let server = ShmServer::start(&lobby).unwrap();
+    let server = viewer(&lobby);
     let s = first_session(&server);
     until("все колсайты", || {
         s.live().read().zone_count() >= SITES && s.stats().backlog_done
@@ -286,15 +316,29 @@ fn thousands_of_callsites_fit_the_transport() {
     assert_eq!(s.stats().lost_messages, 0);
 }
 
-/// Регрессия (аудит 2026-09-25): лобби создавалось асинхронно — второй
-/// вьюер получал `Ok`, а его `Drop` гасил маяк первого.
+/// Коллектор запускается последним, после синка: иначе его первый слив
+/// выбросил бы записанное до `start`. Отказ `start` его не запускает.
+#[test]
+fn a_refused_start_leaves_no_collector() {
+    let p = profiler();
+    let refused = ShmProducer::start(&p, config(""));
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(!p.collector_running());
+    assert_eq!(p.sink_count(), 0);
+}
+
+/// Регрессия (аудит 2026-09-25): второй вьюер получал `Ok`, а его `Drop`
+/// прятал первого от продюсеров.
 #[test]
 fn second_viewer_on_the_same_lobby_fails_and_keeps_the_first_intact() {
     let lobby = lobby();
-    let first = ShmServer::start(&lobby).unwrap();
-    assert!(ShmServer::start(&lobby).is_err(), "лобби занято");
-    let beacon = Beacon::open(&lobby).unwrap();
-    assert!(beacon.is_raised().unwrap(), "маяк первого вьюера цел");
+    let first = viewer(&lobby);
+    let mut watch = ServerWatch::open(&lobby, WatchOptions::default()).unwrap();
+    let found = watch.current().unwrap();
+    assert!(found.is_some());
+    let second = ShmServer::start(&lobby);
+    assert!(matches!(second, Err(ShmError::NameCollision)), "{second:?}");
+    assert_eq!(watch.current().unwrap(), found, "первый вьюер на месте");
 
     let p = profiler();
     let slot = LocationSlot::new();
@@ -317,109 +361,176 @@ fn stop_is_prompt_in_every_state() {
     for _ in 0..20 {
         let p = profiler();
         let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
-        let t = Instant::now();
-        drop(producer);
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        stops_at_once(producer, "ожидание вьюера");
     }
     // С вьюером, во время отправки большой истории.
-    let server = ShmServer::start(&lobby).unwrap();
+    let server = viewer(&lobby);
     for round in 0..5 {
         let p = profiler();
         let slot = LocationSlot::new();
         let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
         record(&p, &slot, "shm.stop.history", 20_000);
-        until("подключение", || producer.is_connected());
-        let t = Instant::now();
-        drop(producer);
-        assert!(
-            t.elapsed() < Duration::from_secs(2),
-            "раунд {round}: {:?}",
-            t.elapsed()
-        );
+        signalled("подключение", || producer.is_connected());
+        let state = format!("отправка истории, раунд {round}");
+        stops_within(producer, Duration::from_secs(2), &state);
     }
-    drop(server);
-}
-
-/// Переменная окружения дочернего процесса [`beacon_raiser_child`].
-const RAISER_ENV: &str = "PROF_SHM_TEST_RAISE_BEACON";
-
-/// Дочерний процесс теста «упавшего вьюера»: взводит маяк лобби из
-/// [`RAISER_ENV`] и выходит, не сбросив его. Без переменной — пустой тест.
-#[test]
-fn beacon_raiser_child() {
-    if let Ok(lobby) = std::env::var(RAISER_ENV) {
-        Beacon::open(&lobby).unwrap().raise().unwrap();
-    }
-}
-
-/// Маяк лобби взвёл процесс, которого уже нет («вьюер упал, не сбросив
-/// маяк»). Событие и его состояние живут, пока открыт `keep`.
-fn raise_beacon_from_dead_process(lobby: &str, keep: &Beacon) {
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "beacon_raiser_child", "--quiet"])
-        .env(RAISER_ENV, lobby)
-        .stdout(std::process::Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success(), "дочерний процесс: {status}");
-    assert!(keep.is_raised().unwrap());
-}
-
-/// Регрессия (аудит 2026-09-25): вьюер, упавший со взведённым маяком,
-/// заставлял продюсеров пробовать подключиться раз в секунду вечно.
-/// Теперь продюсер сбрасывает маяк за упавшего вьюера (xshm 0.10:
-/// `clear_if_stale` — процесса, взводившего маяк, нет) и спит до нового
-/// взвода.
-#[test]
-fn stale_beacon_is_lowered_and_the_producer_sleeps_until_a_viewer_appears() {
-    let lobby = lobby();
-    let beacon = Beacon::open(&lobby).unwrap();
-    raise_beacon_from_dead_process(&lobby, &beacon);
+    // Пока ждёт конца отказавшего вьюера.
     let p = profiler();
     let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
-    until("маяк сброшен продюсером", || {
-        !beacon.is_raised().unwrap()
+    signalled("сессия", || producer.is_connected());
+    until("отказ", || {
+        for s in server.sessions() {
+            server.disconnect_session(s.id());
+        }
+        producer.stats().rejections == 1
     });
-    stays(
-        "ни подключений, ни ошибок",
-        Duration::from_millis(300),
-        || {
-            let st = producer.stats();
-            st.connects == 0 && st.failures == 0
-        },
-    );
-    let server = ShmServer::start(&lobby).unwrap();
-    until("подключение к новому вьюеру", || producer.is_connected());
-    assert_eq!(first_session(&server).status(), SessionStatus::Streaming);
+    std::thread::sleep(Duration::from_millis(50));
+    stops_at_once(producer, "ожидание конца вьюера");
+    drop(server);
+    // Пока ждёт места у полного вьюера.
+    let (mut full, occupant) = full_viewer(&lobby);
+    let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!producer.is_connected());
+    stops_at_once(producer, "ожидание места");
+    drop(occupant);
+    full.stop().unwrap();
+    // Пока выдерживает отступ: пятый — не короче 1200 мс. Первые 100 мс его —
+    // простая пауза, дальше продюсер следит и за концом вьюера.
+    let wrong = Server::bind(&lobby, ChannelConfig::default()).unwrap();
+    let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
+    until("отступ", || producer.stats().failures == 5);
+    std::thread::sleep(Duration::from_millis(200));
+    stops_within(producer, Duration::from_millis(400), "отступ");
+    drop(wrong);
 }
 
-/// xshm 0.10: маяк живого вьюера продюсер не гасит, даже если лобби нет
-/// (до 0.10 продюсер делал `lower` — и гасил маяк вьюера, поднявшегося за
-/// мгновение до сброса). Маяк остаётся взведённым, а продюсер не крутится
-/// в холостом цикле: между попытками — отступ.
+fn stops_at_once(producer: ShmProducer, state: &str) {
+    stops_within(producer, Duration::from_secs(1), state);
+}
+
+/// `drop` — в другом потоке: зависшая остановка роняет тест, а не вешает его.
+fn stops_within(producer: ShmProducer, limit: Duration, state: &str) {
+    let (done, stopped) = std::sync::mpsc::channel();
+    let stopping = std::thread::spawn(move || {
+        drop(producer);
+        let _ = done.send(());
+    });
+    assert!(
+        stopped.recv_timeout(limit).is_ok(),
+        "{state}: не остановился за {limit:?}"
+    );
+    stopping.join().unwrap();
+}
+
+/// Вьюер с одним местом и тот, кто его занял.
+fn full_viewer(lobby: &str) -> (DispatchWorker, Client) {
+    let options = DispatchOptions {
+        max_clients: 1,
+        ..DispatchOptions::default()
+    };
+    let viewer = DispatchWorker::start(lobby, options, QueueLimits::default(), |_, _| {}).unwrap();
+    let (occupant, _) = Client::connect_dispatch(
+        lobby,
+        proto::PROTO_REV,
+        "occupant",
+        DispatchClientOptions::default(),
+        ConnectBudget::Attempt,
+        None,
+    )
+    .unwrap();
+    (viewer, occupant)
+}
+
+/// У вьюера нет мест: продюсер ждёт свободного, а не повторяет попытки, и
+/// занимает его, как только оно появилось.
 #[test]
-fn live_viewer_beacon_is_not_lowered_and_attempts_back_off() {
+fn a_full_viewer_is_waited_out_without_attempts() {
     let lobby = lobby();
-    let beacon = Beacon::open(&lobby).unwrap();
-    beacon.raise().unwrap(); // «вьюер» — этот процесс, он жив
+    let (mut viewer, occupant) = full_viewer(&lobby);
     let p = profiler();
     let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
-    stays(
-        "маяк живого вьюера взведён",
-        Duration::from_millis(400),
-        || beacon.is_raised().unwrap(),
-    );
-    let st = producer.stats();
-    assert_eq!((st.connects, st.failures), (0, 0), "{st:?}");
-    assert!(producer.last_error().is_none());
-
-    // Лобби появилось — продюсер подключается после очередного отступа.
-    let server = ShmServer::start(&lobby).unwrap();
-    until("подключение", || producer.is_connected());
-    assert_eq!(first_session(&server).status(), SessionStatus::Streaming);
+    stays("ждёт места", Duration::from_secs(1), || {
+        let st = producer.stats();
+        (st.connects, st.failures, st.rejections) == (0, 0, 0)
+    });
+    drop(occupant);
+    signalled("место занято", || producer.is_connected());
+    assert_eq!(producer.stats().failures, 0);
+    drop(producer);
+    viewer.stop().unwrap();
 }
 
-/// Политика безопасности объектов задаётся с обеих сторон и не мешает
+/// Под именем лобби — сервер другого вида. Ошибка видна, попытки редеют:
+/// 100, 200, 400… мс с разбросом ±25 %, то есть за 5 с — не больше семи.
+#[test]
+fn a_foreign_server_is_tried_rarely_and_the_error_is_seen() {
+    let lobby = lobby();
+    let _foreign = Server::bind(&lobby, ChannelConfig::default()).unwrap();
+    let p = profiler();
+    let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    let st = producer.stats();
+    assert!((3..=7).contains(&st.failures), "{st:?}");
+    assert_eq!((st.connects, st.halted), (0, false));
+    let error = producer.last_error().unwrap();
+    assert!(matches!(*error, ShmError::ObjectTypeMismatch), "{error}");
+}
+
+/// Неудачи с одним запуском вьюера не удлиняют паузу следующему: его застают
+/// не позже чем через наименьшую паузу, и счёт пауз начинается заново.
+#[test]
+fn a_new_viewer_run_does_not_pay_for_the_previous_one() {
+    let lobby = lobby();
+    let first = Server::bind(&lobby, ChannelConfig::default()).unwrap();
+    let p = profiler();
+    let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
+    // Шестая пауза — не короче 2,4 с, седьмая — 4,8 с.
+    until("шесть неудач", || producer.stats().failures >= 6);
+    drop(first);
+    let _second = Server::bind(&lobby, ChannelConfig::default()).unwrap();
+    let t = Instant::now();
+    until("ещё три", || producer.stats().failures >= 9);
+    let took = t.elapsed();
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+}
+
+/// Вьюер, который кончается сразу после старта и запускается снова, не
+/// крутит продюсер без пауз: и когда к нему не подключиться, и когда он успел
+/// отказать.
+#[test]
+fn a_restarting_viewer_is_met_with_a_pause_every_time() {
+    const RUNS: u64 = 10;
+    /// Между попытками — не меньше 75 мс.
+    const LEAST: Duration = Duration::from_millis(75 * (RUNS - 1));
+    let p = profiler();
+
+    let foreign = lobby();
+    let producer = ShmProducer::start(&p, config(&foreign)).unwrap();
+    let t = Instant::now();
+    for run in 1..=RUNS {
+        let _viewer = Server::bind(&foreign, ChannelConfig::default()).unwrap();
+        until("неудача", || producer.stats().failures >= run);
+    }
+    assert!(t.elapsed() >= LEAST, "чужой: {:?}", t.elapsed());
+    drop(producer);
+
+    let refusing = lobby();
+    let producer = ShmProducer::start(&p, config(&refusing)).unwrap();
+    let t = Instant::now();
+    for run in 1..=RUNS {
+        let viewer = viewer(&refusing);
+        until("отказ", || {
+            for s in viewer.sessions() {
+                viewer.disconnect_session(s.id());
+            }
+            producer.stats().rejections >= run
+        });
+    }
+    assert!(t.elapsed() >= LEAST, "отказавший: {:?}", t.elapsed());
+}
+
+/// Доступ задаёт вьюер, доверие — продюсер: вместе они не мешают
 /// подключению.
 #[test]
 fn explicit_object_security_connects() {
@@ -428,25 +539,26 @@ fn explicit_object_security_connects() {
     let producer = ShmProducer::start(
         &p,
         ShmConfig {
-            security: prof_shm::ObjectSecurity::Everyone,
+            trust: ServerTrust::AnyUser,
             ..config(&lobby)
         },
     )
     .unwrap();
-    let server = ShmServer::start_with(&lobby, &prof_shm::ObjectSecurity::Everyone).unwrap();
-    until("подключение", || producer.is_connected());
+    let server =
+        started(|| ShmServer::start_with(&lobby, &prof_shm::ObjectSecurity::Everyone).unwrap());
+    signalled("подключение", || producer.is_connected());
     assert_eq!(first_session(&server).status(), SessionStatus::Streaming);
 }
 
 /// Закрытие сессии во вьюере: `BYE` «закрыто», продюсер не
 /// переподключается к этому вьюеру; вьюер перезапущен — подключается.
 #[test]
-fn closed_session_is_not_reopened_until_a_new_viewer_generation() {
+fn closed_session_is_not_reopened_until_the_viewer_restarts() {
     let lobby = lobby();
     let p = profiler();
     let slot = LocationSlot::new();
     let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
-    let server = ShmServer::start(&lobby).unwrap();
+    let server = viewer(&lobby);
     let s = first_session(&server);
     record(&p, &slot, "shm.closed", 5);
     until("данные", || s.live().read().zone_count() >= 5);
@@ -459,6 +571,8 @@ fn closed_session_is_not_reopened_until_a_new_viewer_generation() {
         producer.stats().rejections == 1
     });
     assert!(!producer.is_connected());
+    let reason = producer.stats().last_rejection;
+    assert_eq!(reason, Some(ByeReason::Closed));
     record(&p, &slot, "shm.closed", 5);
     stays(
         "не переподключается к тому же вьюеру",
@@ -466,12 +580,11 @@ fn closed_session_is_not_reopened_until_a_new_viewer_generation() {
         || producer.stats().connects == 1 && server.sessions().is_empty(),
     );
 
-    drop(server); // поколение кончилось
-    let server = ShmServer::start(&lobby).unwrap();
-    until(
-        "новое поколение — подключение",
-        || producer.stats().connects == 2,
-    );
+    drop(server);
+    let server = viewer(&lobby);
+    signalled("новый вьюер — подключение", || {
+        producer.stats().connects == 2
+    });
     let s = first_session(&server);
     until("история обоих периодов", || {
         s.live().read().zone_count() >= 10
@@ -486,17 +599,16 @@ fn control_with_unknown_callsite_is_rejected() {
     let slot = LocationSlot::new();
     let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
     record(&p, &slot, "shm.control", 3);
-    let server = ShmServer::start(&lobby).unwrap();
+    let server = viewer(&lobby);
     let s = first_session(&server);
     until("данные", || s.live().read().zone_count() >= 3);
     let bogus = LocationId::from_raw(4_000_000);
-    s.send_control(Control::CallsiteState(bogus, CallsiteState::Off))
-        .unwrap();
-    s.send_control(Control::CallsiteState(
-        LocationId::from_raw(0),
-        CallsiteState::Off,
-    ))
-    .unwrap();
+    for id in [bogus, LocationId::from_raw(0)] {
+        s.send_control(Control::CallsiteState(id, CallsiteState::Off))
+            .unwrap()
+            .wait(Wait::For(Duration::from_secs(5)))
+            .unwrap();
+    }
     until("отвергнуто", || {
         producer.stats().rejected_controls == 2
     });
@@ -525,8 +637,8 @@ fn on_demand_delivers_the_late_sink_prelude() {
     .unwrap();
     record(&p, &slot, "shm.ondemand", 5);
     p.drain_now(); // определение ушло в пустоту: синка ещё нет
-    let server = ShmServer::start(&lobby).unwrap();
-    until("подключение", || producer.is_connected());
+    let server = viewer(&lobby);
+    signalled("подключение", || producer.is_connected());
     let s = first_session(&server);
     record(&p, &slot, "shm.ondemand", 10);
     until("данные", || s.live().read().zone_count() >= 10);
@@ -554,7 +666,10 @@ impl RawTransport {
         self.worker.lock().unwrap().stop().unwrap();
     }
     fn try_send(&self, data: &[u8]) -> xshm::Result<()> {
-        self.sender.submit_lossless(data)?.wait()
+        self.sender
+            .submit_lossless(data)?
+            .wait(Wait::Infinite)
+            .map(drop)
     }
 }
 fn raw_client(lobby: &str, revision: u16) -> (RawTransport, Arc<RawClient>) {
@@ -565,6 +680,7 @@ fn raw_client(lobby: &str, revision: u16) -> (RawTransport, Arc<RawClient>) {
         revision,
         "raw",
         DispatchClientOptions::default(),
+        ConnectBudget::Attempt,
         None,
     )
     .unwrap();
@@ -609,17 +725,16 @@ fn bye_of(h: &RawClient) -> Option<Bye> {
 }
 
 /// Регрессия (аудит 2026-09-25): чужая ревизия протокола — тихий разрыв,
-/// продюсер переподключался без паузы. Теперь `BYE` с причиной и
-/// поколением, сессия не создаётся.
+/// продюсер переподключался без паузы. Теперь `BYE` с причиной, сессия не
+/// создаётся.
 #[test]
-fn foreign_revision_gets_a_bye_with_reason_and_generation() {
+fn foreign_revision_gets_a_bye_with_reason() {
     let lobby = lobby();
-    let server = ShmServer::start(&lobby).unwrap();
+    let server = viewer(&lobby);
     let (client, h) = raw_client(&lobby, proto::PROTO_REV + 1);
     until("отключён", || h.down.load(Ordering::Acquire) == 1);
     let bye = bye_of(&h).expect("BYE до отключения");
     assert_eq!(bye.reason, ByeReason::Revision);
-    assert!(bye.generation.is_some(), "поколение вьюера");
     assert!(server.sessions().is_empty(), "сессии нет");
     client.stop();
 }
@@ -629,7 +744,7 @@ fn foreign_revision_gets_a_bye_with_reason_and_generation() {
 #[test]
 fn data_before_hello_is_a_protocol_error_and_first_loss_is_counted() {
     let lobby = lobby();
-    let server = ShmServer::start(&lobby).unwrap();
+    let server = viewer(&lobby);
 
     // Первое сообщение с номером 1 — потеряно одно.
     let (client, h) = raw_client(&lobby, proto::PROTO_REV);
@@ -661,10 +776,9 @@ fn data_before_hello_is_a_protocol_error_and_first_loss_is_counted() {
     client.stop();
 }
 
-/// Большой поток доходит целиком: история в десятки МиБ уходит пачкой
-/// быстрее, чем вьюер читает, — очередь xshm заполняется, продюсер спит до
-/// события «вьюер освободил место» (без опроса) и ничего не теряет; живые
-/// данные после неё — тоже.
+/// Большой поток доходит целиком: и история, и живые данные, которых больше,
+/// чем вмещают канал и очередь xshm, пока вьюер не читает. Продюсер спит до
+/// события «вьюер освободил место» (без опроса) и ничего не теряет.
 #[test]
 fn heavy_stream_is_lossless_under_backpressure() {
     let lobby = lobby();
@@ -679,8 +793,8 @@ fn heavy_stream_is_lossless_under_backpressure() {
     .unwrap();
     let slot = LocationSlot::new();
     const BATCH: usize = 2_000;
-    const HISTORY: usize = 1_500_000;
-    const LIVE: usize = 200_000;
+    const HISTORY: usize = 500_000;
+    const LIVE: usize = 1_200_000;
     let fill = |n: usize| {
         for _ in 0..n / BATCH {
             record(&p, &slot, "shm.heavy", BATCH);
@@ -690,13 +804,31 @@ fn heavy_stream_is_lossless_under_backpressure() {
         }
     };
     fill(HISTORY);
-    let server = ShmServer::start(&lobby).unwrap();
+    let server = viewer(&lobby);
     let s = first_session(&server);
-    // Под нагрузкой (параллельные тесты) регистрация может не уложиться в
-    // `lobby_timeout` продюсера (200 мс): он штатно повторяет после отступа,
-    // ничего не теряя. Проверяется передача — ошибки только до подключения.
-    let failures_before = producer.stats().failures;
+    until("история", || s.live().read().zone_count() >= HISTORY);
+    // Поток вьюера один на всех клиентов: он стоит в обработчике, пока очередь
+    // продюсера не заполнится. Обработчик зовёт подключение второго клиента.
+    let full = Arc::new(AtomicU32::new(0));
+    let stands = Arc::new(AtomicU32::new(0));
+    let hook = (Arc::clone(&full), Arc::clone(&stands));
+    server.set_on_change(Some(Arc::new(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        hook.1.store(1, Ordering::Release);
+        while hook.0.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    })));
+    let second = ShmProducer::start(&profiler(), config(&lobby)).unwrap();
+    signalled("вьюер стоит", || {
+        stands.load(Ordering::Acquire) == 1
+    });
+    let before = producer.stats().backpressure_waits;
     fill(LIVE);
+    until("очередь заполнена", || {
+        producer.stats().backpressure_waits > before
+    });
+    full.store(1, Ordering::Release);
     let deadline = Instant::now() + Duration::from_secs(60);
     while s.live().read().zone_count() < HISTORY + LIVE {
         assert!(
@@ -717,15 +849,16 @@ fn heavy_stream_is_lossless_under_backpressure() {
     assert_eq!(st.dropped_blocks, 0, "без потерь у продюсера");
     assert_eq!(s.stats().lost_messages, 0, "без потерь в транспорте");
     assert_eq!(s.stats().dropped_blocks, 0, "без потерь при приёме");
-    assert_eq!(st.failures, failures_before, "ошибок после подключения нет");
+    assert_eq!(st.failures, 0, "ошибок нет");
     assert_eq!(st.connects, 1, "одна сессия, без переподключений");
+    second.stop();
     eprintln!("heavy: {st:?}");
 }
 
 /// Вьюер другой ревизии (моделируется сырым `DispatchServer`): отказывает
-/// `BYE(Revision, g)` прямо в `on_client_connect`, как `refuse`.
+/// `BYE(Revision)` сразу после подключения, как `refuse`.
+#[derive(Default)]
 struct NewerViewer {
-    generation: u64,
     registrations: AtomicU32,
 }
 
@@ -741,7 +874,6 @@ impl NewerViewer {
         .write(&mut msg);
         Bye {
             reason: ByeReason::Revision,
-            generation: Some(self.generation),
         }
         .encode(&mut msg);
         let _ = sender.submit_try_send(peer, &msg);
@@ -749,62 +881,93 @@ impl NewerViewer {
     }
 }
 
-/// Регрессия (xshm, ревизия 2 от 25.09.2026): отказ из `on_client_connect`
-/// терялся — клиент xshm откатывал рукопожатие канала, который сервер уже
-/// закрыл, и переподключался к исчезнувшему каналу вечно (`BYE` не доходил,
-/// продюсер считал себя подключённым). Теперь отказ по ревизии доходит как
-/// `Rejected`: продюсер не переподключается к этому вьюеру, пока не кончится
-/// его поколение, а после — подключается снова.
+impl NewerViewer {
+    fn start(self: &Arc<Self>, lobby: &str) -> DispatchWorker {
+        let handler = Arc::clone(self);
+        DispatchWorker::start(
+            lobby,
+            DispatchOptions::default(),
+            QueueLimits::default(),
+            move |sender, event| {
+                if let DispatchWorkerEvent::Connected { peer, .. } = event {
+                    handler.on_client_connect(sender, &peer);
+                }
+            },
+        )
+        .unwrap()
+    }
+}
+
+/// Отказ сразу после подключения доходит как отказ: продюсер не
+/// переподключается к этому вьюеру, пока тот не кончится, а к следующему —
+/// подключается.
 #[test]
 fn revision_refusal_from_on_client_connect_is_a_rejection() {
     let lobby = lobby();
-    let generation = 0x5EED_0000_0000_0001_u64;
-    let generation_end = Beacon::open(&proto::generation_name(&lobby, generation)).unwrap();
-    generation_end.lower().unwrap();
-    let viewer = Arc::new(NewerViewer {
-        generation,
-        registrations: AtomicU32::new(0),
-    });
-    let handler = viewer.clone();
-    let mut server = DispatchWorker::start(
-        &lobby,
-        DispatchOptions::default(),
-        QueueLimits::default(),
-        move |sender, event| {
-            if let DispatchEvent::Connected { peer, .. } = event {
-                handler.on_client_connect(sender, &peer);
-            }
-        },
-    )
-    .unwrap();
-    let beacon = Beacon::open(&lobby).unwrap();
-    beacon.raise().unwrap();
-
+    let viewer = Arc::new(NewerViewer::default());
+    let mut server = viewer.start(&lobby);
     let p = profiler();
     let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
     until("отказ принят", || {
         producer.stats().rejections == 1
     });
     assert!(!producer.is_connected());
+    let reason = producer.stats().last_rejection;
+    assert_eq!(reason, Some(ByeReason::Revision));
     stays(
-        "спит до конца поколения — без повторных регистраций",
+        "спит до конца вьюера — без повторных регистраций",
         Duration::from_millis(600),
         || viewer.registrations.load(Ordering::Acquire) == 1 && producer.stats().rejections == 1,
     );
 
-    // Поколение кончилось (вьюер «перезапущен» тем же сервером) — продюсер
-    // просыпается и регистрируется снова.
-    generation_end.raise().unwrap();
-    until("новая регистрация", || {
-        viewer.registrations.load(Ordering::Acquire) >= 2
+    server.stop().unwrap();
+    let mut server = started(|| viewer.start(&lobby));
+    signalled("новая регистрация", || {
+        viewer.registrations.load(Ordering::Acquire) == 2
     });
     drop(producer);
-    beacon.lower().unwrap();
     server.stop().unwrap();
 }
 
-/// Собственный дескриптор передаётся C-ядру и работает для маяков, лобби
-/// и созданного позднее канала. Команда подтверждается фактической отправкой.
+/// Вьюер не принял саму регистрацию, причины нет. К нему тоже не
+/// возвращаются, пока он не кончится.
+#[test]
+fn a_viewer_that_admits_nobody_is_asked_once() {
+    let lobby = lobby();
+    let asked = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&asked);
+    let mut strict = DispatchWorker::start_with_admission(
+        &lobby,
+        DispatchOptions::default(),
+        QueueLimits::default(),
+        move |_| {
+            count.fetch_add(1, Ordering::AcqRel);
+            false
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    let p = profiler();
+    let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
+    until("отказ принят", || {
+        producer.stats().rejections == 1
+    });
+    stays(
+        "вторично не спрашивает",
+        Duration::from_millis(600),
+        || asked.load(Ordering::Acquire) == 1,
+    );
+    let st = producer.stats();
+    assert_eq!((st.connects, st.failures, st.last_rejection), (0, 0, None));
+    strict.stop().unwrap();
+    let _server = viewer(&lobby);
+    signalled("подключение к следующему", || {
+        producer.is_connected()
+    });
+}
+
+/// Собственный дескриптор передаётся C-ядру и работает для лобби и
+/// созданного позднее канала. Команда подтверждается фактической отправкой.
 #[test]
 fn descriptor_security_and_control_completion_use_the_c_core() {
     let lobby = lobby();
@@ -815,14 +978,7 @@ fn descriptor_security_and_control_completion_use_the_c_core() {
     let security = prof_shm::ObjectSecurity::Descriptor(bytes.into());
     let server = ShmServer::start_with(&lobby, &security).unwrap();
     let p = profiler();
-    let producer = ShmProducer::start(
-        &p,
-        ShmConfig {
-            security,
-            ..config(&lobby)
-        },
-    )
-    .unwrap();
+    let producer = ShmProducer::start(&p, config(&lobby)).unwrap();
     let session = first_session(&server);
     session
         .send_control(Control::CallsiteState(
@@ -830,7 +986,7 @@ fn descriptor_security_and_control_completion_use_the_c_core() {
             CallsiteState::Off,
         ))
         .unwrap()
-        .wait_timeout(Duration::from_secs(5))
+        .wait(Wait::For(Duration::from_secs(5)))
         .unwrap();
     until(
         "команда принята и проверена продюсером",
