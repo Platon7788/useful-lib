@@ -172,6 +172,20 @@ fn build_no_footer() -> Vec<u8> {
     full[..footer.index_offset - 3].to_vec()
 }
 
+/// Дамп без смещения индекса: оно равно сумме длин сжатых кадров и потому
+/// зависит от версии `lz4_flex`.
+fn without_index_offset(dump: &str) -> String {
+    dump.lines()
+        .map(|line| match line.strip_prefix("footer index@") {
+            Some(rest) => format!(
+                "footer index{}\n",
+                rest.trim_start_matches(|c: char| c.is_ascii_digit())
+            ),
+            None => format!("{line}\n"),
+        })
+        .collect()
+}
+
 /// Сравнить с образцом; нет образца — создать при `PROF_GOLDEN_BLESS=1`.
 fn check(name: &str, fresh: &[u8], byte_exact: bool) {
     let dir = dir();
@@ -191,14 +205,14 @@ fn check(name: &str, fresh: &[u8], byte_exact: bool) {
     let expected = std::fs::read_to_string(&txt).unwrap().replace("\r\n", "\n");
     // 1. Разбор образца стабилен.
     assert_eq!(format::dump(&golden), expected, "дамп {name} изменился");
-    // 2. Текущий писатель пишет то же (для lz4 — тот же разбор: байты
-    //    зависят от версии lz4_flex).
+    // 2. Текущий писатель пишет то же (для lz4 — тот же разбор без
+    //    смещения индекса: байты зависят от версии lz4_flex).
     if byte_exact {
         assert_eq!(fresh, golden.as_slice(), "писатель {name} изменил байты");
     } else {
         assert_eq!(
-            format::dump(fresh),
-            expected,
+            without_index_offset(&format::dump(fresh)),
+            without_index_offset(&expected),
             "писатель {name} изменил поток"
         );
     }
