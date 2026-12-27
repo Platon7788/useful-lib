@@ -55,7 +55,7 @@ serde    = ["dep:serde"]
 
 [dependencies]
 foldhash           = { workspace = true }
-lz4_flex           = { version = "0.14.2", optional = true, default-features = false, features = ["safe-encode", "safe-decode", "checked-decode"] }
+lz4_flex           = { version = "1.0.1", optional = true, default-features = false, features = ["alloc"] }
 prof-core-macros   = { path = "../prof-core-macros", optional = true }
 # Всегда: асимметричный барьер событийного коллектора (`prof_fast::barrier`).
 # Полоса записи `prof-fast` — только с фичей `fast`.
@@ -64,8 +64,8 @@ prof-stack         = { path = "../prof-stack", optional = true }
 serde              = { workspace = true, optional = true }
 # Id потока ОС для `DefThread` (внутри — вызов ОС, наружу безопасный API).
 thread-id          = "5.1.0"
-tracing-core       = { version = "0.1.36", optional = true }
-tracing-subscriber = { version = "0.3.23", optional = true, default-features = false, features = ["registry", "std"] }
+tracing-core       = { version = "0.1.37", optional = true }
+tracing-subscriber = { version = "0.3.24", optional = true, default-features = false, features = ["registry", "std"] }
 
 # Модельная проверка кольца (`RUSTFLAGS="--cfg loom"`, см. tests/loom.rs).
 [target.'cfg(loom)'.dependencies]
@@ -74,8 +74,8 @@ loom = "0.7.3"
 [dev-dependencies]
 divan    = "0.1.21"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
-tracing  = "0.1.44"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
+tracing  = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["registry", "std"] }
 
 [[bench]]
 name    = "scope"

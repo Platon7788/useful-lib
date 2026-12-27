@@ -7,12 +7,25 @@
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use crate::config::SymbolConfig;
 use crate::locate::CodeView;
 
 /// Предел размера загрузки: PDB крупнейших продуктов — единицы ГБ.
 const MAX_BYTES: u64 = 8 << 30;
+
+/// Общий агент: соединения переиспользуются, TLS и корневые сертификаты — системные.
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .build()
+        .new_agent()
+});
 
 /// Скачать PDB в кэш; путь готового файла (GUID/age сверит вызывающий).
 pub(crate) fn fetch_pdb(cfg: &SymbolConfig, cv: &CodeView) -> Option<PathBuf> {
@@ -38,7 +51,7 @@ pub(crate) fn fetch_pdb(cfg: &SymbolConfig, cv: &CodeView) -> Option<PathBuf> {
 }
 
 fn download(url: &str, dir: &std::path::Path, dest: &std::path::Path) -> io::Result<()> {
-    let resp = ureq::get(url).call().map_err(io::Error::other)?;
+    let resp = AGENT.get(url).call().map_err(io::Error::other)?;
     fs::create_dir_all(dir)?;
     let part = dest.with_extension(format!("part{}", std::process::id()));
     let result = (|| {

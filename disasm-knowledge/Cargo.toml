@@ -45,3 +45,6 @@ serde = { workspace = true }
 # any serde format they like — bincode, JSON, postcard — and pay
 # nothing for `ron` in their build graph.
 ron = "0.12.3"
+
+# Общих lints у рабочего пространства нет, наследовать нечего.
+[lints]
